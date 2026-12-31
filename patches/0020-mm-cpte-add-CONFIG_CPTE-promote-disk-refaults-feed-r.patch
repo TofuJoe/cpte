@@ -1,0 +1,2894 @@
+From e74284cc059156f461a203195abf1ebe237acf60 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:28 +0000
+Subject: [PATCH 20/29] mm/cpte: add CONFIG_CPTE, promote disk refaults, feed
+ refaults to MGLRU
+
+Data that was spilled to disk and is being used again should come back
+to the RAM tier before every fault pays a device read, and a refault
+from either tier should tell the LRU what a swap refault tells it.  This
+patch adds both, the bookkeeping that the waits of the next patches
+read, and the two Kconfig options that switch the cpte code on.
+
+CONFIG_CPTE ("Compressed-page PTE entries (cpte)", default n) depends
+on 64BIT && SWAP && ZSMALLOC=y && !SPARC64 && !KMSAN && LRU_GEN and
+selects ACOMP_PCPU and CRC32.  It needs LRU_GEN for the kill-time
+verify, and it is not offered with KMSAN.  It needs zsmalloc built in,
+for the RAM tier's pools.  CRYPTO_ZSTD=y || CRYPTO_LZ4=y: the RAM tier
+compresses with one of the two, and the store path that a later patch
+adds is set up at late_initcall time, where no module can be loaded.
+One built-in compressor is enough for the default, which is zstd and
+falls back to lz4.  Two more depends lines keep it off where it cannot
+work.  !ARM64_MTE && !PREEMPT_RT: the store does
+not save and restore a page's MTE memory tags, as swap does, and the
+entry lock is a bit spinlock held across spinlock_t sections, which
+sleep on PREEMPT_RT.  !NUMA_BALANCING || ((NR_CPUS <= 4096 ||
+NODES_SHIFT <= 9) && SPARSEMEM_VMEMMAP && !KASAN_SW_TAGS): on the
+largest NUMA balancing layouts (more than 4096 CPUs with NODES_SHIFT
+10, as MAXSMP sets on x86_64), without the virtual memmap, or with
+software tag-based KASAN, page->flags has no room for the bit that
+cpte adds next to the MGLRU fields (mm/cpte.c checks that room exactly
+at build time).
+CONFIG_CPTE_FILE ("cpte spill tier: file chunks") depends on CPTE &&
+SWAP and selects CRYPTO_AES and CRYPTO_XTS.  A later patch in this
+series adds the switch that turns the store on.
+
+Promotion: when two objects of one FULL segment refault from disk
+within a second, the segment becomes a promotion candidate for the
+memory cgroup whose faults triggered it.  The fault path only sets
+a stamp and pushes a request onto a per-node ring of 32; it allocates
+nothing and never blocks, and a full ring counts the overflow.  A
+segment still being written is served from its staging buffer, and its
+faults only set the stamp.  The node's worker reads the segment as the
+garbage collector reads a victim, walks its objects, and moves each
+live compressed object of that cgroup back to RAM: a claim (LOCK and
+MOVE), a copy into a zsmalloc slot, and the publish of the RAM state in
+one cmpxchg.  No write is waited for, since the bytes are already on
+disk.  An object stays on disk if it is stored raw or too large for a
+RAM slot, if it has a latched error, or if it belongs to another
+cgroup, and the walk stops at the first zsmalloc allocation failure.
+A shmem load from disk notes its segment the same way, once its folio
+has won the insert into the page cache.  Every visited object is
+counted once, as moved or by the reason it was skipped.
+
+The promotion's charge is forced, as it runs in a worker under
+PF_MEMALLOC, so it is bounded up front by mem_cgroup_cpte_margin(): the
+least headroom of the cgroup and its ancestors below the root, each
+headroom being memory.max or memory.high, whichever is lower, less the
+usage.  mem_cgroup_margin() gains a flag for the memory.high bound; its
+existing callers pass false and are unchanged.
+
+Refaults: a cpte entry keeps the evicted folio's shadow in 46 bits of
+its word 1, with the workingset bit, node id and cgroup id where the
+xarray shadows keep them, and a bucketed eviction counter in the
+remaining bits (23 with NODES_SHIFT=6 and MEM_CGROUP_ID_SHIFT=16).
+workingset.c is refactored so that the file and anon shadows and the
+cpte shadow share one packing and one refault path, for the classic
+LRU and for MGLRU: the shadow packing takes the eviction-field limit
+as a parameter, and the refault is split into its test and its apply,
+because the cpte fault tests before it fills the folio and applies only
+once the fault has won, before the folio goes on the LRU.
+workingset_eviction_cpte(), workingset_test_cpte() and
+workingset_refault_cpte() are the cpte entry points.
+
+Bookkeeping for the waits of the next patches: the state of the current
+grow (its brink, where the window starts, and the force clock), the
+hint that reclaim sees the tier near its floor with a grow coming, the
+grow's counters and latency histogram in debugfs, and
+cpte_disk_state(), which reads these inputs for one node and returns the
+disk state.  The capacity answer that state starts from is
+cpte_spill_cap_read(): room; full (the free segments that are not
+fenced at or under the reserve floor, or no attached chunk with a
+usable free segment); or no chunk attached.  The store's own room
+answer, cpte_spill_room_cause(), adds the case that every staging
+buffer is busy.
+
+The attempted mark: the patch adds the page flag PG_cpte_attempted,
+its folio helpers from FOLIO_FLAG, FOLIO_TEST_SET_FLAG and
+FOLIO_TEST_CLEAR_FLAG (folio_test_cpte_attempted(),
+folio_set_cpte_attempted() and the clear, test_set and test_clear
+forms; with CONFIG_CPTE=n the _FALSE stubs, which return false), and
+its name in the page flag trace names, which mm/debug.c checks hold a
+name for each page flag.  It also adds the mark's helpers in mm/cpte.c,
+which set the flag on a resident folio that a compression did not
+store, clear it, and keep a count of the marked folios per zone and
+per lruvec.  The flag comes in this patch because those helpers, built
+from here, set, clear and test it.  What reclaim does with the mark
+comes later in this series.
+
+The patch also adds the SRCU domain of the store gate (cpte_gate_srcu)
+and the /sys/kernel/mm/cpte directory object (cpte_kobj).
+
+With CONFIG_CPTE=n, workingset.c's file and anon paths build in their
+refactored form: the shadow packing and the eviction, recency and
+refault helpers take the eviction mask and the bucket order as
+arguments where they use them, and they compute the same values as
+before.  mem_cgroup_margin() takes a flag that its two callers in this
+build pass as false.  The page flag helpers
+are the _FALSE stubs, and the trace name list gains no entry.  The cpte
+entry points are not built.  The one visible difference is the
+boot-time workingset line in the kernel log, which also reports the
+cpte bit count and bucket order.
+
+The promotion's claim follows the rules documented in
+Documentation/admin-guide/mm/cpte.rst ("Locking and lifetime rules":
+L3, L6, L7), added later in this series.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ include/linux/cpte.h           |   5 +
+ include/linux/page-flags.h     |  25 ++
+ include/trace/events/mmflags.h |   9 +-
+ mm/Kconfig                     |  57 +++
+ mm/cpte.c                      | 183 +++++++++
+ mm/cpte_file.c                 | 693 +++++++++++++++++++++++++++++++++
+ mm/cpte_internal.h             |  86 ++++
+ mm/cpte_shmem.c                |  27 ++
+ mm/cpte_spill.c                | 693 +++++++++++++++++++++++++++++++++
+ mm/internal.h                  |   8 +
+ mm/memcontrol.c                |  34 +-
+ mm/workingset.c                | 449 ++++++++++++++++-----
+ 12 files changed, 2170 insertions(+), 99 deletions(-)
+
+diff --git a/include/linux/cpte.h b/include/linux/cpte.h
+index 08f805f76..d500e3ee0 100644
+--- a/include/linux/cpte.h
++++ b/include/linux/cpte.h
+@@ -121,4 +121,9 @@ static inline unsigned long cpte_avail_pages(unsigned long nr_anon_lru)
+ }
+ #endif
+ 
++#if IS_ENABLED(CONFIG_CPTE_FILE)
++bool cpte_grow_is_prov(void);
++#else
++#endif
++
+ #endif /* _LINUX_CPTE_H */
+diff --git a/include/linux/page-flags.h b/include/linux/page-flags.h
+index b0ddc652e..da9dd10a7 100644
+--- a/include/linux/page-flags.h
++++ b/include/linux/page-flags.h
+@@ -122,6 +122,16 @@ enum pageflags {
+ #endif
+ #ifdef CONFIG_ARCH_USES_PG_ARCH_3
+ 	PG_arch_3,
++#endif
++#ifdef CONFIG_CPTE
++	/*
++	 * A cpte store refused this folio and no access has been seen since.  Order-0 only;
++	 * see folio_set_cpte_attempted() users in mm/cpte.c.  Not in PAGE_FLAGS_CHECK_AT_FREE:
++	 * a marked folio that is freed is no error (a refused folio may be unmapped and freed
++	 * with no access seen), so the free path moves the marked-folio gauge
++	 * (cpte_attempted_freed()) and clears the flag through PAGE_FLAGS_CHECK_AT_PREP.
++	 */
++	PG_cpte_attempted,
+ #endif
+ 	__NR_PAGEFLAGS,
+ 
+@@ -896,6 +906,21 @@ FOLIO_FLAG(has_hwpoisoned, FOLIO_SECOND_PAGE)
+ FOLIO_FLAG_FALSE(has_hwpoisoned)
+ #endif
+ 
++#ifdef CONFIG_CPTE
++/*
++ * PG_cpte_attempted: the bit budget is checked by static_asserts in mm/cpte.c.  They
++ * cannot sit here: this header is also compiled for 32-bit vDSO and for bounds generation, where
++ * struct page and the layout macros differ.
++ */
++FOLIO_FLAG(cpte_attempted, FOLIO_HEAD_PAGE)
++FOLIO_TEST_SET_FLAG(cpte_attempted, FOLIO_HEAD_PAGE)
++FOLIO_TEST_CLEAR_FLAG(cpte_attempted, FOLIO_HEAD_PAGE)
++#else
++FOLIO_FLAG_FALSE(cpte_attempted)
++FOLIO_TEST_SET_FLAG_FALSE(cpte_attempted)
++FOLIO_TEST_CLEAR_FLAG_FALSE(cpte_attempted)
++#endif
++
+ /*
+  * For pages that do not use mapcount, page_type may be used.
+  * The low 24 bits of pagetype may be used for your own purposes, as long
+diff --git a/include/trace/events/mmflags.h b/include/trace/events/mmflags.h
+index 3c153b3ad..d3458f8d2 100644
+--- a/include/trace/events/mmflags.h
++++ b/include/trace/events/mmflags.h
+@@ -129,6 +129,12 @@ TRACE_DEFINE_ENUM(___GFP_LAST_BIT);
+ #define IF_HAVE_PG_ARCH_3(_name)
+ #endif
+ 
++#ifdef CONFIG_CPTE
++#define IF_HAVE_PG_CPTE(_name) ,{1UL << PG_##_name, __stringify(_name)}
++#else
++#define IF_HAVE_PG_CPTE(_name)
++#endif
++
+ #define DEF_PAGEFLAG_NAME(_name) { 1UL <<  PG_##_name, __stringify(_name) }
+ 
+ #define __def_pageflag_names						\
+@@ -157,7 +163,8 @@ IF_HAVE_PG_HWPOISON(hwpoison)						\
+ IF_HAVE_PG_IDLE(idle)							\
+ IF_HAVE_PG_IDLE(young)							\
+ IF_HAVE_PG_ARCH_2(arch_2)						\
+-IF_HAVE_PG_ARCH_3(arch_3)
++IF_HAVE_PG_ARCH_3(arch_3)						\
++IF_HAVE_PG_CPTE(cpte_attempted)
+ 
+ #define show_page_flags(flags)						\
+ 	(flags) ? __print_flags(flags, "|",				\
+diff --git a/mm/Kconfig b/mm/Kconfig
+index af256684a..ac4de9b1d 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -177,6 +177,63 @@ config ZSMALLOC_KUNIT_TEST
+ 
+ endmenu
+ 
++config CPTE
++	bool "Compressed-page PTE entries (cpte)"
++	depends on 64BIT && SWAP && ZSMALLOC=y && !SPARC64 && !KMSAN && LRU_GEN
++	depends on CRYPTO_ZSTD=y || CRYPTO_LZ4=y
++	depends on !ARM64_MTE && !PREEMPT_RT
++	depends on !NUMA_BALANCING || ((NR_CPUS <= 4096 || NODES_SHIFT <= 9) && SPARSEMEM_VMEMMAP && !KASAN_SW_TAGS)
++	select ACOMP_PCPU
++	select CRC32
++	default n
++	help
++	  Compressed-page PTE entries ("cpte") reserve one special swap type
++	  whose offset is a 32-bit compressed object id.  Reclaim can then
++	  store anonymous and shmem folios compressed without any fixed-size
++	  backing device.
++
++	  Not with KMSAN: its shadow fields grow struct page, which the cpte
++	  build asserts is 64 bytes.
++
++	  Not with ARM64_MTE: the store does not save and restore a page's
++	  memory tags, as arch_prepare_to_swap() and arch_swap_restore() do
++	  for swap.  Not with PREEMPT_RT: the entry lock is a bit spinlock
++	  held across spinlock_t sections, which sleep on PREEMPT_RT.
++
++	  Not with NUMA balancing on the largest layouts (more than 4096
++	  CPUs with NODES_SHIFT 10, as MAXSMP sets on x86_64), without the
++	  virtual memmap, or with software tag-based KASAN: page->flags then
++	  has no room for the bit cpte adds next to the MGLRU fields.
++
++	  Needs the multi-generational LRU (LRU_GEN): the kill-time verify
++	  walks the MGLRU generations.  lru_gen can still be switched off at
++	  run time; the stored data then stays stored and reclaim falls back
++	  to the classic priority-0 verify, see lru_gen_change_state() in
++	  mm/vmscan.c.
++
++	  Needs zsmalloc built in (ZSMALLOC=y; ZSWAP and ZRAM=y select it) for
++	  the RAM tier's pools, and one built-in compressor, CRYPTO_ZSTD=y or
++	  CRYPTO_LZ4=y: the store path is set up at late_initcall time, where
++	  no module can be loaded.  The boot parameter cpte.compressor= picks
++	  zstd (the default) or lz4, and a compressor that is not built in
++	  falls back to lz4, so cpte.compressor=lz4 needs CRYPTO_LZ4=y.
++
++	  See Documentation/admin-guide/mm/cpte.rst for details.  If unsure,
++	  say N.
++
++config CPTE_FILE
++	bool "cpte spill tier: file chunks"
++	depends on CPTE && SWAP
++	select CRYPTO_AES
++	select CRYPTO_XTS
++	help
++	  File chunks for the cpte spill tier: a file attached as a swap file that
++	  is not in swap_info[].  Reclaim spills compressed objects to the chunks,
++	  and a fault reads them back.  Attach, detach and the control device
++	  /dev/cpte-ctl (CAP_SYS_ADMIN) are here.
++
++	  If unsure, say N.
++
+ menu "Slab allocator options"
+ 
+ config SLUB
+diff --git a/mm/cpte.c b/mm/cpte.c
+index 4c97dff6a..a417be87f 100644
+--- a/mm/cpte.c
++++ b/mm/cpte.c
+@@ -365,6 +365,111 @@ static void cpte_restore_ptes(struct folio *folio, struct anon_vma *anon_vma)
+ 	put_anon_vma(anon_vma);
+ }
+ 
++/*
++ * The marked folios, per zone, so that zone_reclaimable_pages() can subtract its own
++ * zone's share exactly (a node total would be subtracted from every zone of the node).  Moved
++ * where the flag changes: +1 at a set (cpte_attempted_mark), -1 at every clear that found it set
++ * (cpte_attempted_drop, __cpte_attempted_touch) and at the free of a marked folio
++ * (cpte_attempted_freed).  The flag's test-and-set/clear makes each move match one transition.
++ * Only order-0 folios carry the mark (cpte_attempted_mark), so a split never moves it; migration
++ * does not copy it (folio_migrate_flags), the old folio's free takes it out.  A folio that goes
++ * to the unevictable list or the file LRU loses its mark (cpte_attempted_off_anon), so the gauge
++ * counts no mark outside the evictable anon lists but the isolated ones: marked folios that are
++ * isolated (in reclaim, in migration) still count, they are in flight.
++ */
++static atomic_long_t cpte_marked[MAX_NUMNODES][MAX_NR_ZONES];
++
++/*
++ * The lruvec (memcg x node) share of the gauge, cpte_lruvec_state.nr_marked, moves at the
++ * same sites, so that reclaim can tell a closed lruvec with no storable anon (vmscan.c
++ * cpte_lruvec_noanon).  The lruvec is the folio's memcg's, the root's (or the node's) when the
++ * folio has none.  It must be the same lruvec at the -1 as at the +1, so every path that takes a
++ * marked folio out of its memcg drops the mark there first, while the memcg is still set:
++ * - the uncharge before a free (uncharge_folio) and the charge transfer of a migration
++ *   (mem_cgroup_migrate), both through cpte_attempted_uncharged();
++ * - a memcg's offline moves the folios to the parent's lists and the objcg to the parent:
++ *   cpte_marked_reparent() moves the count under the same lruvec locks, and a move that resolved
++ *   the child's lruvec just before the switch lands on the child after the transfer, which
++ *   mem_cgroup_css_free() folds into the parent (cpte_marked_fold) after the grace period that
++ *   every such move (under rcu_read_lock) has ended by.
++ * The free site (cpte_attempted_freed) then only sees folios that had no memcg at their uncharge:
++ * memcg disabled, or never charged, whose lruvec is the root's (node's) one both times.  The swap
++ * paths never see a mark (folio_alloc_swap drops it: a swap-cache folio never carries it).
++ */
++static atomic_long_t *cpte_marked_lruvec(struct folio *folio)
++{
++	return &mem_cgroup_lruvec(folio_memcg(folio),
++				  folio_pgdat(folio))->cpte_lruvec_state.nr_marked;
++}
++
++static void cpte_marked_mod(struct folio *folio, long d)
++{
++	atomic_long_add(d, &cpte_marked[folio_nid(folio)][folio_zonenum(folio)]);
++	rcu_read_lock();
++	atomic_long_add(d, cpte_marked_lruvec(folio));
++	rcu_read_unlock();
++}
++
++/*
++ * While a folio is marked and PG_referenced is clear, its LRU_REFS
++ * bits hold no reference count (lru_get_refs_flags() reads 0 without PG_referenced), and the
++ * kill-site verify pass keeps its verified tag there (mm/vmscan.c cpte_tag_set).  A new mark and
++ * every clear of the mark wipe the tag: 0 means "verify again", the safe value, and an unmarked
++ * folio's LRU_REFS bits must count from 0 again (lru_gen_inc_refs).  At a clear of the mark,
++ * with PG_referenced set the bits are a real count and are left alone; at a mark (@mark) they are
++ * cleared whatever PG_referenced holds.  Without MGLRU, LRU_REFS_MASK is 0 and
++ * this is a no-op.
++ */
++static void cpte_tag_clear(struct folio *folio, bool mark)
++{
++	unsigned long old = READ_ONCE(*folio_flags(folio, 0));
++
++	do {
++		if ((!mark && (old & BIT(PG_referenced))) || !(old & LRU_REFS_MASK))
++			return;
++	} while (!try_cmpxchg(folio_flags(folio, 0), &old, old & ~LRU_REFS_MASK));
++}
++
++/*
++ * The mark means "a compression ran on this content and did not
++ * store it, the folio is still resident, and no access has been seen since".  Order 0 only; a large
++ * folio or a swap-cache folio never carries it.
++ */
++void cpte_attempted_mark(struct folio *folio)
++{
++	/*
++	 * Both callers (the anon abort, the shmem redirty) hold a resident, unpinned,
++	 * order-0 folio; a pinned one is a DMA writer's, which the mark must not outlive (no hook
++	 * sees the write).  A large or swap-cache folio never carries the mark.
++	 */
++	if (WARN_ON_ONCE(folio_test_large(folio) || folio_test_swapcache(folio)))
++		return;
++	VM_WARN_ON_ONCE(folio_maybe_dma_pinned(folio));
++	if (!folio_test_set_cpte_attempted(folio)) {
++		cpte_marked_mod(folio, 1);
++		cpte_count(CPTE_ST_ATTEMPT_SET, 1);
++	}
++	/*
++	 * A fresh verdict is not verified at a kill yet, also on a re-mark.
++	 * The LRU_REFS bits are cleared even with PG_referenced set, so no
++	 * reference count is left there to read as a tag if PG_referenced is cleared later;
++	 * the mark says "no access since", which makes the count meaningless anyway.
++	 */
++	cpte_tag_clear(folio, true);
++}
++EXPORT_SYMBOL_IF_KUNIT(cpte_attempted_mark);
++
++void cpte_attempted_drop(struct folio *folio)
++{
++	if (folio_test_clear_cpte_attempted(folio)) {
++		/* After the clear, so a racing cpte_tag_set() sees it. */
++		cpte_tag_clear(folio, false);
++		cpte_marked_mod(folio, -1);
++		cpte_count(CPTE_ST_ATTEMPT_CLEAR, 1);
++	}
++}
++EXPORT_SYMBOL_IF_KUNIT(cpte_attempted_drop);
++
+ /*
+  * Undo the install and return @res.  A verdict or resource shortage of cpte
+  * (REJECTED: a poor ratio, a failed zs_malloc_slot) leaves the page for the
+@@ -811,6 +916,39 @@ void cpte_publish_ram(struct folio *folio, u32 cid, struct ctab_entry *e,
+ 		cpte_ratio_sample(dlen);
+ }
+ 
++/*
++ * The RAM copy of a promoted object.  The caller holds the entry's
++ * LOCK|MOVE with PIN 0 and STATE DISK, so word 0 is the DISK location and nobody reads it.  The
++ * slot is allocated in the chunk's own node pool (cpte_ram_drop frees from it), GFP_NOWAIT as a
++ * store's is.  On -ENOMEM the slot is left alone and nothing is accounted.  Else the bytes are
++ * the DISK object's ([2-byte header][dlen], the RAM object's format), and the charge, the live
++ * bytes and the chunk's RAM count are taken as cpte_publish_ram takes them.  The DISK count is
++ * taken off last.
++ */
++int cpte_promote_copy(struct ctab_chunk_hdr *hdr, struct ctab_entry *e, const u8 *payload,
++		      unsigned int clen)
++{
++	struct zs_pool *pool = cpte_pool[hdr->nid];
++	gfp_t gfp = GFP_NOWAIT | __GFP_NORETRY | __GFP_HIGHMEM | __GFP_MOVABLE;
++	/*
++	 * The DISK word is read before zs_malloc_slot() writes the RAM handle into e->w0: the
++	 * DISK listing's byte count (cpte_spill) is the old object's, and it is taken off below.
++	 */
++	unsigned long dw = READ_ONCE(e->w0);
++	int ret;
++
++	ret = zs_malloc_slot(pool, clen, gfp, hdr->nid, &e->w0);
++	if (ret)
++		return ret;
++	/* zs_obj_write() only reads its source; the segment buffer is const to the walk. */
++	zs_obj_write(pool, (unsigned long)&e->w0, (void *)payload, clen);
++	obj_cgroup_charge_cpte_ram(hdr->objcg, clen);
++	atomic_long_add(clen, &cpte_ram_live);
++	ctab_ram_add(hdr);
++	ctab_disk_del(hdr, CPTE_OBJ_HDR_BYTES + cpte_disk_decode(dw).clen);
++	return 0;
++}
++
+ /*
+  * The anon commit: freeze the folio, stage and publish
+  * the object, then clear the folio's swap and unlock.  Its failures are only
+@@ -998,6 +1136,42 @@ static void cpte_poor_noroom_note(int nid, gfp_t gfp, u32 mode, unsigned int dle
+ 	cpte_noroom_note(nid, gfp, mode, room);
+ }
+ 
++/*
++ * A marked folio refused for lack of room is noted as a POOR no-room result is (no
++ * compression ran, so there is no POOR path to note it).  It does not ask for room: the room
++ * comes back without it, as a buffer too full for a page is sealed by the tick its append kicked.
++ */
++static void cpte_marked_noroom_note(int nid, gfp_t gfp, u32 mode, enum cpte_room room)
++{
++	cpte_noroom_note(nid, gfp, mode, room);
++}
++
++/*
++ * A set mark is not honoured by a store at reclaim priority 0 and not under
++ * ignore_references (@verify, shrink_folio_list()).  The folio is then offered unmarked: it is
++ * compressed, stored when GOOD and re-marked when POOR.  Every such offer of a set mark is
++ * counted (attempted_verify).  Each
++ * store asks this once, so the counter is once per offer.
++ * *@verified is true for such an offer only.
++ */
++bool cpte_attempted_marked(struct folio *folio, bool verify, bool *verified)
++{
++	*verified = false;
++	if (!folio_test_cpte_attempted(folio))
++		return false;
++	if (verify) {
++		cpte_count(CPTE_ST_ATTEMPT_VERIFY, 1);
++		*verified = true;
++		return false;
++	}
++	return true;
++}
++
++bool cpte_attempted_refuses(bool marked, bool may_direct)
++{
++	return marked && !may_direct;
++}
++
+ static enum cpte_store_result cpte_store_folio_body(struct folio *folio,
+ 						    struct mem_cgroup *target, gfp_t gfp,
+ 						    bool verify)
+@@ -2210,6 +2384,15 @@ void cpte_meminfo(unsigned long *ram_bytes, unsigned long *pages,
+ 			    CPTE_STAGE_BYTES;
+ }
+ 
++/*
++ * /sys/kernel/mm/cpte/enabled and drain_left.  Writing 0 stops new stores
++ * and faults every cpte back, in the writer's context.  The footprint is every live cpte page,
++ * RAM tier and DISK objects alike (cpte_pages_live): the drain needs one free page per cpte page.
++ */
++DEFINE_SRCU(cpte_gate_srcu);		/* the store gate: see cpte_store_folio() */
++
++struct kobject *cpte_kobj;	/* /sys/kernel/mm/cpte: cpte_file.c adds spill/ */
++
+ /* The most one scan() call is asked to take (SHRINK_BATCH, mm/shrinker.c; ->batch is 0). */
+ #define CPTE_SHRINK_BATCH	128UL
+ 
+diff --git a/mm/cpte_file.c b/mm/cpte_file.c
+index b2b4c7e43..19cf9ff92 100644
+--- a/mm/cpte_file.c
++++ b/mm/cpte_file.c
+@@ -144,11 +144,104 @@ static void cpte_want_changed(void)
+ static u32 cpte_grow_wait_ms = CPTE_GROW_WAIT_MS_DEFAULT;
+ static u32 cpte_grow_wait_off;
+ static u32 cpte_grow_wait_nostore_off;
++static DECLARE_WAIT_QUEUE_HEAD(cpte_grow_wq);
+ static unsigned long cpte_grow_start;		/* jiffies; written under cpte_file_lock */
+ static atomic_t cpte_attach_seq = ATOMIC_INIT(0);
+ static atomic_t cpte_prov_alive = ATOMIC_INIT(0);
+ static atomic_t cpte_prov_tgid = ATOMIC_INIT(0);
+ static struct file *cpte_prov_file;		/* the registered ctl fd; under cpte_file_lock */
++/*
++ * Reclaim's hint for the Q mark, in jiffies: Q is on until then
++ * (cpte_q_on).  Written without a lock by cpte_q_hint() and cpte_q_cancel() and read by the
++ * allocator's inline test (cpte_q_alloc_mark, include/linux/cpte.h).  A lost or late update
++ * moves the mark's start or end by one reclaim pass, and the return-to-user wait re-reads the state
++ * itself.
++ *
++ * cpte_q_seq numbers the hints (each write of cpte_q_until by a hint adds one): a task is
++ * marked at most once per hint (current->cpte_q_seq, the seq its last mark read).  Both are read
++ * on every allocation and written at most about twice a second, hence __read_mostly.
++ * cpte_q_eval_j is the jiffy of the hint's last evaluation (at most one evaluation per jiffy per
++ * racing CPU: its test and write are a plain pair, and a lost race costs one extra
++ * cpte_disk_state read).
++ */
++unsigned long cpte_q_until __read_mostly;
++unsigned int cpte_q_seq __read_mostly;
++static unsigned long cpte_q_eval_j;
++
++enum cpte_grow_stat {
++	CPTE_GROW_KILL_HELD,		/* OOM kill, predicate held (0 for non-provisioner) */
++	CPTE_GROW_KILL_PROV,		/* OOM kill by the provisioner, grow coming */
++	CPTE_GROW_KILL_EXPIRED,		/* OOM kill, grow coming, deadline passed */
++	CPTE_GROW_KILL_NONE,		/* OOM kill, none of the above */
++	CPTE_GROW_KILL_NOWAIT,		/* OOM kill, predicate held, killer may not wait */
++	/*
++	 * The memcg charges forced while the grow holds the kill, and
++	 * the waits at return to user that follow a user task's force.  Each wait ends in exactly
++	 * one of attached, timeout, gone, signal and budget; a task waiting at return to user
++	 * that finds the grow attached or out of GROWING before it sleeps is a skip.
++	 */
++	CPTE_GROW_FORCE,		/* a memcg charge forced at the limit */
++	CPTE_GROW_FORCE_KTHREAD,	/* of those, a kernel thread's (no wait) */
++	CPTE_GROW_USER_WAIT,		/* a wait began to sleep */
++	CPTE_GROW_USER_WAIT_ATTACHED,	/* it ended at an attach */
++	CPTE_GROW_USER_WAIT_TIMEOUT,	/* it ended at the window's end */
++	CPTE_GROW_USER_WAIT_GONE,	/* it ended: the provisioner went, or the want cleared */
++	CPTE_GROW_USER_WAIT_SIGNAL,	/* it ended on a signal (a cgroup freeze included) */
++	CPTE_GROW_USER_WAIT_SKIP,	/* no sleep: the seq moved or the state left GROWING */
++	/*
++	 * The budget: a charge the gate would force, refused because
++	 * the force clock had run out (the memcg OOM goes on, classed expired), and a wait
++	 * that ended at the clock's end before the window's end.  A wait ends in exactly one
++	 * of attached, timeout, gone, signal and budget.
++	 */
++	CPTE_GROW_FORCE_BUDGET_OUT,
++	CPTE_GROW_USER_WAIT_BUDGET,
++	/*
++	 * A running force clock cleared because the tier was seen with room
++	 * (cpte_force_clock_room) or because a provisioner registered (cpte_prov_hold; only
++	 * a stale clock).
++	 */
++	CPTE_GROW_FORCE_CLOCK_ROOM,
++	CPTE_GROW_FORCE_CLOCK_PROV,
++	/*
++	 * The grow hold (cpte_oom_grow_hold): an allocation's pass at out_of_memory()
++	 * held for the grow (no kill), and the passes the branch let go to the OOM kill because
++	 * the allocation's budget or the force clock had run out.
++	 */
++	CPTE_GROW_N3_HOLD,
++	CPTE_GROW_N3_BUDGET_OUT,
++	CPTE_GROW_N3_CLOCK_OUT,
++	/*
++	 * The Q mark: the allocations Q marked to wait at return to
++	 * user, and the waits that ended because the force clock they slept under was cleared.  A
++	 * wait now ends in exactly one of attached, timeout, gone, signal, budget and room.
++	 */
++	CPTE_GROW_Q_MARK,
++	CPTE_GROW_USER_WAIT_ROOM,
++	/*
++	 * The pages GR granted (cpte_gr_charge), the GR-answered requests
++	 * (a grant or the cap) that still reached __alloc_pages_may_oom, and the reserve tests the
++	 * per-grow cap refused.  The __GFP_NOMEMALLOC requests GR would grant that
++	 * reached the slowpath's exit before may_oom (cpte_gr_nomem).
++	 */
++	CPTE_GROW_RESERVE_PAGES,
++	CPTE_GROW_RESERVE_OOM,
++	CPTE_GROW_RESERVE_CAP,
++	CPTE_GROW_RESERVE_NOMEM,
++	/*
++	 * HR (cpte_oom_hr_note): HR's min-reserve attempts that got the
++	 * request's page and those that did not, and the HR-eligible requests that reached the
++	 * grow hold when it did not hold (not GROWING: no attempt).
++	 */
++	CPTE_GROW_HR_OK,
++	CPTE_GROW_HR_FAIL,
++	CPTE_GROW_HR_NOHOLD,
++	CPTE_GROW_STAT_NR,
++};
++
++static atomic_long_t cpte_grow_stat[CPTE_GROW_STAT_NR];
++/* The nowait kills by reason (enum cpte_nowait_why). */
++static atomic_long_t cpte_grow_nowait_stat[CPTE_NOWAIT_NR];
+ 
+ /*
+  * The grow-latency histogram.  One count per successful attach that drew down a
+@@ -158,6 +251,543 @@ static struct file *cpte_prov_file;		/* the registered ctl fd; under cpte_file_l
+ static atomic_long_t cpte_grow_lat[CPTE_GROW_LAT_BUCKETS];
+ static atomic_long_t cpte_grow_lat_unasked;
+ 
++/*
++ * The 99th percentile of the grows attached so far, as the upper edge of its
++ * bucket in seconds; 0 with none.  The sizing tick's fill-rate headroom reads it (cpte_size.c).
++ */
++unsigned long cpte_grow_lat_p99_s(void)
++{
++	unsigned long n[CPTE_GROW_LAT_BUCKETS];
++	int i;
++
++	for (i = 0; i < CPTE_GROW_LAT_BUCKETS; i++)
++		n[i] = atomic_long_read(&cpte_grow_lat[i]);
++	return cpte_grow_lat_p99_of(n);
++}
++
++static void cpte_grow_wake(void)
++{
++	wake_up_all(&cpte_grow_wq);
++}
++
++/*
++ * An attach (cpte_attach_seq rose) or a cleared force clock ends
++ * the hint now, so no task is marked on the hint the old room made; the next hint reads the new
++ * room (cpte_q_hint).  A hint evaluated before the attach and written after this costs at most one
++ * mark per task, which the return-to-user wait skips (it reads the state again).  One store, no
++ * lock.
++ */
++static void cpte_q_cancel(void)
++{
++	WRITE_ONCE(cpte_q_until, jiffies);
++}
++
++/*
++ * The predicate's tests that need no room cause and no deadline: a grow is
++ * coming, the wait is on, the provisioner is alive, no swap, stores on.  Atomics and READ_ONCE
++ * only.  The predicate runs in process context only (the wait, may_oom, the kill's
++ * count under oom_lock, debugfs), never from the allocator's reserve test.
++ */
++static bool cpte_grow_base(void)
++{
++	return cpte_size_grow_coming() && !READ_ONCE(cpte_grow_wait_off) &&
++	       atomic_read(&cpte_prov_alive) && get_nr_swap_pages() <= 0 && cpte_anon_store_on();
++}
++
++/*
++ * The predicate's latch.  The room cause is
++ * instantaneous: mid-grow it flickers to ROOM_OK or BUSY (a staging buffer opens or drains)
++ * while the tier is still at the floor, and each flicker let the provisioner's request through to
++ * out_of_memory().  So an evaluation that sees FLOOR or NOCHUNK latches the grow, and a later
++ * evaluation of the same grow holds on the latch whatever the cause reads.  The latch is a key,
++ * (the attach count, the grow's start); it is valid while both are unchanged, so it lapses at the
++ * next attach (the room the latch stood for has come) or when another grow starts.  The other
++ * terms of the predicate (cpte_grow_base, the deadline) are still read on every evaluation, so it
++ * also lapses when the want clears, the provisioner goes or T_grow passes.  Nothing clears it.
++ * The predicate reads the capacity cause (no buffer walk, so no buffer flicker).
++ *
++ * The latch is also the grow's brink.  The evaluation that sets
++ * it is the first party at the brink (the first waiter, the provisioner held at may_oom, a kernel
++ * thread refused at a kill point), and the jiffies it read are the brink: T_grow is
++ * counted from there (cpte_grow_left_at), not from the want's rise.  A kill's class, the
++ * provisioner's probe and the plain debugfs read evaluate without marking
++ * (cpte_grow_holds_kill(nid, false)), so a kill no party held never starts a window.  So the key
++ * and the brink are
++ * one pair, set once per key under cpte_grow_brink_lock: two first parties race for the lock,
++ * the first sets the pair, the second finds its key set and reads the same brink.  A party whose
++ * key is no longer the current one (an attach or a new grow came after it read the key) sets
++ * nothing: the current grow's brink is then set by its own first party, never by an older grow's.
++ * The lock is a leaf (nothing is taken under it) and is never taken from IRQ context: the
++ * predicate runs in process context only (the wait, may_oom, the kill's count under oom_lock,
++ * debugfs).  No L-rule: L1-L7 are the ctab entry's rules, and this pair is not an entry.
++ *
++ * The key is bit 63 (set: a key, so the initial 0 never matches), the attach count's low 31 bits
++ * and the grow start's low 32 bits.  A key that wrapped to an equal value needs 2^31 attaches or
++ * 2^32 jiffies within one grow, which the deadline rules out.
++ */
++static DEFINE_SPINLOCK(cpte_grow_brink_lock);
++static u64 cpte_grow_brink_key;		/* the latch: the grow whose brink is set; under the lock */
++static unsigned long cpte_grow_brink;	/* jiffies at that grow's first party; under the lock */
++/*
++ * The comm of that first party, under the lock (debugfs grow_brink_comm): it tells who set
++ * the brink (a waiter, the provisioner, a kernel thread refused at the kill point).
++ */
++static char cpte_grow_brink_comm[TASK_COMM_LEN];
++/*
++ * The memcg force clock, under the same lock: the attach
++ * count it belongs to and the jiffies of the first force since that attach (0: none yet).  One
++ * clock for every task and every memcg (cpte_memcg_force).  An attach restarts it, and
++ * so do a disk state that reads ROOM with at least P free (cpte_force_clock_room)
++ * and a provisioner's registration (cpte_prov_hold): they set the start to 0.  Taken in process
++ * context only, as the brink: the force (after the charge's blocking test), the return-to-user
++ * wait, the sizing tick's work item and the CPTE_PROV_HOLD ioctl.  Written with WRITE_ONCE
++ * under the lock and read with READ_ONCE without it by the Q mark (cpte_force_clock_spent_lockfree)
++ * and the return-to-user wait's "room" end (cpte_uwait_sleep).
++ */
++static int cpte_force_seq;
++static unsigned long cpte_force_start;
++
++static u64 cpte_grow_latch_key(void)
++{
++	return BIT_ULL(63) | (u64)(atomic_read(&cpte_attach_seq) & 0x7fffffff) << 32 |
++	       (u32)READ_ONCE(cpte_grow_start);
++}
++
++/* Is the brink of grow @key set (the latch)?  Its jiffies in *@brink when it is. */
++static bool cpte_grow_brink_get(u64 key, unsigned long *brink)
++{
++	bool set;
++
++	spin_lock(&cpte_grow_brink_lock);
++	set = cpte_grow_brink_key == key;
++	if (set)
++		*brink = cpte_grow_brink;
++	spin_unlock(&cpte_grow_brink_lock);
++	return set;
++}
++
++/*
++ * The comm of the current grow's first party into @buf ("-" when its brink is not set), with
++ * blanks made '_' so the stats line stays "key value" pairs.
++ */
++static void cpte_grow_brink_comm_get(char buf[TASK_COMM_LEN])
++{
++	u64 key = cpte_grow_latch_key();
++	char *p;
++
++	spin_lock(&cpte_grow_brink_lock);
++	if (cpte_grow_brink_key == key && cpte_size_grow_coming())
++		memcpy(buf, cpte_grow_brink_comm, TASK_COMM_LEN);
++	else
++		strscpy(buf, "-", TASK_COMM_LEN);
++	spin_unlock(&cpte_grow_brink_lock);
++	buf[TASK_COMM_LEN - 1] = '\0';
++	if (!buf[0])
++		strscpy(buf, "-", TASK_COMM_LEN);
++	for (p = buf; *p; p++)
++		if (*p == ' ' || *p == '\t' || *p == '\n')
++			*p = '_';
++}
++
++/*
++ * The grow's window, one helper for every reader (the predicate, the
++ * wait's timeout, the kill's class, debugfs).  Returns the jiffies left in the window of grow
++ * @key at @now (cpte_grow_left_at: T_grow from the brink, all of T_grow before it), 0 once it
++ * has passed; *@latched says whether the brink (the latch) is set.
++ */
++static unsigned long cpte_grow_left_key(u64 key, unsigned long now, bool *latched)
++{
++	unsigned long t = msecs_to_jiffies(READ_ONCE(cpte_grow_wait_ms));
++	unsigned long brink = 0;
++	bool set = cpte_grow_brink_get(key, &brink);
++
++	if (latched)
++		*latched = set;
++	return cpte_grow_left_at(now, set, brink, t);
++}
++
++/*
++ * The age of the current grow's brink and of its start, in ms, -1 when no grow is coming
++ * (and the brink's when no party has reached it yet).  Kernel jiffies, so the tests judge the
++ * anchor from these, not from a host clock.
++ */
++static void cpte_grow_ages(long *brink_age, long *start_age)
++{
++	unsigned long now = jiffies, brink;
++
++	*brink_age = -1;
++	*start_age = -1;
++	if (!cpte_size_grow_coming())
++		return;
++	*start_age = jiffies_to_msecs(now - READ_ONCE(cpte_grow_start));
++	if (cpte_grow_brink_get(cpte_grow_latch_key(), &brink))
++		*brink_age = jiffies_to_msecs(now - brink);
++}
++
++void cpte_grow_stats_show(struct seq_file *m)
++{
++	char comm[TASK_COMM_LEN];
++	long brink_age, start_age;
++	int i;
++
++	cpte_grow_ages(&brink_age, &start_age);
++	/*
++	 * grow_prov_alive 0: no provisioner holds CPTE_PROV_HOLD, so a pending grow is not
++	 * waited for.  One line, written in several calls to keep it short; parsers
++	 * anchor on its first key.
++	 */
++	seq_printf(m, "grow_prov_alive %d ", atomic_read(&cpte_prov_alive));
++	seq_printf(m, "grow_kill_held %ld grow_kill_agent %ld grow_kill_expired %ld grow_kill_none %ld ",
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_KILL_HELD]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_KILL_PROV]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_KILL_EXPIRED]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_KILL_NONE]));
++	/* The nowait class beside the others; its reasons on their own line below. */
++	seq_printf(m, "grow_kill_nowait %ld ",
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_KILL_NOWAIT]));
++	/* The memcg force and the return-to-user wait, on the same line. */
++	seq_printf(m, "grow_force %ld grow_force_kthread %ld grow_user_wait %ld ",
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_FORCE]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_FORCE_KTHREAD]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_USER_WAIT]));
++	seq_printf(m, "grow_user_wait_attached %ld grow_user_wait_timeout %ld grow_user_wait_gone %ld ",
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_USER_WAIT_ATTACHED]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_USER_WAIT_TIMEOUT]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_USER_WAIT_GONE]));
++	seq_printf(m, "grow_user_wait_signal %ld grow_user_wait_skip %ld ",
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_USER_WAIT_SIGNAL]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_USER_WAIT_SKIP]));
++	/* The force clock's refusals and wait cuts, on the same line. */
++	seq_printf(m, "grow_force_budget_out %ld grow_user_wait_budget %ld ",
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_FORCE_BUDGET_OUT]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_USER_WAIT_BUDGET]));
++	/* The force clock's restarts other than an attach, on the same line. */
++	seq_printf(m, "grow_force_clock_room %ld grow_force_clock_prov %ld ",
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_FORCE_CLOCK_ROOM]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_FORCE_CLOCK_PROV]));
++	seq_printf(m, "grow_brink_age_ms %ld grow_start_age_ms %ld ", brink_age, start_age);
++	/* Who set the brink (the first party); "-" with no brink. */
++	cpte_grow_brink_comm_get(comm);
++	seq_printf(m, "grow_brink_comm %s ", comm);
++	/* The grow hold at out_of_memory(), on the same line. */
++	seq_printf(m, "grow_n3_hold %ld grow_n3_budget_out %ld grow_n3_clock_out %ld ",
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_N3_HOLD]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_N3_BUDGET_OUT]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_N3_CLOCK_OUT]));
++	/* The Q marks and the waits a clock's clear ended, on the same line. */
++	seq_printf(m, "grow_q_mark %ld grow_user_wait_room %ld ",
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_Q_MARK]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_USER_WAIT_ROOM]));
++	/*
++	 * GR's pages, its requests that reached may_oom and its cap refusals, last;
++	 * then its NOMEMALLOC exits.
++	 */
++	seq_printf(m, "grow_reserve_pages %ld grow_reserve_oom %ld grow_reserve_cap %ld ",
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_RESERVE_PAGES]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_RESERVE_OOM]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_RESERVE_CAP]));
++	seq_printf(m, "grow_reserve_nomem %ld ",
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_RESERVE_NOMEM]));
++	/* HR's attempts and the eligible requests the grow hold did not hold, last. */
++	seq_printf(m, "grow_hr_ok %ld grow_hr_fail %ld grow_hr_nohold %ld\n",
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_HR_OK]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_HR_FAIL]),
++		   atomic_long_read(&cpte_grow_stat[CPTE_GROW_HR_NOHOLD]));
++	/*
++	 * Its own line, so the grow line above stays byte-identical for the
++	 * parsers.
++	 */
++	seq_puts(m, "grow_lat");
++	for (i = 0; i < CPTE_GROW_LAT_BUCKETS; i++)
++		seq_printf(m, " %ld", atomic_long_read(&cpte_grow_lat[i]));
++	seq_printf(m, " unasked %ld\n", atomic_long_read(&cpte_grow_lat_unasked));
++	/* Why each nowait kill could not wait. */
++	seq_printf(m, "grow_kill_nowait_why nofs %ld freeze %ld nostore %ld agent %ld ",
++		   atomic_long_read(&cpte_grow_nowait_stat[CPTE_NOWAIT_NOFS]),
++		   atomic_long_read(&cpte_grow_nowait_stat[CPTE_NOWAIT_FREEZE]),
++		   atomic_long_read(&cpte_grow_nowait_stat[CPTE_NOWAIT_NOSTORE]),
++		   atomic_long_read(&cpte_grow_nowait_stat[CPTE_NOWAIT_PROV]));
++	seq_printf(m, "site %ld memalloc %ld dying %ld\n",
++		   atomic_long_read(&cpte_grow_nowait_stat[CPTE_NOWAIT_SITE]),
++		   atomic_long_read(&cpte_grow_nowait_stat[CPTE_NOWAIT_MEMALLOC]),
++		   atomic_long_read(&cpte_grow_nowait_stat[CPTE_NOWAIT_DYING]));
++}
++
++static enum cpte_room cpte_grow_cause(int nid, long *room, long *floor)
++{
++	return cpte_spill_cap_read(nid, room, floor);
++}
++
++/*
++ * The disk state on @nid, its inputs in *@in from one read, in the
++ * order the kill-hold predicate reads them: the key first, then the window and the
++ * latch for that key and the same jiffies, then the capacity cause (an attach between the key and
++ * the cause leaves a stale key, so a FLOOR seen before an attach never latches the grow after it),
++ * then the ceiling's room (its room term only while the room report is fresh; the
++ * report's age is read for the readout).  A peek: it marks no brink, takes no lock but the brink's
++ * leaf spinlock (cpte_grow_brink_get) and what the capacity cause has always taken
++ * (cpte_spill_cap_read: RCU and the leaf cpte_fenced_lock), never cpte_file_lock, and never waits
++ * for the size tick.  The attached bytes are the tick's (the ceiling's own readout,
++ * CPTE_SIZE_CEILING_BYTES).  No new lock and no L-rule: L1-L7 are the ctab entry's rules, and
++ * nothing here is an entry.  The room report's time is a plain word read once (cpte_size.c).
++ * Process context only, as the brink lock requires.
++ */
++enum cpte_ds cpte_disk_state(int nid, struct cpte_ds_in *in)
++{
++	u64 attached, ceil;
++
++	in->base = cpte_grow_base();
++	in->key = cpte_grow_latch_key();
++	in->now = jiffies;
++	in->left = cpte_grow_left_key(in->key, in->now, &in->latched);
++	in->cap = cpte_grow_cause(nid, &in->room, &in->floor);
++	in->pace = CPTE_SEG_NR;
++	in->room_known = cpte_size_room_is_known();
++	in->room_age = cpte_size_room_age(in->now);
++	in->prov_alive = atomic_read(&cpte_prov_alive);
++	in->wait_off = READ_ONCE(cpte_grow_wait_off);
++	attached = cpte_size_get(CPTE_SIZE_ATTACHED_BYTES);
++	ceil = cpte_size_ceiling_now(attached, true);
++	in->ceil_room_segs = ceil > attached ? div64_u64(ceil - attached, CPTE_FILE_SEG_BYTES) : 0;
++	return cpte_ds_of(in);
++}
++
++/*
++ * The length of a budget, T_grow + 10 s in jiffies (one allocation's holds, and the memcg forces
++ * between two attaches, stay under 40 s).  The knob is u32, so knob + 10000 wraps near 2^32
++ * (4294967290 + 10000 is 9994, a ~10 s budget).
++ * The knob is clamped first: the budget is then never less than the knob's own time, and at most
++ * msecs_to_jiffies(UINT_MAX).
++ */
++static unsigned long cpte_grow_budget_len(void)
++{
++	u32 ms = min_t(u32, READ_ONCE(cpte_grow_wait_ms), UINT_MAX - 10000);
++
++	return msecs_to_jiffies(ms + 10000);
++}
++
++/*
++ * Has the force clock of the current attach count run out at @now?  For the Q mark, which runs
++ * at the allocator's entry and takes no lock:
++ *
++ *   spent  <=>  start && seq == cpte_attach_seq && now >= start + T_grow + 10 s
++ *
++ * READ_ONCE of the pair cpte_force_clock and cpte_force_clock_clear write with WRITE_ONCE under
++ * cpte_grow_brink_lock.  A pair read across a write (an attach's restart or a clear between the
++ * two loads) gives one allocation a stale answer: it marks one task that the return-to-user wait
++ * then skips, or misses one mark the task's next allocation makes.  The return-to-user wait reads
++ * the clock under the lock.
++ */
++static bool cpte_force_clock_spent_lockfree(unsigned long now)
++{
++	unsigned long start = READ_ONCE(cpte_force_start);
++
++	return start && READ_ONCE(cpte_force_seq) == atomic_read(&cpte_attach_seq) &&
++	       !time_before(now, start + cpte_grow_budget_len());
++}
++
++/*
++ * Clear a force clock that started at or before @seen (jiffies) and count the clear in
++ * @why.  The next force then starts a new clock (cpte_force_clock: no start).  A clock started
++ * after @seen is left: the reading that asked for the clear is older than that force.
++ *
++ * A clear ends the waits that slept under the old clock (their
++ * done test reads the start, cpte_uwait_sleep; counted grow_user_wait_room), so it wakes
++ * cpte_grow_wq, after the brink lock is dropped: nothing is woken under the leaf lock.
++ * It also ends the Q hint (cpte_q_cancel), before the wake.
++ */
++static void cpte_force_clock_clear(unsigned long seen, enum cpte_grow_stat why)
++{
++	bool cleared = false;
++
++	spin_lock(&cpte_grow_brink_lock);
++	if (cpte_force_start && !time_after(cpte_force_start, seen)) {
++		WRITE_ONCE(cpte_force_start, 0);
++		cleared = true;
++	}
++	spin_unlock(&cpte_grow_brink_lock);
++	if (cleared) {
++		atomic_long_inc(&cpte_grow_stat[why]);
++		cpte_q_cancel();
++		cpte_grow_wake();
++	}
++}
++
++/*
++ * The force clock restarts when the tier is seen with room.
++ * Otherwise only an attach would restart it, so a clock left from an old episode (a burst forced
++ * once, then exited and freed its stored pages, with no attach) would refuse the first force of a
++ * grow hours later: a memcg OOM kill classed expired with the grow's window open.  The rule:
++ *
++ *   room_seen  <=>  state == ROOM && room >= P     (cap OK, at least P segments free)
++ *   room_seen  =>   force_start = 0                 (if the clock started at or before the read)
++ *
++ * With can_grow, ROOM is room >= P already; without it (no fresh room report, the ceiling full)
++ * cap OK reads ROOM at any room, and the room term keeps the rule to "the tier has P of room".
++ * A tier with P free is a tier reclaim can spill into again, so a new clock is granted only after
++ * the tier had room, and between two such readings with no attach the force still lasts at most
++ * T_grow + 10 s.  A want that drops and rises reads CATCHUP, GROWING or EXPIRED, never
++ * ROOM: its clock runs on.  Nothing else clears it: not a want's drop or rise, a wait's end, a
++ * fork or the passing of time (a task that pauses between its forces would escape a pause rule).
++ *
++ * Returns whether @in, @st saw the room (the tick stops at the first node that did).  @in and @st
++ * are one disk-state evaluation (cpte_disk_state); @in->now is its jiffies.
++ */
++static bool cpte_force_clock_room(const struct cpte_ds_in *in, enum cpte_ds st)
++{
++	if (st != CPTE_DS_ROOM || in->room < in->pace)
++		return false;
++	cpte_force_clock_clear(in->now, CPTE_GROW_FORCE_CLOCK_ROOM);
++	return true;
++}
++
++/*
++ * The sizing tick's look at the force clock, from cpte_file_want() (cpte_size.c's tick,
++ * once a second), so a tier that has room is seen with no charge at the limit.  Nothing is read
++ * while no clock runs.  Otherwise the disk state of each online node is read (a peek: it marks no
++ * brink) until one reads ROOM with P free; the room is the tier's, and a node with no staging
++ * table reads NOCHUNK.  Process context, no lock held; the evaluation takes only its leaf locks.
++ */
++static void cpte_force_clock_tick(void)
++{
++	struct cpte_ds_in in;
++	enum cpte_ds st;
++	bool running;
++	int nid;
++
++	spin_lock(&cpte_grow_brink_lock);
++	running = cpte_force_start;
++	spin_unlock(&cpte_grow_brink_lock);
++	if (!running)
++		return;
++	for_each_online_node(nid) {
++		st = cpte_disk_state(nid, &in);
++		if (cpte_force_clock_room(&in, st))
++			break;
++	}
++}
++
++/*
++ * The Q mark is at the allocator's entry, gated by a hint that
++ * reclaim refreshes.  Q makes the requesters wait at return to user while reclaim can still spill
++ * into the last P of disk room, so the grow, the btrfs kthreads and the handle holders get their
++ * memory from ordinary reclaim.  A slowpath trigger would miss the allocations kswapd serves, so
++ * the mark is at the allocator's entry, and reclaim, kswapd's included, says when the tier is
++ * short:
++ *
++ *   hint   cpte_spill_offer_now(nid): room < P && cpte_size_grow_coming()
++ *            => cpte_q_until = now + HZ   (written only when it is older than now + HZ / 2)
++ *   q_on   <=> now < cpte_q_until && !spent   (cpte_force_clock_spent_lockfree)
++ *
++ * The hint covers CATCHUP as a whole (cap OK, room under P) and GROWING (FLOOR and NOCHUNK have
++ * room under P).  It is written at most about twice a second, so the allocator's test reads a
++ * line that rarely changes.  Q is off one second after reclaim last saw the tier short, and off
++ * for good once the force clock is spent: the clock bounds Q as it bounds the return-to-user wait.
++ *
++ * The hint's details are at cpte_q_hint below: its site, its
++ * predicate (the return-to-user wait's, cpte_q_uwaits), its end (cpte_q_cancel) and its count
++ * (cpte_q_seq: one mark per task per hint, include/linux/cpte.h).
++ */
++bool cpte_q_on(unsigned long now)
++{
++	if (!time_before(now, READ_ONCE(cpte_q_until)))
++		return false;
++	return !cpte_force_clock_spent_lockfree(now);
++}
++
++/*
++ * The one predicate of the hint and the return-to-user
++ * wait (__cpte_user_return_wait, which serves the Q mark and the memcg force's mark):
++ *
++ *   uwaits(in, st)  <=>  in->base && (st == GROWING || (st == CATCHUP && in->room < Pq))
++ *
++ * Pq = CPTE_Q_PACE = CPTE_SEG_NR / 4 = 1024 segments; P (in->pace = CPTE_SEG_NR, the line between
++ * CATCHUP and ROOM) is unchanged.  Were all of CATCHUP to wait, a tier that one attach had
++ * lifted off the floor (3073 free < P) would go on making every task wait until the next attach.
++ *
++ * Rule: Pq + the floor must stay under the segments of the smallest chunk that attaches, so
++ * that one attach from the floor ends Q.  A 256 MiB chunk has 4095 segments (one page is the
++ * header), a 192 MiB chunk 3071, and the floor is the GC reserve (2): 1024 + 2 < 3071.
++ */
++static bool cpte_q_uwaits(const struct cpte_ds_in *in, enum cpte_ds st)
++{
++	long pq = CPTE_Q_PACE;
++
++	return in->base && (st == CPTE_DS_GROWING || (st == CPTE_DS_CATCHUP && in->room < pq));
++}
++
++/*
++ * The hint, at the store's read of the disk's room, in every store
++ * attempt: cpte_store_folio_body (anon, mm/cpte.c) and cpte_shmem_store_body (shmem,
++ * mm/cpte_shmem.c) pass @store true; cpte_spill_offer_now (MGLRU's closed list, mm/cpte_spill.c)
++ * passes false.  A hint in the offer alone, which classic LRU, NOIO and kswapd's stores
++ * never reach, would let a task fill the tier to the floor under no hint.  The rule:
++ *
++ *   hint(nid)  (at most one evaluation per jiffy per racing CPU, a lost race costing one extra
++ *               cpte_disk_state read; none while the hint has more than HZ / 2 left)
++ *     if !cpte_size_grow_coming(): no hint
++ *     if spent(now): no hint                  (before the jiffy's evaluation slot is taken)
++ *     st = cpte_disk_state(nid, &in)          (a peek: it marks no brink)
++ *     if cpte_q_uwaits(&in, st): cpte_q_seq += 1; cpte_q_until = now + HZ
++ *
++ * The spent clock is tested before the evaluation, not after it.  Once the
++ * clock is spent no hint can be written, so the evaluation (cpte_disk_state's brink lock and room
++ * scan, once per jiffy) is not made and the jiffy's slot is not taken.
++ *
++ * The hint is written by the evaluation that sees the return-to-user wait's predicate, so a hint is
++ * never on where the return-to-user wait would skip (room >= Pq, or no grow base) and Q needs no
++ * second test.  An attach or a cleared clock ends the hint at once (cpte_q_cancel).  The words are
++ * written with WRITE_ONCE and no lock: a race of two writers in one jiffy loses one count of
++ * cpte_q_seq or moves the end by a jiffy.
++ *
++ * Context: process context (reclaim's store, kswapd's included; the OOM verify pass's store;
++ * shmem's writeout; MGLRU's eviction; the debugfs readout), never IRQ.  The evaluation takes what
++ * cpte_disk_state takes, nothing more: the leaf cpte_grow_brink_lock, RCU (the room scan) and the
++ * leaf cpte_fenced_lock (cpte_spill_cap_read).  No caller holds either leaf lock:
++ * cpte_store_folio (shrink_folio_list, the folio locked) and cpte_shmem_store (shmem_writeout,
++ * the folio locked) hold only the folio lock; the OOM verify pass (cpte_verify_marked,
++ * mm/vmscan.c) stores through the same cpte_store_folio under oom_lock, a mutex, with the lruvec
++ * lock dropped for each offer, so it holds the folio lock and oom_lock only;
++ * cpte_spill_offer_now's callers (cpte_anon_closed from lru_gen_shrink_lruvec, no lock; the
++ * spill debugfs show, its locks dropped) hold none, and cpte_spill_offer_now itself takes the
++ * fenced lock in its own cpte_spill_cap_read before this.
++ * No new lock and no L-rule: L1-L7 are the ctab entry's rules, and nothing here
++ * is an entry.
++ */
++void cpte_q_hint(int nid, bool store)
++{
++	unsigned long now = jiffies;
++	struct cpte_ds_in in;
++	enum cpte_ds st;
++
++	if (!cpte_size_grow_coming())
++		return;
++	if (time_after(READ_ONCE(cpte_q_until), now + HZ / 2))
++		return;
++	if (cpte_force_clock_spent_lockfree(now))
++		return;
++	if (READ_ONCE(cpte_q_eval_j) == now)
++		return;
++	WRITE_ONCE(cpte_q_eval_j, now);
++	st = cpte_disk_state(nid, &in);
++	if (!cpte_q_uwaits(&in, st))
++		return;
++	WRITE_ONCE(cpte_q_seq, READ_ONCE(cpte_q_seq) + 1);
++	WRITE_ONCE(cpte_q_until, now + HZ);
++}
++
++/*
++ * Is current a thread of the registered provisioner's process (cpte_prov_tgid)?  It exempts the
++ * provisioner from the grow hold and Q, and gives the provisioner's kill class.  The provisioner
++ * is not held at may_oom: the provisioner's allocations are served by GR (cpte_gr) instead.
++ */
++bool cpte_grow_is_prov(void)
++{
++	int tgid = atomic_read(&cpte_prov_tgid);
++
++	return tgid && current->tgid == tgid;
++}
++
+ /*
+  * The registered thread (cpte_prov_hold), with a task_struct reference.  Written with WRITE_ONCE
+  * under cpte_file_lock by the registration and the holder's release; cpte_gr reads it with
+@@ -347,6 +977,21 @@ static int cpte_want_explicit(u64 bytes)
+ 	return ret;
+ }
+ 
++/*
++ * An attach is the room that throttle_rprime()'s sleepers wait for (in vmscan.c
++ * sleeps on VMSCAN_THROTTLE_WRITEBACK, HZ/10 at most), so it wakes them, as a store buffer
++ * that goes FREE wakes the BUSY ones.  The caller holds no cpte lock and no inode_lock.  A
++ * sleeper of another throttle reason on the same queue (writeback) wakes early and rescans,
++ * which is what a free buffer's wake already does.
++ */
++static void cpte_rprime_wake(void)
++{
++	int nid;
++
++	for_each_online_node(nid)
++		reclaim_throttle_wake_writeback(NODE_DATA(nid));
++}
++
+ static int cpte_file_attach(struct cpte_attach *a)
+ {
+ 	struct address_space *mapping;
+@@ -1358,6 +2003,54 @@ void cpte_file_put(struct cpte_file *f)
+ 
+ /* The control device: every ioctl needs CAP_SYS_ADMIN. */
+ 
++/*
++ * The provisioner's liveness.  CPTE_PROV_HOLD registers the ctl fd the
++ * provisioner keeps open for its whole run.  Only that fd counts: the provisioner opens and closes
++ * other ctl fds for each report and each attach, and their release says nothing about it.  One
++ * holder at a time; a second holder while the first is open is refused.
++ *
++ * A new holder clears the force clock (grow_force_clock_prov), before it
++ * counts as alive: with no provisioner nothing is forced (cpte_grow_base), so the first force
++ * under the new one starts a new clock, and a clock the previous run left cannot refuse it.
++ * The brink lock is a leaf, taken here under cpte_file_lock.
++ *
++ * With Q a task waits at return to user with no attach to end its return-to-user wait, so a clear
++ * at every registration would let a provisioner that closes and registers again restart the clock
++ * at will, and its requesters would wait clock after clock.  So a registration clears only a clock
++ * from an episode the tier has outlived:
++ *
++ *   clear  <=>  start && now >= start + 2 * (T_grow + 10 s)
++ *
++ * Every wait and force under that clock ended at start + T_grow + 10 s; a clock that runs, or
++ * was spent less than one length ago, is left, so its waits keep their end and its spent bound
++ * stays spent until an attach or a ROOM reading (cpte_force_clock_room) restarts it.
++ *
++ * A new holder records the registering thread, with a reference, for GR (cpte_gr_task:
++ * the pointer is only compared with current and never dereferenced outside cpte_file_lock; the
++ * reference keeps the task_struct from reuse).  A repeat registration on the held fd keeps the
++ * recorded thread.
++ */
++static int cpte_prov_hold(struct file *file)
++{
++	int ret = 0;
++
++	mutex_lock(&cpte_file_lock);
++	if (!cpte_prov_file) {
++		unsigned long now = jiffies;
++
++		now -= 2 * cpte_grow_budget_len();
++		cpte_force_clock_clear(now, CPTE_GROW_FORCE_CLOCK_PROV);
++		cpte_prov_file = file;
++		atomic_set(&cpte_prov_tgid, current->tgid);
++		atomic_set(&cpte_prov_alive, 1);
++		WRITE_ONCE(cpte_gr_task, get_task_struct(current));
++	} else if (cpte_prov_file != file) {
++		ret = -EBUSY;
++	}
++	mutex_unlock(&cpte_file_lock);
++	return ret;
++}
++
+ /*
+  * The holder's release: the provisioner is gone (exit, or killed).  Its room is no longer known,
+  * so the tier closes (cpte_size_grow_coming is false), and the waiters stop at once.
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+index 94b54baa2..a81778167 100644
+--- a/mm/cpte_internal.h
++++ b/mm/cpte_internal.h
+@@ -1041,6 +1041,7 @@ struct cpte_stage_node {
+ };
+ 
+ void cpte_promote_note(unsigned long w0, int nid, u64 memcg_id);
++void cpte_promote_stats_show(struct seq_file *m);
+ /*
+  * The GC's identity helpers, shared with the promotion (cpte_spill.c).  cpte_seg_id_same():
+  * the generation and sequence of a segment at a check.  cpte_disk_loc_same(): a DISK word's
+@@ -1112,6 +1113,24 @@ enum cpte_room {
+ 	CPTE_ROOM_NR,
+ };
+ 
++/*
++ * The capacity cause, the room cause without the OPEN-buffer
++ * walk: NOCHUNK (no chunk attached), else FLOOR (the unfenced free segments at or
++ * under the GC reserve floor @floor, or no attached chunk with a usable segment), else OK.  An
++ * OPEN buffer holds at most one segment, so it says nothing about capacity: the offer and
++ * the disk state (so the grow's kill-hold) read this, the store keeps cpte_spill_room_cause().
++ * @free is the unfenced free segment count; @room the segment scan's answer.  Pure, so KUnit
++ * tests it.
++ */
++static inline enum cpte_room cpte_room_cap(bool attached, bool room, long free, long floor)
++{
++	if (!attached)
++		return CPTE_NOROOM_NOCHUNK;
++	if (free <= floor || !room)
++		return CPTE_NOROOM_FLOOR;
++	return CPTE_ROOM_OK;
++}
++
+ enum cpte_room cpte_spill_room_cause(int nid);
+ enum cpte_room cpte_spill_cap_read(int nid, long *room, long *floor);
+ bool cpte_spill_offer_now(int nid);
+@@ -1241,6 +1260,46 @@ static inline unsigned long cpte_size_drop_rate(long prev_free, long cur_free, u
+ 	return div64_u64((u64)(prev_free - cur_free) * HZ, dt);
+ }
+ 
++/*
++ * The upper edge, in seconds, of the grow-latency bucket that holds the 99th percentile of the
++ * counts in @n (CPTE_GROW_LAT_BUCKETS of them, cpte_grow_lat_bucket's): bucket b ends at 2^b s.
++ * The open top bucket reports its own edge, 512 s.  0 with no grow counted.
++ */
++static inline unsigned long cpte_grow_lat_p99_of(const unsigned long *n)
++{
++	unsigned long total = 0, run = 0;
++	int b;
++
++	for (b = 0; b < CPTE_GROW_LAT_BUCKETS; b++)
++		total += n[b];
++	if (!total)
++		return 0;
++	for (b = 0; b < CPTE_GROW_LAT_BUCKETS - 1; b++) {
++		run += n[b];
++		if (run * 100 >= total * 99)
++			break;
++	}
++	return 1UL << b;
++}
++
++/*
++ * The jiffies left in a grow's window at @now.  T_grow (@t) is
++ * counted from the grow's brink, the first party at the brink (the first waiter or the provisioner
++ * held at may_oom), not from the want's rise: reclaim may make progress for a long time before
++ * anyone is at the brink, and that time is not the grow's to lose.  Before the brink (@brink_set
++ * false) nobody waits or is held, and the full @t only lets the first party in.  Once it has
++ * passed: 0.
++ * A @now before @brink (a racing reader saw jiffies before another party set the brink) gets @t.
++ * Pure, so KUnit tests it (cpte_spill_kunit.c), the jiffies wrap included.
++ */
++static inline unsigned long cpte_grow_left_at(unsigned long now, bool brink_set,
++					      unsigned long brink, unsigned long t)
++{
++	if (!brink_set || time_before(now, brink))
++		return t;
++	return time_before(now, brink + t) ? brink + t - now : 0;
++}
++
+ /*
+  * T_room, how long the provisioner's room report counts.
+  * 15 s: more than the provisioner's 10 s floor clock,
+@@ -1376,6 +1435,14 @@ static inline bool cpte_ds_offer(enum cpte_room cap)
+ 	return cap == CPTE_ROOM_OK || cap == CPTE_NOROOM_BUSY;
+ }
+ 
++static inline bool cpte_ds_rprime(enum cpte_ds st, enum cpte_room cause)
++{
++	if (cause == CPTE_NOROOM_BUSY)
++		return true;
++	return st == CPTE_DS_GROWING &&
++	       (cause == CPTE_NOROOM_FLOOR || cause == CPTE_NOROOM_NOCHUNK);
++}
++
+ /*
+  * The grow holds a kill off (cpte_grow_holds_kill) iff its own tests hold (@in->base:
+  * a grow coming, the wait on, the provisioner alive, no swap, stores on) and the state is
+@@ -1399,6 +1466,13 @@ static inline const char *cpte_room_cap_name(enum cpte_room cap)
+ 	return cap < CPTE_ROOM_NR ? names[cap] : "?";
+ }
+ 
++/*
++ * Pq, the room in segments under which CATCHUP waits
++ * (cpte_q_uwaits, cpte_file.c).  Pq + the GC floor must stay under the segments of the smallest
++ * chunk that attaches (4095 for 256 MiB), so one attach from the floor ends Q.
++ */
++#define CPTE_Q_PACE	(CPTE_SEG_NR / 4)
++
+ #if IS_ENABLED(CONFIG_CPTE_FILE)
+ enum cpte_ds cpte_disk_state(int nid, struct cpte_ds_in *in);
+ /* The hint at the store's room read and Q's state (cpte_file.c). */
+@@ -1426,6 +1500,18 @@ static inline enum cpte_ds cpte_disk_state(int nid, struct cpte_ds_in *in)
+ }
+ #endif
+ 
++/* Why a kill was classed nowait (grow_kill_nowait_why in cpte/spill). */
++enum cpte_nowait_why {
++	CPTE_NOWAIT_NOFS,
++	CPTE_NOWAIT_FREEZE,
++	CPTE_NOWAIT_NOSTORE,
++	CPTE_NOWAIT_PROV,
++	CPTE_NOWAIT_SITE,
++	CPTE_NOWAIT_MEMALLOC,
++	CPTE_NOWAIT_DYING,
++	CPTE_NOWAIT_NR,
++};
++
+ #if IS_ENABLED(CONFIG_CPTE_FILE)
+ bool cpte_file_grow_pending(void);
+ bool cpte_size_grow_coming(void);
+diff --git a/mm/cpte_shmem.c b/mm/cpte_shmem.c
+index 72ced8630..b9a0d9bbd 100644
+--- a/mm/cpte_shmem.c
++++ b/mm/cpte_shmem.c
+@@ -516,3 +516,30 @@ int cpte_shmem_charge(struct folio *folio, softleaf_t value, struct mm_struct *m
+ 
+ 	return mem_cgroup_cpte_charge_folio(folio, hdr->objcg, mm, gfp);
+ }
++
++/*
++ * A shmem load from the disk tier notes its segment for promotion, as
++ * the anon disk fault does (cpte_fault_disk).  The caller calls this once the folio is in the
++ * page cache: a load that loses the insert race is discarded and read again, and it must not
++ * count the same object twice toward the two-refault trigger.  The pin keeps the entry, so its
++ * state is the DISK state the load read, and w0 is the word it read (L7).  The memcg is the one
++ * cpte_shmem_charge() charged.
++ */
++void cpte_shmem_promote_note(struct folio *folio, softleaf_t value)
++{
++	struct ctab_entry *e = ctab_lookup(cpte_to_cid(value));
++	u64 memcg_id;
++
++	if (!e || cw1_state(atomic_long_read(&e->w1)) != CST_DISK)
++		return;
++	/*
++	 * A disk refault is counted here, once the insert has won.  A lost insert
++	 * (-EEXIST) frees the folio before this point and the caller reads the object again, so a
++	 * count taken at the charge would count that object twice.
++	 */
++	cpte_disk_refault(folio);
++	rcu_read_lock();
++	memcg_id = mem_cgroup_id(folio_memcg(folio));
++	rcu_read_unlock();
++	cpte_promote_note(READ_ONCE(e->w0), folio_nid(folio), memcg_id);
++}
+diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
+index ae7e1ee76..90359e940 100644
+--- a/mm/cpte_spill.c
++++ b/mm/cpte_spill.c
+@@ -433,6 +433,19 @@ static long gc_reserve_floor(void)
+ 	return CPTE_GC_RESERVE_SEGS;
+ }
+ 
++/*
++ * The disk room in segments, the FREE segments a store may take: the usable count (less
++ * the fenced chunks, which take no store) less the reserve, which is the GC's and not room.  Never
++ * negative: a count at or below the reserve is no room.
++ */
++long cpte_disk_room_segs(void)
++{
++	long segs = atomic_long_read(&cpte_disk_free_segs) - (long)cpte_disk_fenced_free() -
++		    gc_reserve_floor();
++
++	return segs > 0 ? segs : 0;
++}
++
+ static long rescue_floor(void) { return CPTE_RESCUE_FLOOR_SEGS; }
+ 
+ /*
+@@ -998,6 +1011,149 @@ static atomic_long_t cpte_tier_busy_pages;
+ /* Store buffers that went FREE while a reclaimer of their node was throttled (tier_wake). */
+ static atomic_long_t cpte_tier_wake;
+ 
++/*
++ * Only BUSY throttles.  BUSY (no store buffer of the node FREE or OPEN with
++ * room) is the one cause a completion ends; FLOOR and NOCHUNK need GC or an attach.
++ */
++static bool cpte_room_throttles(enum cpte_room room)
++{
++	if (room == CPTE_NOROOM_BUSY)
++		return true;
++	return false;
++}
++
++/*
++ * @nr_pages refused as BUSY.  They count in the refusing task's reclaim pass, which
++ * shrink_node() compares with the pages the pass reclaimed (throttle_tier_busy()).  A task not
++ * in reclaim (no reclaim_state: MADV_PAGEOUT, a direct shmem writer) only counts the total.
++ * The mover's refusals (@mover) go to their own per-pass count, of which the throttle
++ * takes at most SWAP_CLUSTER_MAX: shrink_slab() asks the mover once per memcg visited in a pass
++ * (MGLRU may revisit one), so one pass can count several of its batches.
++ */
++static void cpte_note_tier_busy(unsigned long nr_pages, bool mover)
++{
++	struct reclaim_state *rs = current->reclaim_state;
++
++	atomic_long_add(nr_pages, &cpte_tier_busy_pages);
++	if (!rs)
++		return;
++	if (mover)
++		rs->nr_tier_busy_mover += nr_pages;
++	else
++		rs->nr_tier_busy += nr_pages;
++}
++
++/*
++ * @nr refusals of the current task wait for the disk tier's grow, so they count
++ * in its shrink_node() pass (throttle_rprime()).  The count is the pass's reclaim_state word
++ * (nr_tier_rprime, next to the BUSY counts and zeroed with them), so no scan_control is reached
++ * from it.  A task not in reclaim counts nothing.
++ */
++static void cpte_rprime_note(unsigned long nr)
++{
++	struct reclaim_state *rs = current->reclaim_state;
++
++	if (rs)
++		rs->nr_tier_rprime += nr;
++}
++
++/*
++ * The throttle's last check (shrink_node()).  The room is read again just
++ * before the reclaimer would sleep, lock-free, so a fast device that has freed a buffer since
++ * the pass's refusals does not make it sleep.
++ */
++bool cpte_tier_busy_now(int nid)
++{
++	return cpte_room_throttles(cpte_spill_room_cause(nid));
++}
++
++/* throttle_rprime()'s refusal terms count only while the disk state of @nid is GROWING. */
++bool cpte_disk_growing(int nid)
++{
++	struct cpte_ds_in in;
++
++	return cpte_disk_state(nid, &in) == CPTE_DS_GROWING;
++}
++
++/*
++ * shrink_node()'s pass (throttle_rprime) refused more than it reclaimed, counting the refusals
++ * that wait for the grow, may sleep on IO and has not slept there in this reclaim call.  It
++ * sleeps if the tier is still busy for that sleep (tier_busy_now: BUSY, or FLOOR or
++ * NOCHUNK while GROWING, cpte_ds_rprime; FLOOR and NOCHUNK are the disk state's capacity cause,
++ * which does not flicker with the OPEN buffers) and the task is not exempt.  Exempt: the
++ * provisioner (its grow is what the others wait for), a task in a filesystem transaction
++ * (current->journal_info: it may hold what the provisioner's fallocate needs), and every kernel
++ * thread and user worker (reclaim_throttle() turns those other than kswapd away itself, and
++ * kswapd keeps its BUSY throttle only).  The caller sleeps iff this returns true, with no cpte
++ * lock held, so rprime_throttle counts the sleeps.
++ */
++bool cpte_rprime_pass(int nid)
++{
++	struct cpte_ds_in in;
++	enum cpte_ds st = cpte_disk_state(nid, &in);
++
++	if (!cpte_ds_rprime(st, in.cap) && !cpte_tier_busy_now(nid))
++		return false;
++	if (cpte_grow_is_prov() || current->journal_info ||
++	    (current->flags & (PF_KTHREAD | PF_USER_WORKER))) {
++		cpte_count(CPTE_ST_RPRIME_EXEMPT, 1);
++		return false;
++	}
++	cpte_count(CPTE_ST_RPRIME_PASS, 1);
++	cpte_count(CPTE_ST_RPRIME_THROTTLE, 1);
++	return true;
++}
++
++void cpte_spill_note_noroom(int nid, enum cpte_room cause)
++{
++	/* The refusals the grow trigger reads (cpte_noroom_grow_refusals). */
++	if (cause == CPTE_NOROOM_FLOOR || cause == CPTE_NOROOM_NOCHUNK)
++		cpte_rest_note();
++	atomic_long_inc(&cpte_noroom_cause[cause]);
++	/*
++	 * A FLOOR or NOCHUNK refusal of a task in reclaim waits for the grow
++	 * while the disk is GROWING, so it counts in throttle_rprime()'s sum for the task's pass.
++	 */
++	if ((cause == CPTE_NOROOM_FLOOR || cause == CPTE_NOROOM_NOCHUNK) &&
++	    current->reclaim_state && cpte_disk_growing(nid))
++		cpte_rprime_note(1);
++	/*
++	 * The FLOOR refusal a store meets first, at the room answer, before
++	 * cpte_seg_reserve is asked.  After the count above, so the kicked tick sees it rise.
++	 */
++	if (cause == CPTE_NOROOM_FLOOR)
++		cpte_size_floor_kick();
++	cpte_spill_note_direct(CPTE_DIRECT_REJECT_NOROOM);
++	/* The cause counter and the reclaim pass's signal count the same refusals. */
++	if (cpte_room_throttles(cause))
++		cpte_note_tier_busy(1, false);
++}
++
++/*
++ * The refusals the grow trigger reads (cpte_size_tick).  A tick that sees this sum rise
++ * asks for a grow even when the RAM tier holds no data to shrink: an incompressible burst fills the
++ * disk tier with an empty RAM tier, and FLOOR and NOCHUNK refusals are the disk asking for room.
++ */
++unsigned long cpte_noroom_grow_refusals(void)
++{
++	return atomic_long_read(&cpte_noroom_cause[CPTE_NOROOM_FLOOR]) +
++	       atomic_long_read(&cpte_noroom_cause[CPTE_NOROOM_NOCHUNK]);
++}
++
++/*
++ * The mover's scan of @nr pages moved nothing and the room read gives @cause.  A BUSY
++ * refusal counts all @nr in the pass's mover count, whose share of the pass's BUSY count is
++ * capped at SWAP_CLUSTER_MAX.  The mover itself never sleeps on it: the
++ * throttle is at the end of shrink_node()'s pass, in the reclaimer.
++ */
++void cpte_spill_note_mover_noroom(enum cpte_room cause, unsigned long nr)
++{
++	if (!cpte_room_throttles(cause))
++		return;
++	atomic_long_inc(&cpte_noroom_busy_mover);
++	cpte_note_tier_busy(nr, true);
++}
++
+ /*
+  * A staged store's counts (BIT(cpte_direct_stat) in @mask) are noted by its
+  * publisher, after cpte_publish_ram().  Noting them at stage would leave them raised
+@@ -1129,6 +1285,431 @@ bool cpte_disk_loc_same(const struct cpte_disk_loc *a, const struct cpte_disk_lo
+ 	       a->clen == b->clen && a->raw == b->raw;
+ }
+ 
++/*
++ * The refault trigger.  Two or more objects of one FULL segment
++ * refault within CPTE_PROMOTE_WINDOW_MS make the segment a promotion candidate.  The
++ * stamp of a segment is the jiffies (+1) of its last DISK refault; a fault that finds a
++ * stamp in the window of a FULL segment claims the trigger with a cmpxchg to 0, so one
++ * trigger per segment per window, even with two faulters.  A segment that is OPEN or
++ * IN_FLIGHT is served from staging, not from the device: its faults only set the stamp.
++ * A full ring counts the overflow and never blocks; this runs in the fault path, so it
++ * allocates nothing.
++ */
++static atomic_long_t cpte_promote_trigger = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_promote_queue_full = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_promote_popped = ATOMIC_LONG_INIT(0);
++
++/*
++ * The stamp of now: jiffies + 1, so that 0 stays "no stamp".  The one value that would
++ * be 0 (jiffies at 0xffffffff) is 1 instead; a stamp one tick off is harmless.
++ */
++static u32 promote_now(void)
++{
++	u32 now = (u32)jiffies + 1;
++
++	return now ? now : 1;
++}
++
++void cpte_promote_note(unsigned long w0, int nid, u64 memcg_id)
++{
++	struct cpte_disk_loc loc = cpte_disk_decode(w0);
++	struct cpte_fchunk *fc = cpte_fchunk_lookup(loc.fchunk);
++	struct cpte_stage_node *n;
++	u32 now, old;
++	bool full, trig = false;
++
++	if (nid < 0 || nid >= MAX_NUMNODES)
++		return;
++	n = READ_ONCE(cpte_stage_tab[nid]);
++	if (!fc || !n || !fc->promote_stamp || loc.segment >= fc->nr_segs)
++		return;
++	full = seg_flags(READ_ONCE(fc->segtab[loc.segment])) == CPTE_SEG_FULL;
++	now = promote_now();
++	old = READ_ONCE(fc->promote_stamp[loc.segment]);
++	if (full && old && (u32)(now - old) <= msecs_to_jiffies(CPTE_PROMOTE_WINDOW_MS)) {
++		/* Another faulter may have claimed it first: then this fault is not the trigger. */
++		trig = cmpxchg(&fc->promote_stamp[loc.segment], old, 0) == old;
++	} else {
++		WRITE_ONCE(fc->promote_stamp[loc.segment], now);
++	}
++	if (!trig)
++		return;
++
++	atomic_long_inc(&cpte_promote_trigger);
++	spin_lock(&n->promote_lock);
++	if ((n->promote_tail + 1) % CPTE_PROMOTE_QUEUE == n->promote_head) {
++		spin_unlock(&n->promote_lock);
++		atomic_long_inc(&cpte_promote_queue_full);
++		return;
++	}
++	n->promote_q[n->promote_tail] = (struct cpte_promote_req){
++		.fchunk = loc.fchunk, .seg = loc.segment, .memcg_id = memcg_id,
++	};
++	n->promote_tail = (n->promote_tail + 1) % CPTE_PROMOTE_QUEUE;
++	spin_unlock(&n->promote_lock);
++	if (cpte_spill_wq)
++		queue_work(cpte_spill_wq, &n->promote_work);
++}
++
++/*
++ * The promotion.  A popped request names a FULL segment and the memcg
++ * whose two faults triggered it.  The worker reads the segment as the GC reads a victim, walks its
++ * objects, and moves each live compressed object of that memcg from DISK back to RAM.  The move is
++ * a claim (LOCK|MOVE, ctab_claim_move), a copy into a zsmalloc slot, and the publish of STATE RAM
++ * in
++ * one cmpxchg: no write is waited for, because the bytes are on the segment already.  Each object
++ * the walk visits is counted once: promote_walked = moved + promote_skip_* + promote_abandon_zs
++ * + promote_commit_dead.  The skip reasons are in the order promote_one checks them (the identity
++ * in cpte_promote_stats_show sums PS_SKIP_RAW..PS_SKIP_GEN, so every skip reason must sit in that
++ * range).
++ */
++enum cpte_promote_stat {
++	PS_MEMCG_GONE, PS_STALE, PS_READ_ERR, PS_CRC_ERR,
++	PS_SKIP_RAW, PS_SKIP_BIG, PS_SKIP_GONE, PS_SKIP_STATE, PS_SKIP_ERR, PS_SKIP_COUNT,
++	PS_SKIP_LOC, PS_SKIP_MEMCG, PS_SKIP_MARGIN, PS_SKIP_HDR, PS_SKIP_CLAIM, PS_SKIP_GEN,
++	PS_ABANDON_ZS,
++	PS_MOVED, PS_BYTES, PS_WALKED,
++	PS_COMMIT_DEAD,
++	PS_NR
++};
++
++static const char * const cpte_promote_stat_name[PS_NR] = {
++	"promote_memcg_gone", "promote_stale", "promote_read_err", "promote_crc_err",
++	"promote_skip_raw", "promote_skip_big", "promote_skip_gone", "promote_skip_state",
++	"promote_skip_err", "promote_skip_count", "promote_skip_loc", "promote_skip_memcg",
++	"promote_skip_margin", "promote_skip_hdr", "promote_skip_claim", "promote_skip_gen",
++	"promote_abandon_zs",
++	"promote_moved", "promote_bytes",
++	"promote_walked", "promote_commit_dead",
++};
++
++static atomic_long_t cpte_promote_stat[PS_NR];
++
++static void promote_count(enum cpte_promote_stat what)
++{
++	atomic_long_inc(&cpte_promote_stat[what]);
++}
++
++/* A request's walk: its segment's identity at the pick, and the memcg that owns the faults. */
++struct promote_walk {
++	struct mem_cgroup *memcg;
++	u32 fchunk, seg;
++	int gen0;
++	u32 seq0;
++};
++
++/*
++ * Drops LOCK|MOVE of a claimed entry; the entry is freed here if this was its last reference
++ * (L3).
++ */
++static void promote_unclaim(u32 cid, struct ctab_entry *e)
++{
++	if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++		cpte_entry_free(cid, e);
++}
++
++/*
++ * True when a compressed object's le16 header does not name the object's clen.  The
++ * header's dlen must be clen - 2 (the store writes clen = dlen + 2) and a RAM dlen.  @dlen gets the
++ * header's dlen (0 when clen is too short to hold a header).
++ */
++static bool promote_hdr_bad(const u8 *payload, u32 clen, u32 *dlen)
++{
++	*dlen = clen >= 2 ? get_unaligned_le16(payload) & CPTE_HDR_DLEN_MASK : 0;
++	if (clen < 2 || *dlen == 0 || *dlen + 2 != clen)
++		return true;
++	return *dlen > CPTE_RAM_DLEN_MAX;
++}
++
++/*
++ * cpte_seg_walk's visitor: one object of the segment.  Each check is the first that fails, and
++ * counts that reason only.  False stops the walk (the node's memory is short: abandon_zs).
++ */
++static bool promote_one(u32 cid, u32 off, u32 clen, bool raw, const u8 *payload, void *arg)
++{
++	struct promote_walk *pw = arg;
++	struct cpte_disk_loc want = { .fchunk = pw->fchunk, .segment = pw->seg,
++				      .offset = off, .clen = clen, .raw = raw };
++	struct ctab_chunk_hdr *hdr;
++	struct ctab_entry *e;
++	struct cpte_fchunk *fc;
++	struct mem_cgroup *owner;
++	struct cpte_disk_loc cur;
++	unsigned long w1, old, new;
++	u32 seqc = 0;
++	int gen;
++
++	promote_count(PS_WALKED);
++	/* A raw object is a whole page: zsmalloc cannot hold PAGE_SIZE + 2 bytes. */
++	if (raw) {
++		promote_count(PS_SKIP_RAW);
++		return true;
++	}
++	/*
++	 * A compressed object over 3/4 page is on disk (the store sends it there), and
++	 * every RAM reader refuses it (dlen > CPTE_RAM_DLEN_MAX), so it must stay on disk.  The
++	 * check precedes the state checks, as the raw check does: the walk counts every such
++	 * object.
++	 */
++	if (clen > CPTE_RAM_DLEN_MAX + 2) {
++		promote_count(PS_SKIP_BIG);
++		return true;
++	}
++
++	rcu_read_lock();
++	e = ctab_lookup(cid);
++	if (!e) {
++		rcu_read_unlock();
++		promote_count(PS_SKIP_GONE);
++		return true;
++	}
++	w1 = atomic_long_read(&e->w1);
++	cur = cpte_disk_decode(READ_ONCE(e->w0));
++	if (cw1_state(w1) != CST_DISK) {
++		rcu_read_unlock();
++		promote_count(PS_SKIP_STATE);
++		return true;
++	}
++	/*
++	 * A disk read that failed latched CW1_ERR (cpte_fault_disk), and a
++	 * fault on the entry SIGBUSes until a later read clears the latch.  A move would
++	 * put a RAM copy behind a page that can only fail, and the good copy would keep ERR.  So
++	 * the entry stays on disk, and ERR is neither cleared nor retried here: the fault path
++	 * decides.
++	 */
++	if (w1 & CW1_ERR) {
++		rcu_read_unlock();
++		promote_count(PS_SKIP_ERR);
++		return true;
++	}
++	if (cw1_count(w1) == 0) {
++		rcu_read_unlock();
++		promote_count(PS_SKIP_COUNT);
++		return true;
++	}
++	if (!cpte_disk_loc_same(&cur, &want)) {
++		rcu_read_unlock();
++		promote_count(PS_SKIP_LOC);
++		return true;
++	}
++	hdr = ctab_lookup_hdr(cid);
++	/*
++	 * A chunk's objcg is NULL only when the memory controller was off, or the lruvec's memcg
++	 * already past css offline, at the chunk's allocation (cpte_lruvec_objcg()).  Such an
++	 * object has no owner whose headroom the move could charge, so it is not promoted.  The
++	 * root memcg's objects have its objcg and pass this test.
++	 */
++	if (!hdr->objcg) {
++		rcu_read_unlock();
++		promote_count(PS_SKIP_MEMCG);
++		return true;
++	}
++	/* The move charges the object's owner (the chunk's objcg): the headroom is the owner's. */
++	owner = obj_cgroup_memcg(hdr->objcg);
++	if (owner != pw->memcg) {
++		rcu_read_unlock();
++		promote_count(PS_SKIP_MEMCG);
++		return true;
++	}
++	if (mem_cgroup_cpte_margin(owner) < DIV_ROUND_UP(clen, PAGE_SIZE)) {
++		rcu_read_unlock();
++		promote_count(PS_SKIP_MARGIN);
++		return true;
++	}
++	/*
++	 * A compressed object's le16 header must name a dlen that is
++	 * clen - 2 (the store writes clen = dlen + 2, cpte.c stage) and is a RAM dlen.  The charge
++	 * is clen and the free uncharges dlen + 2 (cpte_ram_object_bytes): a disagreement leaves
++	 * the owner's cpte charge drifting forever.  The object stays on disk (a mismatch is
++	 * reported, never read past).  Raw objects never reach here: PS_SKIP_RAW returns first,
++	 * and a raw object has no header.
++	 */
++	{
++		u32 dlen;
++
++		if (promote_hdr_bad(payload, clen, &dlen)) {
++			rcu_read_unlock();
++			promote_count(PS_SKIP_HDR);
++			pr_warn_ratelimited(
++				"cpte promote: header != clen: cid %u chunk %u seg %u off %u clen %u dlen %u\n",
++				cid, pw->fchunk, pw->seg, off, clen, dlen);
++			return true;
++		}
++	}
++	if (!ctab_claim_move(e, CST_DISK)) {
++		rcu_read_unlock();
++		promote_count(PS_SKIP_CLAIM);
++		return true;
++	}
++	/* MOVE keeps the entry, and so its chunk, alive after the unlock (L3). */
++	rcu_read_unlock();
++	/* Under LOCK|MOVE the word cannot change: a move needs MOVE. */
++	cur = cpte_disk_decode(READ_ONCE(e->w0));
++	if (!cpte_disk_loc_same(&cur, &want)) {
++		promote_unclaim(cid, e);
++		promote_count(PS_SKIP_LOC);
++		return true;
++	}
++	/*
++	 * A fault can latch CW1_ERR after the snapshot above and before the
++	 * claim: its pin fails the read, sets ERR, and drops the pin.  The claim needed PIN == 0,
++	 * and no pin can be taken under LOCK (L6), so the word read here is final: an entry that
++	 * failed in that window stays on disk.
++	 */
++	if (atomic_long_read(&e->w1) & CW1_ERR) {
++		promote_unclaim(cid, e);
++		promote_count(PS_SKIP_ERR);
++		return true;
++	}
++	gen = cpte_seg_full_id(pw->fchunk, pw->seg, &seqc);
++	if (!cpte_seg_id_same(gen, seqc, pw->gen0, pw->seq0, true)) {
++		promote_unclaim(cid, e);
++		promote_count(PS_SKIP_GEN);
++		return true;
++	}
++	/* The segment is alive: the claimed object's bytes are still in its live (L7). */
++	rcu_read_lock();
++	fc = cpte_fchunk_lookup(pw->fchunk);
++	rcu_read_unlock();
++	if (WARN_ON_ONCE(!fc)) {
++		promote_unclaim(cid, e);
++		promote_count(PS_SKIP_GONE);
++		return true;
++	}
++	/* The copy first: a refused slot leaves the DISK word alone, and the walk stops. */
++	if (cpte_promote_copy(hdr, e, payload, clen)) {
++		promote_unclaim(cid, e);
++		promote_count(PS_ABANDON_ZS);
++		return false;
++	}
++	/* STATE DISK -> RAM, LOCK and MOVE off, COUNT, PIN and the shadow kept (L3, L6). */
++	old = atomic_long_read(&e->w1);
++	do {
++		new = (old & ~(CW1_STATE_MASK | CW1_LOCK | CW1_MOVE)) |
++		      (CST_RAM << CW1_STATE_SHIFT);
++	} while (!atomic_long_try_cmpxchg(&e->w1, &old, new));
++	/* The word we replaced held LOCK: this cmpxchg is its release (ctab_lock_enter). */
++	ctab_lock_leave();
++	/*
++	 * The entry was dropped while the claim held it (zap's drop, ctab_put_fast, does not wait
++	 * for LOCK): the copy is not wanted, so it is freed here and counted as a dead commit,
++	 * not a move.
++	 */
++	if (cw1_is_free(new)) {
++		cpte_entry_free(cid, e);
++		/* The commit: the source's live goes down after the publish. */
++		cpte_seg_live_sub(fc, pw->seg, CPTE_OBJ_HDR_BYTES + clen, NULL);
++		promote_count(PS_COMMIT_DEAD);
++		return true;
++	}
++	/* The commit: the source's live goes down after the publish. */
++	cpte_seg_live_sub(fc, pw->seg, CPTE_OBJ_HDR_BYTES + clen, NULL);
++	promote_count(PS_MOVED);
++	atomic_long_add(clen, &cpte_promote_stat[PS_BYTES]);
++	return true;
++}
++
++/*
++ * Drops the reference mem_cgroup_get_from_id() took.  Without MEMCG the lookup always returns NULL,
++ * so there is no reference to drop and no complete struct mem_cgroup to name.
++ */
++static void promote_put(struct mem_cgroup *memcg)
++{
++#if IS_ENABLED(CONFIG_MEMCG)
++	if (memcg)
++		css_put(&memcg->css);
++#else
++	(void)memcg;
++#endif
++}
++
++/* One request: the memcg (a reference), the segment's identity, the read, then the walk. */
++static void promote_request(struct cpte_stage_node *n, const struct cpte_promote_req *req)
++{
++	struct promote_walk pw = { .fchunk = req->fchunk, .seg = req->seg };
++	u32 off = 0, seq1 = 0;
++	int gen1 = 0, ret;
++
++	/* A reused id names another memcg's objects in this segment: the owner check drops them. */
++	pw.memcg = mem_cgroup_get_from_id(req->memcg_id);
++	if (!pw.memcg) {
++		promote_count(PS_MEMCG_GONE);
++		return;
++	}
++	pw.gen0 = cpte_seg_full_id(req->fchunk, req->seg, &pw.seq0);
++	if (pw.gen0 < 0) {
++		promote_count(PS_STALE);
++		goto put;
++	}
++	ret = cpte_seg_read(req->fchunk, req->seg, n->promote_pages, n->promote_buf);
++	if (ret) {
++		promote_count(PS_READ_ERR);
++		goto put;
++	}
++	/* The GC's after-read check: the same generation and sequence before and after. */
++	gen1 = cpte_seg_full_id(req->fchunk, req->seg, &seq1);
++	if (!cpte_seg_id_same(gen1, seq1, pw.gen0, pw.seq0, false)) {
++		promote_count(PS_STALE);
++		goto put;
++	}
++	if (cpte_seg_walk(n->promote_buf, &off, promote_one, &pw) == CPTE_WALK_BAD) {
++		/* A bad header is a symptom: counted, reported, the segment quarantined. */
++		promote_count(PS_CRC_ERR);
++		pr_warn_ratelimited("cpte promote: segment %u/%u: bad object at %u, quarantined\n",
++				    req->fchunk, req->seg, off);
++		cpte_gc_quarantine(req->fchunk, req->seg, pw.gen0, pw.seq0);
++	}
++put:
++	promote_put(pw.memcg);
++}
++
++/*
++ * The node's consumer.  The queue is popped one request at a time, each with its own walk.  The
++ * worker is one item per node, so its buffers are its own (cpte_spill_node_init).
++ */
++static void cpte_promote_work(struct work_struct *w)
++{
++	struct cpte_stage_node *n = container_of(w, struct cpte_stage_node, promote_work);
++	struct cpte_promote_req req;
++
++	for (;;) {
++		spin_lock(&n->promote_lock);
++		if (n->promote_head == n->promote_tail) {
++			spin_unlock(&n->promote_lock);
++			break;
++		}
++		req = n->promote_q[n->promote_head];
++		n->promote_head = (n->promote_head + 1) % CPTE_PROMOTE_QUEUE;
++		spin_unlock(&n->promote_lock);
++		atomic_long_inc(&cpte_promote_popped);
++		promote_request(n, &req);
++	}
++}
++
++void cpte_promote_stats_show(struct seq_file *m)
++{
++	long moved, skip = 0, abandon, dead, walked;
++	int i;
++
++	seq_printf(m, "promote_trigger %ld\npromote_queue_full %ld\npromote_popped %ld\n",
++		   atomic_long_read(&cpte_promote_trigger),
++		   atomic_long_read(&cpte_promote_queue_full),
++		   atomic_long_read(&cpte_promote_popped));
++	for (i = 0; i < PS_NR; i++)
++		seq_printf(m, "%s %ld\n", cpte_promote_stat_name[i],
++			   atomic_long_read(&cpte_promote_stat[i]));
++	/* The identity of the walk (promote_walk_sum = walked). */
++	for (i = PS_SKIP_RAW; i <= PS_SKIP_GEN; i++)
++		skip += atomic_long_read(&cpte_promote_stat[i]);
++	moved = atomic_long_read(&cpte_promote_stat[PS_MOVED]);
++	abandon = atomic_long_read(&cpte_promote_stat[PS_ABANDON_ZS]);
++	dead = atomic_long_read(&cpte_promote_stat[PS_COMMIT_DEAD]);
++	walked = atomic_long_read(&cpte_promote_stat[PS_WALKED]);
++	seq_printf(m, "promote_walk_sum %ld = moved %ld + skip %ld + abandon_zs %ld + commit_dead %ld\n",
++		   moved + skip + abandon + dead, moved, skip, abandon, dead);
++	seq_printf(m, "promote_walk_ok %d\n", walked == moved + skip + abandon + dead);
++}
++
+ /*
+  * Allocates a node's four buffers and its GC buffer.  Idempotent; cpte_store_init()
+  * calls it.
+@@ -2913,12 +3494,124 @@ unsigned long cpte_spill_ram_count(int nid, struct mem_cgroup *memcg)
+ 	return cold.ram + warm.ram;
+ }
+ 
++/*
++ * Some attached chunk has a free segment that a store could take (the test in
++ * cpte_spill_room_cause): not fenced and not detaching, as cpte_spill_dest_from() and the
++ * allocation (stage_alloc_seg) skip them.  A detaching chunk's free segments counted
++ * here made room say yes while the allocation refused: a store unmapped, compressed,
++ * failed (direct_reject_full) and restored: the fail-and-retry the answer must prevent.  The
++ * global count that cpte_spill_room_cause() reads after this walk still includes them for
++ * the detach window; it only bounds the reserve, and this walk decides.
++ *
++ * @attached is set when some chunk is attached and not detaching, usable or not, so
++ * that a refusal can tell "no chunk" (a closed tier) from "no free segment" (a full one).
++ */
++static bool cpte_seg_room_scan(bool *attached)
++{
++	struct cpte_fchunk *fc;
++	unsigned long id;
++	bool room = false;
++
++	*attached = false;
++	rcu_read_lock();
++	xa_for_each(&cpte_fchunks, id, fc) {
++		if (xa_is_zero(fc) || READ_ONCE(fc->detaching))
++			continue;
++		*attached = true;
++		if (!READ_ONCE(fc->fenced) && atomic_read(&fc->nr_free) > 0) {
++			room = true;
++			break;
++		}
++	}
++	rcu_read_unlock();
++	return room;
++}
++
+ /* Whether @nid has a staging node, that is, a disk tier is attached there. */
+ bool cpte_spill_has_stage(int nid)
+ {
+ 	return !!READ_ONCE(cpte_stage_tab[nid]);
+ }
+ 
++/*
++ * The disk tier can take more: a staging buffer is free on @nid, and some chunk
++ * has a free segment.  Otherwise count() reports nothing.
++ *
++ * The answer is CPTE_ROOM_OK, or the one cause of a refusal, so that the store's single
++ * room read also says why it was refused.  A refusal is no OPEN buffer with room and (no FREE
++ * buffer, the reserve floor reached, or no attached chunk with a usable free segment).  A
++ * refusal with every buffer busy also walks the chunks, to tell busy from full.  Precedence
++ * when more than one holds: nochunk > floor > busy.
++ */
++enum cpte_room cpte_spill_room_cause(int nid)
++{
++	struct cpte_stage_node *n = READ_ONCE(cpte_stage_tab[nid]);
++	bool free_buf = false, attached, room;
++	int i;
++
++	/* No staging node: no disk tier on @nid, as with no chunk attached. */
++	if (!n)
++		return CPTE_NOROOM_NOCHUNK;
++	/*
++	 * An OPEN buffer with room takes a direct object without a segment:
++	 * the mover's buffers are OPEN for most of a reclaim, so a FREE-only test
++	 * refuses the direct route nearly always.  stage_put() rechecks under the lock.
++	 *
++	 * A GC buffer is no room: it takes the GC's moves only (stage_put refuses a
++	 * direct object).  The GC's buffer is buf[4], outside this walk, so it is never
++	 * counted.  Counting it would make the store unmap and compress, then fail
++	 * (direct_reject_full)
++	 * and restore the PTEs: the fail-and-retry the answer must prevent.
++	 */
++	for (i = 0; i < CPTE_STAGE_PER_NODE; i++) {
++		struct cpte_stage *b = &n->buf[i];
++
++		if (READ_ONCE(b->state) == CPTE_STAGE_OPEN && !READ_ONCE(b->rescue) &&
++		    !cpte_buf_too_full(b))
++			return CPTE_ROOM_OK;
++		if (READ_ONCE(b->state) == CPTE_STAGE_FREE)
++			free_buf = true;
++	}
++	room = cpte_seg_room_scan(&attached);
++	if (!attached)
++		return CPTE_NOROOM_NOCHUNK;
++	/*
++	 * A store's segment must be above the GC's reserve.  The allocation reads the same
++	 * count, so the room answer and the allocation agree.  !room also covers every
++	 * attached chunk fenced (write errors fence a chunk): the tier has chunks but no
++	 * segment a store may take, so the cause is FLOOR (really full), not NOCHUNK.
++	 */
++	if (atomic_long_read(&cpte_disk_free_segs) - (long)cpte_disk_fenced_free() <=
++	    gc_reserve_floor() || !room)
++		return CPTE_NOROOM_FLOOR;
++	if (!free_buf)
++		return CPTE_NOROOM_BUSY;
++	return CPTE_ROOM_OK;
++}
++
++bool cpte_spill_room(int nid)
++{
++	return cpte_spill_room_cause(nid) == CPTE_ROOM_OK;
++}
++
++/*
++ * The capacity cause on @nid (cpte_room_cap): the room
++ * cause's NOCHUNK and FLOOR tests without its OPEN-buffer walk.  No staging node is
++ * NOCHUNK, as in the room cause.  The offer (cpte_spill_offer_now) and the disk state read it.
++ * cpte_spill_cap_read also gives the unfenced free segments (@room) and the reserve floor
++ * (@floor) the answer was made from, for the disk state (cpte_disk_state's room).
++ */
++enum cpte_room cpte_spill_cap_read(int nid, long *room, long *floor)
++{
++	bool attached = false, scan = false;
++
++	if (READ_ONCE(cpte_stage_tab[nid]))
++		scan = cpte_seg_room_scan(&attached);
++	*room = atomic_long_read(&cpte_disk_free_segs) - (long)cpte_disk_fenced_free();
++	*floor = gc_reserve_floor();
++	return cpte_room_cap(attached, scan, *room, *floor);
++}
++
+ /*
+  * The offer half of the closed rule: reclaim's question, "may a store open
+  * another segment on @nid now?", where cpte_spill_room_cause() answers "can a store take one
+diff --git a/mm/internal.h b/mm/internal.h
+index 63f5c5dac..591f95a71 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -335,7 +335,15 @@ enum cpte_store_result {
+ #ifdef CONFIG_CPTE
+ void cpte_attempted_mark(struct folio *folio);
+ void cpte_attempted_drop(struct folio *folio);
++/*
++ * The disk state of @nid is GROWING (mm/cpte_spill.c), and throttle_rprime()'s verdict on a
++ * shrink_node() pass (cpte_rprime_pass, mm/cpte_spill.c).  The refusals that wait for the grow
++ * count in the task's reclaim_state (nr_tier_rprime).
++ */
++bool cpte_disk_growing(int nid);
+ bool cpte_rprime_pass(int nid);
++/* Storage suspended: no cpte write or discard may be submitted.  Defined in mm/cpte.c. */
++bool cpte_storage_off(void);
+ #else
+ static inline void cpte_attempted_mark(struct folio *folio) { }
+ static inline void cpte_attempted_drop(struct folio *folio) { }
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index 6425ebb67..281a06a01 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -1582,11 +1582,12 @@ void mem_cgroup_update_lru_size(struct lruvec *lruvec, enum lru_list lru,
+ /**
+  * mem_cgroup_margin - calculate chargeable space of a memory cgroup
+  * @memcg: the memory cgroup
++ * @high: whether memory.high bounds the limit as well as memory.max
+  *
+  * Returns the maximum amount of memory @mem can be charged with, in
+  * pages.
+  */
+-static unsigned long mem_cgroup_margin(struct mem_cgroup *memcg)
++static unsigned long mem_cgroup_margin(struct mem_cgroup *memcg, bool high)
+ {
+ 	unsigned long margin = 0;
+ 	unsigned long count;
+@@ -1594,6 +1595,8 @@ static unsigned long mem_cgroup_margin(struct mem_cgroup *memcg)
+ 
+ 	count = page_counter_read(&memcg->memory);
+ 	limit = READ_ONCE(memcg->memory.max);
++	if (high)
++		limit = min(limit, READ_ONCE(memcg->memory.high));
+ 	if (count < limit)
+ 		margin = limit - count;
+ 
+@@ -1609,6 +1612,31 @@ static unsigned long mem_cgroup_margin(struct mem_cgroup *memcg)
+ 	return margin;
+ }
+ 
++/*
++ * The headroom of a memcg for a promotion's charge, in pages.  Only cpte calls it.
++ * The move's charge is forced: promote runs under PF_MEMALLOC, so try_charge goes past memory.max,
++ * and it records a memory.high overage only for a return to user space, which a kworker never
++ * reaches, and skips the reclaim.  So the check must hold the move back itself.  It is
++ * hierarchical: a move charges the owner and every ancestor, so the margin
++ * is the least of their headrooms, the root excepted (it is not charged).  Each headroom is
++ * memory.max or memory.high, whichever is lower, less the usage, and 0 at or over it: a memcg
++ * at or over its high would keep a forced charge with nothing to bring it back down.  The
++ * caller holds the RCU read lock (promote_one, around the owner); a child pins its parents, so
++ * the ancestors stay valid for the walk.
++ */
++#ifdef CONFIG_CPTE
++unsigned long mem_cgroup_cpte_margin(struct mem_cgroup *memcg)
++{
++	unsigned long margin = ULONG_MAX;
++
++	RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
++			 "mem_cgroup_cpte_margin: the caller must hold the RCU read lock");
++	for (; memcg && !mem_cgroup_is_root(memcg); memcg = parent_mem_cgroup(memcg))
++		margin = min(margin, mem_cgroup_margin(memcg, true));
++	return margin;
++}
++#endif
++
+ struct memory_stat {
+ 	const char *name;
+ 	unsigned int idx;
+@@ -1976,7 +2004,7 @@ static bool mem_cgroup_out_of_memory(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 	if (mutex_lock_killable(&oom_lock))
+ 		return true;
+ 
+-	if (mem_cgroup_margin(memcg) >= (1 << order))
++	if (mem_cgroup_margin(memcg, false) >= (1 << order))
+ 		goto unlock;
+ 
+ 	/*
+@@ -2807,7 +2835,7 @@ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 						    gfp_mask, reclaim_options, NULL);
+ 	psi_memstall_leave(&pflags);
+ 
+-	if (mem_cgroup_margin(mem_over_limit) >= nr_pages)
++	if (mem_cgroup_margin(mem_over_limit, false) >= nr_pages)
+ 		goto retry;
+ 
+ 	if (!drained) {
+diff --git a/mm/workingset.c b/mm/workingset.c
+index 1504f91cd..80d87910a 100644
+--- a/mm/workingset.c
++++ b/mm/workingset.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/memcontrol.h>
++#include <linux/anon_backing.h>
+ #include <linux/mm_inline.h>
+ #include <linux/writeback.h>
+ #include <linux/shmem_fs.h>
+@@ -189,6 +190,19 @@
+ #define EVICTION_MASK	(~0UL >> EVICTION_SHIFT)
+ #define EVICTION_MASK_ANON	(~0UL >> EVICTION_SHIFT_ANON)
+ 
++/*
++ * cpte's shadow is CPTE_SHADOW_BITS (46) wide, in word 1 of its entry.  The
++ * workingset bit, node id and memcg id keep the bits they have in the xarray
++ * value, and the eviction counter gets what is left: 46 - 1 - 6 - 16 = 23 bits
++ * with NODES_SHIFT=6 and MEM_CGROUP_ID_SHIFT=16, against 35 for anon.  The
++ * counter is bucketed (bucket_order_cpte), not truncated, so refault distances
++ * keep their scale.
++ */
++#define EVICTION_BITS_CPTE	(CPTE_SHADOW_BITS - WORKINGSET_SHIFT - \
++				 NODES_SHIFT - MEM_CGROUP_ID_SHIFT)
++#define EVICTION_SHIFT_CPTE	(BITS_PER_LONG - EVICTION_BITS_CPTE)
++#define EVICTION_MASK_CPTE	(~0UL >> EVICTION_SHIFT_CPTE)
++
+ /*
+  * Eviction timestamps need to be able to cover the full range of
+  * actionable refaults. However, bits are tight in the xarray
+@@ -198,22 +212,31 @@
+  * evictions into coarser buckets by shaving off lower timestamp bits.
+  */
+ static unsigned int bucket_order[ANON_AND_FILE] __read_mostly;
++/* cpte's shadow has fewer eviction bits, so its counter buckets sooner. */
++static unsigned int bucket_order_cpte __read_mostly;
+ 
+-static void *pack_shadow(int memcgid, pg_data_t *pgdat, unsigned long eviction,
+-			 bool workingset, bool file)
++/*
++ * One layout for every user, low bits first: workingset, node, memcg id,
++ * eviction.  @evict_mask is the budget for the eviction field, which is what
++ * differs between the xarray values (file, anon) and cpte's word 1.  The
++ * result is a plain word: the xarray callers wrap it with xa_mk_value().
++ */
++static unsigned long pack_shadow(int memcgid, pg_data_t *pgdat,
++				 unsigned long eviction, bool workingset,
++				 unsigned long evict_mask)
+ {
+-	eviction &= file ? EVICTION_MASK : EVICTION_MASK_ANON;
++	eviction &= evict_mask;
+ 	eviction = (eviction << MEM_CGROUP_ID_SHIFT) | memcgid;
+ 	eviction = (eviction << NODES_SHIFT) | pgdat->node_id;
+ 	eviction = (eviction << WORKINGSET_SHIFT) | workingset;
+ 
+-	return xa_mk_value(eviction);
++	return eviction;
+ }
+ 
+-static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
++static void unpack_shadow(unsigned long entry, unsigned long evict_mask,
++			  int *memcgidp, pg_data_t **pgdat,
+ 			  unsigned long *evictionp, bool *workingsetp)
+ {
+-	unsigned long entry = xa_to_value(shadow);
+ 	int memcgid, nid;
+ 	bool workingset;
+ 
+@@ -226,13 +249,14 @@ static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
+ 
+ 	*memcgidp = memcgid;
+ 	*pgdat = NODE_DATA(nid);
+-	*evictionp = entry;
++	*evictionp = entry & evict_mask;
+ 	*workingsetp = workingset;
+ }
+ 
+ #ifdef CONFIG_LRU_GEN
+ 
+-static void *lru_gen_eviction(struct folio *folio)
++static unsigned long lru_gen_eviction(struct folio *folio,
++				      unsigned long evict_mask)
+ {
+ 	int hist;
+ 	unsigned long token;
+@@ -248,8 +272,8 @@ static void *lru_gen_eviction(struct folio *folio)
+ 	struct pglist_data *pgdat = folio_pgdat(folio);
+ 	unsigned short memcg_id;
+ 
+-	BUILD_BUG_ON(LRU_GEN_WIDTH + LRU_REFS_WIDTH >
+-		     BITS_PER_LONG - max(EVICTION_SHIFT, EVICTION_SHIFT_ANON));
++	/* The token must fit the narrowest budget, cpte's. */
++	BUILD_BUG_ON(LRU_GEN_WIDTH + LRU_REFS_WIDTH > EVICTION_BITS_CPTE);
+ 
+ 	rcu_read_lock();
+ 	memcg = folio_memcg(folio);
+@@ -263,53 +287,67 @@ static void *lru_gen_eviction(struct folio *folio)
+ 	memcg_id = mem_cgroup_private_id(memcg);
+ 	rcu_read_unlock();
+ 
+-	return pack_shadow(memcg_id, pgdat, token, workingset, type);
++	return pack_shadow(memcg_id, pgdat, token, workingset, evict_mask);
+ }
+ 
+ /*
+- * Tests if the shadow entry is for a folio that was recently evicted.
+- * Fills in @lruvec, @token, @workingset with the values unpacked from shadow.
++ * The lruvec a shadow names, with its token and workingset bit.  The caller
++ * holds the RCU read lock, which keeps the memcg (and so the lruvec) alive.
+  */
+-static bool lru_gen_test_recent(void *shadow, struct lruvec **lruvec,
+-				unsigned long *token, bool *workingset, bool file)
++static struct lruvec *lru_gen_shadow_lruvec(unsigned long entry,
++					    unsigned long evict_mask,
++					    unsigned long *token,
++					    bool *workingset)
+ {
+ 	int memcg_id;
+-	unsigned long max_seq;
+ 	struct mem_cgroup *memcg;
+ 	struct pglist_data *pgdat;
+ 
+-	unpack_shadow(shadow, &memcg_id, &pgdat, token, workingset);
++	unpack_shadow(entry, evict_mask, &memcg_id, &pgdat, token, workingset);
+ 
+ 	memcg = mem_cgroup_from_private_id(memcg_id);
+-	*lruvec = mem_cgroup_lruvec(memcg, pgdat);
++	return mem_cgroup_lruvec(memcg, pgdat);
++}
++
++/*
++ * Tests if the shadow entry is for a folio that was recently evicted.
++ * Fills in @lruvec, @token, @workingset with the values unpacked from shadow.
++ */
++static bool lru_gen_test_recent(unsigned long entry, unsigned long evict_mask,
++				struct lruvec **lruvec, unsigned long *token,
++				bool *workingset)
++{
++	unsigned long max_seq;
++
++	*lruvec = lru_gen_shadow_lruvec(entry, evict_mask, token, workingset);
+ 
+ 	max_seq = READ_ONCE((*lruvec)->lrugen.max_seq);
+-	max_seq &= (file ? EVICTION_MASK : EVICTION_MASK_ANON) >> LRU_REFS_WIDTH;
++	max_seq &= evict_mask >> LRU_REFS_WIDTH;
+ 
+ 	return abs_diff(max_seq, *token >> LRU_REFS_WIDTH) < MAX_NR_GENS;
+ }
+ 
+-static void lru_gen_refault(struct folio *folio, void *shadow)
++/*
++ * Apply the refault test's result (@recent, @token, @workingset, as
++ * lru_gen_test_recent() returned them for the shadow's @lruvec) to @folio.
++ * The caller holds the RCU read lock.
++ */
++static void lru_gen_refault_apply(struct folio *folio, struct lruvec *lruvec,
++				  bool recent, unsigned long token,
++				  bool workingset)
+ {
+-	bool recent;
+ 	int hist, tier, refs;
+-	bool workingset;
+-	unsigned long token;
+-	struct lruvec *lruvec;
+ 	struct lru_gen_folio *lrugen;
+ 	int type = folio_is_file_lru(folio);
+ 	int delta = folio_nr_pages(folio);
+ 
+-	rcu_read_lock();
+-
+-	recent = lru_gen_test_recent(shadow, &lruvec, &token, &workingset, type);
+ 	if (lruvec != folio_lruvec(folio))
+-		goto unlock;
++		return;
+ 
+ 	mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + type, delta);
+ 
+ 	if (!recent)
+-		goto unlock;
++		return;
+ 
+ 	lrugen = &lruvec->lrugen;
+ 
+@@ -330,24 +368,54 @@ static void lru_gen_refault(struct folio *folio, void *shadow)
+ 		mod_lruvec_state(lruvec, WORKINGSET_RESTORE_BASE + type, delta);
+ 	} else
+ 		set_mask_bits(&folio->flags.f, LRU_REFS_MASK, (refs - 1UL) << LRU_REFS_PGOFF);
+-unlock:
++}
++
++static void lru_gen_refault(struct folio *folio, unsigned long entry,
++			    unsigned long evict_mask)
++{
++	bool recent;
++	bool workingset;
++	unsigned long token;
++	struct lruvec *lruvec;
++
++	rcu_read_lock();
++	recent = lru_gen_test_recent(entry, evict_mask, &lruvec, &token,
++				     &workingset);
++	lru_gen_refault_apply(folio, lruvec, recent, token, workingset);
+ 	rcu_read_unlock();
+ }
+ 
+ #else /* !CONFIG_LRU_GEN */
+ 
+-static void *lru_gen_eviction(struct folio *folio)
++static unsigned long lru_gen_eviction(struct folio *folio,
++				      unsigned long evict_mask)
+ {
+-	return NULL;
++	return 0;
+ }
+ 
+-static bool lru_gen_test_recent(void *shadow, struct lruvec **lruvec,
+-				unsigned long *token, bool *workingset, bool file)
++static bool lru_gen_test_recent(unsigned long entry, unsigned long evict_mask,
++				struct lruvec **lruvec, unsigned long *token,
++				bool *workingset)
+ {
+ 	return false;
+ }
+ 
+-static void lru_gen_refault(struct folio *folio, void *shadow)
++static void lru_gen_refault(struct folio *folio, unsigned long entry,
++			    unsigned long evict_mask)
++{
++}
++
++static inline struct lruvec *lru_gen_shadow_lruvec(unsigned long entry,
++						   unsigned long evict_mask,
++						   unsigned long *token,
++						   bool *workingset)
++{
++	return NULL;
++}
++
++static inline void lru_gen_refault_apply(struct folio *folio,
++					 struct lruvec *lruvec, bool recent,
++					 unsigned long token, bool workingset)
+ {
+ }
+ 
+@@ -381,18 +449,12 @@ void workingset_age_nonresident(struct lruvec *lruvec, unsigned long nr_pages)
+ 	} while ((lruvec = parent_lruvec(lruvec)));
+ }
+ 
+-/**
+- * workingset_eviction - note the eviction of a folio from memory
+- * @target_memcg: the cgroup that is causing the reclaim
+- * @folio: the folio being evicted
+- *
+- * Return: a shadow entry to be stored in @folio->mapping->i_pages in place
+- * of the evicted @folio so that a later refault can be detected.
+- */
+-void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
++static unsigned long __workingset_eviction(struct folio *folio,
++					   struct mem_cgroup *target_memcg,
++					   unsigned long evict_mask,
++					   unsigned int bucket)
+ {
+ 	struct pglist_data *pgdat = folio_pgdat(folio);
+-	int file = folio_is_file_lru(folio);
+ 	unsigned long eviction;
+ 	struct lruvec *lruvec;
+ 	int memcgid;
+@@ -403,32 +465,66 @@ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
+ 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
+ 
+ 	if (lru_gen_enabled())
+-		return lru_gen_eviction(folio);
++		return lru_gen_eviction(folio, evict_mask);
+ 
+ 	lruvec = mem_cgroup_lruvec(target_memcg, pgdat);
+ 	/* XXX: target_memcg can be NULL, go through lruvec */
+ 	memcgid = mem_cgroup_private_id(lruvec_memcg(lruvec));
+ 	eviction = atomic_long_read(&lruvec->nonresident_age);
+-	eviction >>= bucket_order[file];
++	eviction >>= bucket;
+ 	workingset_age_nonresident(lruvec, folio_nr_pages(folio));
+ 	return pack_shadow(memcgid, pgdat, eviction,
+-			   folio_test_workingset(folio), file);
++			   folio_test_workingset(folio), evict_mask);
+ }
+ 
+ /**
+- * workingset_test_recent - tests if the shadow entry is for a folio that was
+- * recently evicted. Also fills in @workingset with the value unpacked from
+- * shadow.
+- * @shadow: the shadow entry to be tested.
+- * @file: whether the corresponding folio is from the file lru.
+- * @workingset: where the workingset value unpacked from shadow should
+- * be stored.
+- * @flush: whether to flush cgroup rstat.
++ * workingset_eviction - note the eviction of a folio from memory
++ * @target_memcg: the cgroup that is causing the reclaim
++ * @folio: the folio being evicted
+  *
+- * Return: true if the shadow is for a recently evicted folio; false otherwise.
++ * Return: a shadow entry to be stored in @folio->mapping->i_pages in place
++ * of the evicted @folio so that a later refault can be detected.
+  */
+-bool workingset_test_recent(void *shadow, bool file, bool *workingset,
+-				bool flush)
++void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
++{
++	int file = folio_is_file_lru(folio);
++
++	return xa_mk_value(__workingset_eviction(folio, target_memcg,
++				file ? EVICTION_MASK : EVICTION_MASK_ANON,
++				bucket_order[file]));
++}
++
++#ifdef CONFIG_CPTE
++/**
++ * workingset_eviction_cpte - note the eviction of an anon folio that cpte stores
++ * @folio: the folio being stored: locked, charged, frozen at count 0
++ * @target: the memcg whose reclaim evicts it (vmscan's sc->target_mem_cgroup,
++ *	NULL for global reclaim)
++ *
++ * As for swap, the memcg recorded is the reclaimer's, so the refault distance
++ * is measured against its nonresident clock.  The folio's own memcg only takes
++ * the refault's counters and LRU placement.  With MGLRU the memcg is the
++ * folio's, as lru_gen_eviction() always did, and @target is unused.
++ *
++ * Return: the word 1 shadow, or 0 (no information) if it would not fit.
++ */
++unsigned long workingset_eviction_cpte(struct folio *folio,
++				       struct mem_cgroup *target)
++{
++	unsigned long shadow = __workingset_eviction(folio, target,
++						     EVICTION_MASK_CPTE,
++						     bucket_order_cpte);
++
++	if (WARN_ON_ONCE(shadow >> CPTE_SHADOW_BITS))
++		return 0;
++	return shadow;
++}
++#endif
++
++static bool __workingset_test_recent(unsigned long entry, bool file,
++				     unsigned long evict_mask,
++				     unsigned int bucket, bool *workingset,
++				     bool flush)
+ {
+ 	struct mem_cgroup *eviction_memcg;
+ 	struct lruvec *eviction_lruvec;
+@@ -438,20 +534,21 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset,
+ 	int memcgid;
+ 	struct pglist_data *pgdat;
+ 	unsigned long eviction;
++	bool cpte_on;
+ 
+ 	if (lru_gen_enabled()) {
+ 		bool recent;
+ 
+ 		rcu_read_lock();
+-		recent = lru_gen_test_recent(shadow, &eviction_lruvec, &eviction,
+-					     workingset, file);
++		recent = lru_gen_test_recent(entry, evict_mask, &eviction_lruvec,
++					     &eviction, workingset);
+ 		rcu_read_unlock();
+ 		return recent;
+ 	}
+ 
+ 	rcu_read_lock();
+-	unpack_shadow(shadow, &memcgid, &pgdat, &eviction, workingset);
+-	eviction <<= bucket_order[file];
++	unpack_shadow(entry, evict_mask, &memcgid, &pgdat, &eviction, workingset);
++	eviction <<= bucket;
+ 
+ 	/*
+ 	 * Look up the memcg associated with the stored ID. It might
+@@ -508,8 +605,7 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset,
+ 	 * longest time, so the occasional inappropriate activation
+ 	 * leading to pressure on the active list is not a problem.
+ 	 */
+-	refault_distance = ((refault - eviction) &
+-			    (file ? EVICTION_MASK : EVICTION_MASK_ANON));
++	refault_distance = ((refault - eviction) & evict_mask);
+ 
+ 	/*
+ 	 * Compare the distance to the existing workingset size. We
+@@ -523,7 +619,10 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset,
+ 		workingset_size += lruvec_page_state(eviction_lruvec,
+ 						     NR_INACTIVE_FILE);
+ 	}
+-	if (mem_cgroup_get_nr_swap_pages(eviction_memcg) > 0) {
++	/* With the cpte store on, anon can also go to the store. */
++	cpte_on = cpte_anon_store_on();
++	if (cpte_on ? mem_cgroup_anon_backing_present(eviction_memcg) :
++		      mem_cgroup_get_nr_swap_pages(eviction_memcg) > 0) {
+ 		workingset_size += lruvec_page_state(eviction_lruvec,
+ 						     NR_ACTIVE_ANON);
+ 		if (file) {
+@@ -537,44 +636,43 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset,
+ }
+ 
+ /**
+- * workingset_refault - Evaluate the refault of a previously evicted folio.
+- * @folio: The freshly allocated replacement folio.
+- * @shadow: Shadow entry of the evicted folio.
++ * workingset_test_recent - tests if the shadow entry is for a folio that was
++ * recently evicted. Also fills in @workingset with the value unpacked from
++ * shadow.
++ * @shadow: the shadow entry to be tested.
++ * @file: whether the corresponding folio is from the file lru.
++ * @workingset: where the workingset value unpacked from shadow should
++ * be stored.
++ * @flush: whether to flush cgroup rstat.
+  *
+- * Calculates and evaluates the refault distance of the previously
+- * evicted folio in the context of the node and the memcg whose memory
+- * pressure caused the eviction.
++ * Return: true if the shadow is for a recently evicted folio; false otherwise.
+  */
+-void workingset_refault(struct folio *folio, void *shadow)
++bool workingset_test_recent(void *shadow, bool file, bool *workingset,
++			    bool flush)
++{
++	return __workingset_test_recent(xa_to_value(shadow), file,
++				file ? EVICTION_MASK : EVICTION_MASK_ANON,
++				bucket_order[file], workingset, flush);
++}
++
++/*
++ * The classic LRU's half of a refault, once the test has run: the counters
++ * and the activation of @folio, from @recent and the shadow's @workingset bit.
++ */
++static void workingset_refault_apply(struct folio *folio, bool recent,
++				     bool workingset)
+ {
+ 	bool file = folio_is_file_lru(folio);
+ 	struct mem_cgroup *memcg;
+ 	struct lruvec *lruvec;
+-	bool workingset;
+ 	long nr;
+ 
+-	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
+-
+-	if (lru_gen_enabled()) {
+-		lru_gen_refault(folio, shadow);
+-		return;
+-	}
+-
+-	/*
+-	 * The activation decision for this folio is made at the level
+-	 * where the eviction occurred, as that is where the LRU order
+-	 * during folio reclaim is being determined.
+-	 *
+-	 * However, the cgroup that will own the folio is the one that
+-	 * is actually experiencing the refault event. Make sure the folio is
+-	 * locked to guarantee folio_memcg() stability throughout.
+-	 */
+ 	nr = folio_nr_pages(folio);
+ 	memcg = get_mem_cgroup_from_folio(folio);
+ 	lruvec = mem_cgroup_lruvec(memcg, folio_pgdat(folio));
+ 	mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + file, nr);
+ 
+-	if (!workingset_test_recent(shadow, file, &workingset, true))
++	if (!recent)
+ 		goto out;
+ 
+ 	folio_set_active(folio);
+@@ -590,6 +688,162 @@ void workingset_refault(struct folio *folio, void *shadow)
+ 	mem_cgroup_put(memcg);
+ }
+ 
++/*
++ * The refault of a folio whose shadow is @entry, in the budget @evict_mask
++ * and bucketing @bucket of the user that recorded it.  The folio is anon or
++ * file as its LRU says, and must be charged.
++ */
++static void __workingset_refault(struct folio *folio, unsigned long entry,
++				 unsigned long evict_mask, unsigned int bucket)
++{
++	bool file = folio_is_file_lru(folio);
++	bool workingset;
++	bool recent;
++
++	if (lru_gen_enabled()) {
++		lru_gen_refault(folio, entry, evict_mask);
++		return;
++	}
++
++	/*
++	 * The activation decision for this folio is made at the level
++	 * where the eviction occurred, as that is where the LRU order
++	 * during folio reclaim is being determined.
++	 *
++	 * However, the cgroup that will own the folio is the one that
++	 * is actually experiencing the refault event. Make sure the folio is
++	 * locked to guarantee folio_memcg() stability throughout.
++	 */
++	recent = __workingset_test_recent(entry, file, evict_mask, bucket,
++					  &workingset, true);
++	workingset_refault_apply(folio, recent, workingset);
++}
++
++/**
++ * workingset_refault - Evaluate the refault of a previously evicted folio.
++ * @folio: The freshly allocated replacement folio.
++ * @shadow: Shadow entry of the evicted folio.
++ *
++ * Calculates and evaluates the refault distance of the previously
++ * evicted folio in the context of the node and the memcg whose memory
++ * pressure caused the eviction.
++ */
++void workingset_refault(struct folio *folio, void *shadow)
++{
++	bool file = folio_is_file_lru(folio);
++
++	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
++
++	__workingset_refault(folio, xa_to_value(shadow),
++			     file ? EVICTION_MASK : EVICTION_MASK_ANON,
++			     bucket_order[file]);
++}
++
++#ifdef CONFIG_CPTE
++/*
++ * workingset_test_cpte(), and with @flush false the retest of
++ * workingset_refault_cpte(), which must not sleep.
++ */
++static bool __workingset_test_cpte(unsigned long shadow,
++				   struct cpte_refault *ref, bool flush)
++{
++	struct lruvec *lruvec;
++
++	ref->shadow = shadow;
++	ref->token = 0;
++	ref->lru_gen = lru_gen_enabled();
++	ref->recent = false;
++	ref->workingset = false;
++	if (!shadow)
++		return false;
++	if (ref->lru_gen) {
++		rcu_read_lock();
++		ref->recent = lru_gen_test_recent(shadow, EVICTION_MASK_CPTE,
++						  &lruvec, &ref->token,
++						  &ref->workingset);
++		rcu_read_unlock();
++	} else {
++		ref->recent = __workingset_test_recent(shadow, false,
++						       EVICTION_MASK_CPTE,
++						       bucket_order_cpte,
++						       &ref->workingset, flush);
++	}
++	return ref->recent && ref->workingset;
++}
++
++/**
++ * workingset_test_cpte - The refault test of an anon folio that cpte stored,
++ * taken before the folio is filled.
++ * @shadow: word 1's shadow, as workingset_eviction_cpte() returned it; 0 means
++ *	nothing was recorded, so there is nothing to test
++ * @ref: the test's result, for workingset_refault_cpte()
++ *
++ * The test runs before the fill so that the fill can count as a memory stall
++ * (psi_memstall_enter()) on the same rule as swap_read_folio(): there the
++ * stall is counted when workingset_refault() has set PG_workingset, which it
++ * does for a recent shadow whose workingset bit is set.  The result is then
++ * applied, once, by workingset_refault_cpte(): the test is not repeated, so
++ * the counters see the decision the stall was counted on.  With MGLRU the
++ * apply also requires the shadow's lruvec to be the folio's; the test cannot
++ * check that (a shmem folio is charged after its fill), so a refault charged
++ * to another memcg than the evicting one (it went offline) counts a stall
++ * that swap would not.
++ *
++ * Return: true if the refault restores the folio as workingset (a stall).
++ */
++bool workingset_test_cpte(unsigned long shadow, struct cpte_refault *ref)
++{
++	return __workingset_test_cpte(shadow, ref, true);
++}
++
++/**
++ * workingset_refault_cpte - Apply the refault test of an anon folio that cpte
++ * stored and now restores.
++ * @folio: the filled folio, charged and locked, not yet on the LRU
++ * @ref: workingset_test_cpte()'s result for this folio's shadow
++ *
++ * Does not sleep: the anon fault calls it under the PTL, once its PTE is won
++ * (cpte_fault_install()), so that a racer that loses the PTE counts nothing.
++ */
++void workingset_refault_cpte(struct folio *folio,
++			     const struct cpte_refault *ref)
++{
++	struct cpte_refault now;
++	unsigned long token;
++	struct lruvec *lruvec;
++	bool workingset;
++
++	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
++	VM_WARN_ON_ONCE_FOLIO(folio_is_file_lru(folio), folio);
++
++	if (!ref->shadow)
++		return;
++	/*
++	 * The LRU was switched (lru_gen/enabled) during the fill: the result is
++	 * the other LRU's, so test again under the current one.
++	 * Without the stats flush, which may sleep: the caller may hold the PTL.
++	 */
++	if (ref->lru_gen != lru_gen_enabled()) {
++		__workingset_test_cpte(ref->shadow, &now, false);
++		ref = &now;
++	}
++	if (!ref->lru_gen) {
++		workingset_refault_apply(folio, ref->recent, ref->workingset);
++		return;
++	}
++	/*
++	 * The lruvec is looked up again: the test's RCU section could not
++	 * span the fill, which sleeps.  Only the lruvec is taken from it.
++	 */
++	rcu_read_lock();
++	lruvec = lru_gen_shadow_lruvec(ref->shadow, EVICTION_MASK_CPTE, &token,
++				       &workingset);
++	lru_gen_refault_apply(folio, lruvec, ref->recent, ref->token,
++			      ref->workingset);
++	rcu_read_unlock();
++}
++#endif
++
+ /**
+  * workingset_activation - note a page activation
+  * @folio: Folio that is being activated.
+@@ -791,12 +1045,13 @@ static struct lock_class_key shadow_nodes_key;
+ 
+ static int __init workingset_init(void)
+ {
+-	unsigned int timestamp_bits, timestamp_bits_anon;
++	unsigned int timestamp_bits, timestamp_bits_anon, timestamp_bits_cpte;
+ 	struct shrinker *workingset_shadow_shrinker;
+ 	unsigned int max_order;
+ 	int ret = -ENOMEM;
+ 
+ 	BUILD_BUG_ON(BITS_PER_LONG < EVICTION_SHIFT);
++	BUILD_BUG_ON(EVICTION_BITS_CPTE <= 0);
+ 	/*
+ 	 * Calculate the eviction bucket size to cover the longest
+ 	 * actionable refault distance, which is currently half of
+@@ -806,14 +1061,18 @@ static int __init workingset_init(void)
+ 	 */
+ 	timestamp_bits = BITS_PER_LONG - EVICTION_SHIFT;
+ 	timestamp_bits_anon = BITS_PER_LONG - EVICTION_SHIFT_ANON;
++	timestamp_bits_cpte = BITS_PER_LONG - EVICTION_SHIFT_CPTE;
+ 	max_order = fls_long(totalram_pages() - 1);
+ 	if (max_order > (BITS_PER_LONG - EVICTION_SHIFT))
+ 		bucket_order[WORKINGSET_FILE] = max_order - timestamp_bits;
+ 	if (max_order > timestamp_bits_anon)
+ 		bucket_order[WORKINGSET_ANON] = max_order - timestamp_bits_anon;
+-	pr_info("workingset: timestamp_bits=%d (anon: %d) max_order=%d bucket_order=%u (anon: %d)\n",
+-		timestamp_bits, timestamp_bits_anon, max_order,
+-		bucket_order[WORKINGSET_FILE], bucket_order[WORKINGSET_ANON]);
++	if (max_order > timestamp_bits_cpte)
++		bucket_order_cpte = max_order - timestamp_bits_cpte;
++	pr_info("workingset: timestamp_bits=%d (anon: %d, cpte: %d) max_order=%d bucket_order=%u (anon: %d, cpte: %u)\n",
++		timestamp_bits, timestamp_bits_anon, timestamp_bits_cpte,
++		max_order, bucket_order[WORKINGSET_FILE],
++		bucket_order[WORKINGSET_ANON], bucket_order_cpte);
+ 
+ 	workingset_shadow_shrinker = shrinker_alloc(SHRINKER_NUMA_AWARE |
+ 						    SHRINKER_MEMCG_AWARE,
+-- 
+2.98.0
+

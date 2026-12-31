@@ -1,0 +1,8 @@
+[    9.106863] 524155 pages RAM
+PUBBENCH-STOP ph[    9.106864] 0 pages HighMem/MovableOnly
+ Node 0 active_anon:1 inactive_anon:2
+ase 1 reason oom[    9.106864] 23498 pages reserved
+ held_before_byt[    9.106865] 0 pages cma reserved
+es 7247757312
+[    9.106865] 0 pages hwpoisoned
+PUBBENCH-RESULT arm=1 case=main block=0 s_b=846323133671560150 stop=oom stop_phase=3 datafail=0 oom_kills=1 apps_started=12 apps_killed=1 apps_lost=0 memtotal_kb=2002632 held_stop_bytes=7516192768 m4_bytes=7247757312 p5_bytes=0 total_ns=1813509515886

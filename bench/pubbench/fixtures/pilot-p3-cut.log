@@ -1,0 +1,28 @@
+11 736658007 oom held_bytes 3221[    9.106828] Node 0 DMA: 1*4kB (U) 1*8kB (U) 1*16kB (M) 2*32kB (UM) 4*64kB (UM) 0*128kB 0*256kB 1*512kB (U) 1*1024kB (M) 1*2048kB (M) 1*4096kB (M) = 8028kB
+225472
+[    9.106838] Node 0 DMA32: 2*4kB (ME) 7*8kB (UE) 18*16kB (UME) 8*32kB (UE) 34*64kB (UME) 148*128kB (UME) 5*256kB (ME) 6*512kB (UME) 0*1024kB 1*2048kB (U) 4*4096kB (M) = 44512kB
+[    9.106854] Node 0 hugepages_total=0 hugepages_free=0 hugepages_surp=0 hugepages_size=1048576kB
+[    9.106855] Node 0 hugepages_total=0 hugepages_free=0 hugepages_surp=0 hugepages_size=2048kB
+[    9.106856] 3987 total pagecache pages
+[    9.106857] 2884 pages in swap cache
+[    9.106857] Free swap  = 0kB
+[    9.106858] Total swap = 2097148kB
+[    9.106863] 524155 pages RAM
+PUBBENCH-STOP ph[    9.106864] 0 pages HighMem/MovableOnly
+ase 1 reason oom[    9.106864] 23498 pages reserved
+ held_before_byt[    9.106865] 0 pages cma reserved
+es 2952790016
+[    9.106865] 0 pages hwpoisoned
+[    9.106870] Memory cgroup min protection 0kB -- low protection 0kB
+PUBBENCH-P1 apps[    9.106871] Tasks state (memory values in pages):
+ 12 held_bytes 3[    9.106872] [  pid  ]   uid  tgid total_vm      rss rss_anon rss_file rss_shmem pgtables_bytes swapents oom_score_adj name
+221225472 target[    9.106875] [    146]     0   146      401        0        0        0         0    36864       13             0 sh
+_pages 1001314 h[    9.106878] [    196]     0   196      398        0        0        0         0    40960        8             0 sh
+ave_pages 720896[    9.106880] [    197]     0   197      395        1        1        0         0    36864        5             0 tee
+[    9.106882] [    198]     0   198      681      679      118        6       555    45056        0         -1000 pubgen
+[    9.106884] [    199]     0   199    66199      409       16        2       391   561152    65560             0 pubgen
+[    9.106886] [    200]     0   200    66199      411       16        2       393   561152    65560             0 pubgen
+[    9.106888] [    201]     0   201    66199      393       16        2       375   561152    65560             0 pubgen
+
+PUBBENCH-RESULT arm=1 case=main block=0 s_b=846323133671560150 stop=oom stop_phase=1 datafail=0 oom_kills=1 apps_started=12 apps_killed=1 apps_lost=0 memtotal_kb=2002628 held_stop_bytes=3221225472 m4_bytes=2952790016 p5_bytes=2952790016 total_ns=1813509515886
+PUBBENCH-CONFIG arm=1 case=main memtotal_kb=2002628 memavail_kb=1858956 app_mb=256 fill_x=2.00 cap_x=12.00 switches=200 add_sw=2 idle_s=1800 stall_s=60 sample_s=30 phases=1,2,3,4,5 prov_pid=0 kswapd_pid=57 oom_base=0 mix=20/40/30/10

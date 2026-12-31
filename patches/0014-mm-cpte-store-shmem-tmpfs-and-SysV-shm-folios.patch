@@ -1,0 +1,1438 @@
+From 10aefe0836e238c17956ffceb2fd7432f69bb44c Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:11 +0000
+Subject: [PATCH 14/29] mm/cpte: store shmem, tmpfs and SysV shm folios
+
+Extend the RAM tier to shmem folios, which covers tmpfs, memfd and SysV
+shared memory.  A shmem folio is referenced by its page cache slot, not
+by PTEs, so the slot plays the part that a PTE plays for anon: a stored
+folio's slot holds the cpte value entry (cpte_entry(cid), as an anon PTE
+holds a swap value), and that slot owns the entry's single COUNT.
+
+shmem_writeout() offers an uptodate folio to the tier before the swap
+checks.  A large folio is split first, as on the path without THP swap,
+and the split counts as a THP swap-out fallback either way (the counting
+moves to shmem_count_swpout_fallback() for both paths).  The store runs
+in three steps around the entry's LOCK: shmem_cpte_charge() takes the
+inode's swap accounting before the compressor context and the freeze;
+shmem_cpte_detach(), under LOCK, takes the folio out of the page cache
+and puts the value in its slot; shmem_cpte_charge_done() undoes the
+charge if the store did not finish.  A folio the tier refuses goes on to
+the swap path unchanged.
+
+Reclaim gets the stored folio back as the new AOP_CPTE_STORED, locked
+and out of the page cache.  pageout() turns that into a new PAGE_FREED
+result, and shrink_folio_list() freezes the folio at the isolation's
+reference and frees it, as the lazyfree path does; a racing lookup that
+still holds a reference makes the freeze fail, and the racer frees the
+folio.  A large folio that was split before the store is counted once.
+A direct writer (shmem_write_folio(), as used by TTM's backup and i915)
+keeps the writeout contract: 0 with the folio unlocked.
+
+A lookup that finds a cpte value calls shmem_cpte_swapin().  It pins the
+entry, allocates and fills a folio, and then follows
+shmem_swapin_folio() step by step (charge, insert with the value as the
+expected entry, workingset refault, LRU add, accounting), drops the
+slot's COUNT and leaves the folio dirty, since it is now the only copy
+of the data.  A busy pin (LOCK held, or PIN saturated) reschedules and
+then sleeps between tries instead of spinning through the lookup.  An
+unreadable value turns the slot into the poison marker that a failed
+swap-in leaves.  shmem_swapin_folio() gains a settle argument for the
+truncate/hole-punch lookup, which cannot retry: it poisons the slot on a
+failed read instead of keeping it.  Truncate drops the slot's COUNT and
+counts the page as a freed swap page, so the inode leaves the swaplist.
+shmem_cpte_unuse() faults every cpte value of every inode on the
+swaplist back in; the drain added later in this series calls it.
+
+The store takes the entry's LOCK before the mapping's xa_lock, the
+exception to the order documented in
+Documentation/admin-guide/mm/cpte.rst ("Lock order"), added later in
+this series.  shmem_writeout() also sets the attempted mark on a folio
+the tier refused; the mark's two helpers are declared here, and their
+definitions come later in this series.
+
+With CONFIG_CPTE=n, these changes are visible.  shmem_swapin_folio()
+takes the settle argument, which only the cpte swap-in reads, so it has
+no effect; the truncate lookup passes true and the other callers false.
+shmem_count_swpout_fallback() now does the fallback counting that
+shmem_writeout() did inline, for the swap path's split: the same events
+are counted, once per split.  The kernel-doc of shmem_writeout() lists
+the return values.  AOP_CPTE_STORED and PAGE_FREED are new values that
+nothing returns, so the new case in shrink_folio_list() is not reached.
+The three store steps, shmem_cpte_charge(), shmem_cpte_detach() and
+shmem_cpte_charge_done(), and the helper that joins the swaplist, which
+the first one uses, are built, and nothing calls them.  The rest of the
+cpte code of mm/shmem.c (the store call, the swap-in and the unuse) is
+under IS_ENABLED(CONFIG_CPTE), and mm/cpte_shmem.c is built only with
+CONFIG_CPTE.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ include/linux/fs.h |   2 +
+ mm/Makefile        |   1 +
+ mm/cpte_internal.h |  30 +++
+ mm/cpte_shmem.c    | 518 +++++++++++++++++++++++++++++++++++++++++++
+ mm/internal.h      |  16 ++
+ mm/shmem.c         | 540 +++++++++++++++++++++++++++++++++++++++++++--
+ mm/vmscan.c        |  32 +++
+ 7 files changed, 1126 insertions(+), 13 deletions(-)
+ create mode 100644 mm/cpte_shmem.c
+
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+index 5b3a100ab..191266d4e 100644
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -326,6 +326,8 @@ struct iattr {
+ enum positive_aop_returns {
+ 	AOP_WRITEPAGE_ACTIVATE	= 0x80000,
+ 	AOP_TRUNCATED_PAGE	= 0x80001,
++	/* cpte took the folio: it is out of the page cache, locked. */
++	AOP_CPTE_STORED		= 0x80002,
+ };
+ 
+ /*
+diff --git a/mm/Makefile b/mm/Makefile
+index 60d6f2a77..6147063ef 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -122,6 +122,7 @@ obj-$(CONFIG_ZSMALLOC)	+= zsmalloc.o
+ obj-$(CONFIG_ZSMALLOC_KUNIT_TEST) += zsmalloc_kunit.o
+ obj-$(CONFIG_CPTE)	+= cpte_ctab.o
+ obj-$(CONFIG_CPTE)	+= cpte.o
++obj-$(CONFIG_CPTE)	+= cpte_shmem.o
+ obj-$(CONFIG_GENERIC_EARLY_IOREMAP) += early_ioremap.o
+ obj-$(CONFIG_CMA)	+= cma.o
+ obj-$(CONFIG_NUMA) += numa.o
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+index 8e57cd79a..a87669aa6 100644
+--- a/mm/cpte_internal.h
++++ b/mm/cpte_internal.h
+@@ -420,6 +420,22 @@ static inline bool cpte_poor_fits(int err, unsigned int dlen)
+ 	return err == -EINVAL || (!err && dlen > CPTE_RAM_DLEN_MAX);
+ }
+ 
++/*
++ * The admission of a marked folio.  cpte_attempted_marked()
++ * is true when the mark is honoured.  A marked folio
++ * with no room is refused by
++ * cpte_attempted_refuses(); a marked folio with room goes raw to the disk, with no compression.
++ * @verify (the reclaim pass is at priority 0 and not under ignore_references)
++ * makes cpte_attempted_marked() false, so the store treats the folio as unmarked; each such
++ * offer of a set mark is counted once.  Under MGLRU @verify is the kill-site verify
++ * pass's offer (sc->cpte_verify), not priority 0.
++ * *@verified says that @verify ignored a set mark.  The store's commit failures then
++ * leave the mark as the result says (a GOOD result whose RAM-tier
++ * allocation failed with no room is refused with the flag not set), so a GOOD result drops it.
++ */
++bool cpte_attempted_marked(struct folio *folio, bool verify, bool *verified);
++bool cpte_attempted_refuses(bool marked, bool may_direct);
++
+ /*
+  * The low 12 bits of a compressed object's le16 header are its dlen; the high bits are the
+  * algorithm (cpte.c CPTE_HDR_ALG_SHIFT).  Promotion checks the dlen against the object's clen.
+@@ -727,6 +743,7 @@ enum cpte_room {
+ 
+ enum cpte_room cpte_spill_room_cause(int nid);
+ void cpte_spill_note_noroom(int nid, enum cpte_room cause);
++bool cpte_spill_has_stage(int nid);
+ extern atomic_long_t cpte_disk_attached_segs;
+ 
+ #if IS_ENABLED(CONFIG_CPTE_FILE)
+@@ -978,6 +995,19 @@ void cpte_stat_max(enum cpte_stat s, long v);
+ void cpte_put_count(u32 cid);
+ void cpte_entry_free(u32 cid, struct ctab_entry *e);
+ void cpte_fill_folio(struct folio *folio, unsigned long fill);
++/* shmem.c: fault every cpte value back into the page cache, all inodes. */
++int shmem_cpte_unuse(void);
++/* cpte_shmem.c: the shmem side of the store and the load. */
++bool cpte_shmem_store(struct folio *folio, struct mem_cgroup *target,
++		      bool non_reclaim, bool verify, bool *attempt);
++int cpte_shmem_pin(struct address_space *mapping, pgoff_t index, softleaf_t value,
++		   unsigned long *shadow);
++void cpte_shmem_unpin(softleaf_t value);
++void cpte_shmem_consume(softleaf_t value);
++int cpte_shmem_fill(struct folio *folio, softleaf_t value);
++int cpte_shmem_charge(struct folio *folio, softleaf_t value, struct mm_struct *mm,
++		      gfp_t gfp);
++void cpte_shmem_promote_note(struct folio *folio, softleaf_t value);
+ bool cpte_store_ready(int nid);
+ bool cpte_store_commits(void);
+ enum cpte_room cpte_shmem_direct_room(int nid);
+diff --git a/mm/cpte_shmem.c b/mm/cpte_shmem.c
+new file mode 100644
+index 000000000..72ced8630
+--- /dev/null
++++ b/mm/cpte_shmem.c
+@@ -0,0 +1,518 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * cpte for shmem, tmpfs, memfd and SysV shm.
++ *
++ * A shmem folio lives in the page cache, not in PTEs, so the page cache slot is
++ * the reference that a PTE is for anon.  A cpte page's slot holds the cpte value
++ * entry (cpte_entry(cid), as the swap value of an anon PTE is), and the entry's
++ * COUNT is 1 for that slot.  There is no INFLIGHT state: the store stages the
++ * object with the entry's LOCK held, so a loader's pin is refused until the
++ * publish, and the slot holds the value only after the staging.
++ *
++ * The xarray and the inode accounting are in shmem.c (shmem_writeout(),
++ * shmem_swapin_folio(), shmem_free_swap(), shmem_cpte_detach(),
++ * shmem_cpte_swapin()).  This file is the cpte side of each step.
++ *
++ * Lock order: the store takes the entry's LOCK, then the mapping's i_pages xa_lock
++ * (shmem_cpte_detach(), under LOCK).  The order has no cycle, because nothing spins on
++ * LOCK while it holds an xa_lock: ctab_lock() (cpte_stage_ram()) and ctab_lock_for_commit()
++ * (the gc and spill movers) run with no xa_lock held, and cpte_shmem_pin() takes the
++ * entry only under its xa_lock, through ctab_pin(), which fails while LOCK is held and
++ * never spins.  PIN is an atomic cmpxchg, and no lock is held across a sleep.
++ */
++#include <linux/cpte.h>
++#include <linux/debugfs.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/leafops.h>
++#include <linux/magic.h>
++#include <linux/mm.h>
++#include <linux/namei.h>
++#include <linux/pagemap.h>
++#include <linux/seq_file.h>
++#include <linux/shmem_fs.h>
++#include <linux/swapops.h>
++#include <linux/uaccess.h>
++#include <linux/xarray.h>
++#include "acomp_pcpu.h"
++#include "cpte_internal.h"
++#include "internal.h"
++
++/*
++ * A refused store with the route open but no room (all staging buffers in flight) is
++ * noted as the anon store's refusal is (no flush request; a too-full buffer is sealed
++ * at its append).  The refusal is counted as a no-room reject of the direct route, so a
++ * test can tell it from a poor folio or a closed route.  A nid with no staging node has
++ * no disk tier, so that is a closed route, not a full one, and nothing is noted.
++ */
++static void cpte_shmem_noroom(int nid, enum cpte_room room)
++{
++	if (!cpte_store_commits() || !cpte_spill_has_stage(nid))
++		return;
++	/*
++	 * @room is the cause the store's room read gave.  OK means no read was made (the
++	 * route was closed at the store's check and has opened since), so no room refusal either.
++	 */
++	if (room == CPTE_ROOM_OK)
++		return;
++	cpte_spill_note_noroom(nid, room);
++}
++
++
++/*
++ * The store (steps 1-5 below), called from shmem_writeout() with the folio locked,
++ * uptodate, unmapped and at count 2.  Reclaim (!non_reclaim) holds the page
++ * cache's reference and the isolation's.  A direct writer (shmem_write_folio:
++ * TTM's backup, i915's writeback) holds the page cache's and its own.  Its
++ * caller, shmem_writeout(), has drained this CPU's LRU-add batch, so the folio
++ * is on the LRU, which holds no reference, and the freeze of 2 is usually
++ * reached.  Another CPU's batch can still hold a reference: the freeze then
++ * fails, and the store is refused (the caller takes the swap path).
++ *
++ * True: the folio is out of the page cache, its slot holds the cpte value, and
++ * it is at count 1 (the caller's or the isolation's).  Reclaim then frees it as
++ * PAGE_FREED; a direct writer unlocks it and drops its reference.  False:
++ * nothing has changed and the caller takes the swap path.
++ *
++ * The freeze of the page-cache reference (step 2) is what keeps a lookup from
++ * taking a reference while the slot changes.  Every failure before the detach
++ * leaves the folio as it was; after it there is none.
++ */
++static bool cpte_shmem_store_body(struct folio *folio, struct mem_cgroup *target,
++				  bool non_reclaim, bool verify, bool *attempt)
++{
++	int nid = folio_nid(folio);
++	int class = folio_test_workingset(folio) ? CTAB_WARM : CTAB_COLD;
++	struct acomp_pcpu_ctx *ctx = NULL;
++	struct ctab_entry *e;
++	unsigned long fill = 0;
++	unsigned int dlen = 0;
++	bool same = false;
++	bool compressed;	/* cpte_compress_folio()'s answer */
++	bool cerr_busy = false;	/* the ctx-busy answer: only a NOIO store gets one */
++	bool gated = false;	/* the compressor failed with room: the raw fallback */
++	bool route;		/* the disk route is open (commit mode) */
++	bool may_direct = false;	/* the disk has room for this store */
++	enum cpte_room room = CPTE_ROOM_OK;	/* the room read's cause */
++	bool direct = false;	/* the object is a disk object: raw or above 3/4 page */
++	bool poor = false;	/* the result was POOR before the stage (the mark) */
++	bool flagged = false;	/* the folio was marked when offered (honoured, raw) */
++	bool verified;		/* a verify offer ignored a set mark */
++	/* The stage's direct counts, noted after the publish. */
++	unsigned int dnote = 0;
++	bool compfail = false;	/* the raw object is a compressor failure's fallback */
++	int err;
++	int cerr = 0;		/* the compressor's errno */
++	void *value;
++	struct inode *inode = folio->mapping->host;
++	long nr = folio_nr_pages(folio);
++	u32 cid;
++
++	*attempt = false;
++	cpte_count(CPTE_ST_STORE_ATTEMPT, 1);
++	if (!cpte_store_ready(nid)) {
++		cpte_attempted_drop(folio);	/* no compression ran */
++		cpte_count(CPTE_ST_STORE_REJECT_ALLOC, 1);
++		return false;
++	}
++	/*
++	 * With stores off (cpte_disable's drain, store_mode 0 or 1) nothing is prepared:
++	 * no entry, no charge, no compression; the folio goes on to the swap path.  Its mark is
++	 * kept: an off store says nothing about the folio's content.  The check after the
++	 * compression stays, for a mode cleared while this store runs (the disable
++	 * path's synchronize_srcu() waits for this store, which must then not commit).
++	 */
++	if (!cpte_store_commits()) {
++		cpte_count(CPTE_ST_STORE_ABORT_FORCED, 1);
++		return false;
++	}
++	/*
++	 * Step 1 (as the anon precheck): the disk has room for this store, so a
++	 * compressor failure below goes raw to it.  Without room a POOR compression is
++	 * refused; abort mode stores nothing.
++	 * The route is read once: read twice, a mode change to COMMIT between the reads
++	 * would give may_direct with no room read (room's OK default).
++	 *
++	 * Q's hint first, at every store attempt (reclaim's and the
++	 * direct writers'); the folio lock only is held (cpte_q_hint).
++	 */
++	cpte_q_hint(nid, true);
++	route = cpte_store_commits();
++	if (route)
++		room = cpte_shmem_direct_room(nid);
++	may_direct = route && room == CPTE_ROOM_OK;
++	/*
++	 * Like the anon store, a marked folio with no room is refused before the charge
++	 * and the entry, and the mark stays.  With room it is stored raw below, no compression.
++	 */
++	gated = cpte_attempted_marked(folio, verify, &verified);
++	if (cpte_attempted_refuses(gated, may_direct)) {
++		cpte_count(CPTE_ST_ATTEMPT_USED, 1);
++		/* No room for it is noted, as the POOR refusal is. */
++		if (!may_direct)
++			cpte_shmem_noroom(nid, room);
++		return false;
++	}
++	flagged = gated;	/* counted as attempted_raw once published */
++	/* Step 2: the entry (INFLIGHT, COUNT 0) and its memory.swap charge. */
++	if (!cpte_prepare_entry(folio, class, &cid, &e)) {
++		cpte_attempted_drop(folio);	/* no compression ran */
++		return false;
++	}
++	/*
++	 * The inode charge comes before the compressor context.  cpte_compress_folio()
++	 * takes the per-CPU ctx mutex and holds it until cpte_stage_ram(), and the charge's recalc
++	 * may sleep (a punch's pending charge, or quota).  It also comes before LOCK and the
++	 * freeze: a folio frozen at count 0 makes every lookup of it spin in folio_try_get()
++	 * for as long as the charge sleeps.  Each exit before the detach undoes the charge once:
++	 * the compress reject (poor, or no room on the direct route), the abort mode, and the
++	 * freeze and stage failures below.  The detach failure further down does too.  A direct
++	 * object (gated, or a compressor failure's raw fallback) keeps the charge: it stages
++	 * and publishes, or its stage failure undoes it below.
++	 */
++	shmem_cpte_charge(inode, nr);
++	/*
++	 * Step 3: the compressed object, or the same-fill word.  With may_direct a result above
++	 * 3/4 page is a disk object, not a reject.
++	 */
++	/*
++	 * Shmem is not a NOIO store.  A direct writer (i915's shmem_write_folio, called from
++	 * its OOM notifier, which can run inside a NOIO global OOM) has no gfp to derive a NOIO bit
++	 * from, so the ctx is waited for.  That path can still wait on a ctx held by a
++	 * task in submit_bio_wait(): an open case, not closed by the trylock.
++	 */
++	compressed = cpte_compress_folio(folio, &ctx, &same, &fill, &dlen, gated, may_direct,
++					 false, &cerr_busy, &cerr);
++	if (!compressed) {
++		if (!may_direct) {
++			shmem_cpte_charge_done(inode, nr, false);
++			/* The shared no-room note, as the gated refusal makes. */
++			cpte_shmem_noroom(nid, room);
++			cpte_free_prepared(cid, e);
++			cpte_count(CPTE_ST_STORE_REJECT_POOR, 1);
++			/*
++			 * The caller marks the folio after its redirty, if this POOR did
++			 * not fit.
++			 */
++			*attempt = cpte_poor_fits(cerr, dlen);
++			return false;
++		}
++		/*
++		 * Random content does not fit the output page, so the compressor fails.
++		 * With the disk's room the page is stored raw, not rejected.  The compressor
++		 * released its ctx on failure; the raw call takes no ctx.  The charge stays: the
++		 * raw object goes on to the stage, and the exits below undo it.
++		 */
++		gated = true;
++		compfail = true;
++		/* With gated set this always succeeds: no compression, so no failure. */
++		cpte_compress_folio(folio, &ctx, &same, &fill, &dlen, true, true, false,
++				    &cerr_busy, &cerr);
++	}
++	/* As cpte_store_folio: a disk object is a raw fallback, or above 3/4. */
++	direct = !same && (gated || dlen > CPTE_RAM_DLEN_MAX);
++	if (!cpte_store_commits()) {
++		if (ctx)
++			acomp_pcpu_unlock(ctx);
++		shmem_cpte_charge_done(inode, nr, false);
++		cpte_free_prepared(cid, e);
++		cpte_count(CPTE_ST_STORE_ABORT_FORCED, 1);
++		return false;
++	}
++
++	/* the result before the stage (cpte_commit()); the freeze reads it */
++	poor = direct;
++	/*
++	 * Step 4 (freeze): no lookup can take the folio while its slot changes.
++	 *
++	 * A lookup of a frozen folio retries until the freeze ends
++	 * (filemap_get_entry(): folio_try_get() fails, goto repeat), so the storer must not be
++	 * preempted while the folio is frozen: a SCHED_FIFO looker on its CPU would spin until
++	 * the fair server ran the storer again.  The page cache freezes a folio only under
++	 * xa_lock_irq.  Here preemption is off from the freeze to the unfreeze.  Up to the
++	 * stage's LOCK that is this disable; ctab_lock_enter() nests its own (L6), and
++	 * this one is dropped once LOCK is held.  Nothing sleeps in between: the
++	 * compression (which may sleep in the ctx mutex and the compressor) ran above, and the
++	 * stage runs under LOCK.  cpte_stage_ram()'s failure exits run
++	 *
++	 *	WRITE_ONCE(e->w0, inflight);
++	 *	ctab_unlock(e);
++	 *	if (ctx)
++	 *		acomp_pcpu_unlock(ctx);
++	 *
++	 * (the raw guard's after a WARN_ON_ONCE(), the direct put's followed by
++	 * cpte_spill_note_direct(), an atomic_long_inc()); its success exit runs the same
++	 * acomp_pcpu_unlock() with LOCK still held.  The exits below run, before their
++	 * unfreeze, only "*attempt = poor;" and cpte_attempted_drop() (the stage's; the
++	 * drop is a flag cmpxchg and atomic counters) and atomic_long_sub() (the
++	 * detach's).  acomp_pcpu_unlock() is mutex_unlock(), allowed with
++	 * preemption off: it does not sleep, it may only wake a waiter.  The exits below
++	 * re-enable preemption after the unfreeze.
++	 */
++	preempt_disable();
++	if (!folio_ref_freeze(folio, 2)) {
++		preempt_enable();
++		/*
++		 * The ctx goes first: the charge's undo may sleep (dquot), and
++		 * nothing that may sleep runs under the per-CPU ctx mutex.
++		 */
++		if (ctx)
++			acomp_pcpu_unlock(ctx);
++		shmem_cpte_charge_done(inode, nr, false);
++		cpte_free_prepared(cid, e);
++		/*
++		 * One rule with the anon commit: the freeze comes
++		 * after the compression, but its failure says nothing of the content (the folio
++		 * was busy), so the mark stays as it was.  A mark the verify offer ignored is the
++		 * exception: a GOOD result shows it stale, so it is dropped.  A POOR result is
++		 * re-marked by the caller (*attempt): the walk's tag protocol (vmscan.c, cpte_tag)
++		 * reads a verified POOR folio left PENDING as unoffered, which stops the walk.
++		 */
++		if (verified && !poor)
++			cpte_attempted_drop(folio);
++		*attempt = verified && poor;
++		cpte_count(CPTE_ST_STORE_ABORT_FREEZE, 1);
++		return false;
++	}
++	/* The object into the entry under LOCK: a faulter sees it only after the publish. */
++	/* The disk route is open only with room (may_direct); the folio is frozen here. */
++	err = cpte_stage_ram(ctx, same, fill, dlen, cid, e, nid, 0,
++			     may_direct ? folio : NULL, &direct, &dnote);
++	if (err) {
++		/*
++		 * A failed direct put is a store that did not land.  The
++		 * caller marks it only for a POOR result; a GOOD one the stage sent to disk is not
++		 * marked.  A put failure counts as a put (store_reject_put), as the anon store's
++		 * does.
++		 */
++		*attempt = poor;
++		/*
++		 * GOOD but the RAM-tier allocation failed, no room: refuse, flag not set.  A GOOD
++		 * result drops a mark the verify offer ignored, as the anon commit does; the caller
++		 * marks a POOR one.
++		 */
++		if (verified && !poor)
++			cpte_attempted_drop(folio);
++		/*
++		 * Unfreeze first: the undo may sleep, and a frozen folio
++		 * blocks lookups.  Then preemption: the stage dropped any LOCK.
++		 */
++		folio_ref_unfreeze(folio, 2);
++		preempt_enable();
++		shmem_cpte_charge_done(inode, nr, false);
++		cpte_free_prepared(cid, e);
++		/*
++		 * A direct put refused
++		 * for no room (-ENOSPC: the budget or the segments filled after the room check; -EBUSY
++		 * and -EINVAL: a buffer that cannot take the object now) is no allocation failure.
++		 * Its room reasons are noted, and the refusal is counted with the failed direct put
++		 * (store_reject_put, the counter for a put that did not land).
++		 */
++		cpte_count(direct ? CPTE_ST_STORE_REJECT_PUT :
++			   CPTE_ST_STORE_REJECT_ALLOC, 1);
++		return false;
++	}
++	/* LOCK is held (ctab_lock_enter), so the freeze's own disable can go. */
++	preempt_enable();
++
++	/*
++	 * The slot's reference is COUNT 1 from here (L1; step 2 before step 4),
++	 * under the entry's LOCK, so no slot names the entry with COUNT 0.  A punch that frees
++	 * the slot in the window puts COUNT back to 0 (the entry is INFLIGHT and LOCKed, so the
++	 * put is not the freer, L3), and the publish, which keeps COUNT, frees it.
++	 */
++	atomic_long_add(1UL << CW1_COUNT_SHIFT, &e->w1);
++
++	/*
++	 * Step 4 proper: the slot takes the value, the folio leaves the page cache.  Under LOCK
++	 * this is the slot change alone; the charge was taken before LOCK.
++	 */
++	value = swp_to_radix_entry(cpte_entry(cid));
++	if (shmem_cpte_detach(folio, value)) {
++		/* The slot changed under us: nothing was published, undo the staging. */
++		atomic_long_sub(1UL << CW1_COUNT_SHIFT, &e->w1);
++		/* Unfrozen before LOCK goes, so before preemption is back. */
++		folio_ref_unfreeze(folio, 2);
++		ctab_unlock(e);
++		shmem_cpte_charge_done(inode, nr, false);
++		cpte_discard_staged(cid, e, same, direct, nid);
++		/* the staged object is discarded; the store leaves no mark. */
++		cpte_attempted_drop(folio);
++		cpte_count(CPTE_ST_STORE_SKIP_REF, 1);
++		return false;
++	}
++
++	/*
++	 * Step 5, the publish, while the folio is still frozen at count 0: the
++	 * workingset shadow requires a fully exclusive folio (as the anon commit).
++	 * Then the isolation's reference is all that is left.
++	 *
++	 * The publish drops LOCK, and with it the preempt-off that LOCK gives; the folio
++	 * is frozen until the unfreeze.  Preemption stays off across both, and the counts
++	 * come after the unfreeze.  The publish may be the entry's freer (L3: a punch emptied
++	 * the slot in the window); cpte_entry_free() also runs under a PTL in
++	 * zap_nonpresent_ptes() and does not sleep.
++	 */
++	preempt_disable();
++	cpte_publish_ram(folio, cid, e, same, dlen, target, true, direct,
++			 !non_reclaim);
++	folio_ref_unfreeze(folio, 1);
++	preempt_enable();
++	/* A marked folio's raw store counts once published (as the anon store). */
++	if (flagged)
++		cpte_count(CPTE_ST_ATTEMPT_RAW, 1);
++	/* A compressor failure's raw fallback, noted with the stage's counts. */
++	if (compfail)
++		dnote |= BIT(CPTE_DIRECT_RAW_COMPFAIL);
++	cpte_spill_note_direct_mask(dnote);
++	/* The publish dropped LOCK: the end of the eviction guard (the charge made the join). */
++	shmem_cpte_charge_done(inode, nr, true);
++
++	cpte_count(CPTE_ST_STORE_COMMIT, 1);
++	if (non_reclaim)
++		cpte_count(CPTE_ST_STORE_NONRECLAIM, 1);
++	/* A disk object is no RAM store (as the anon store counts it). */
++	if (same) {
++		if (fill)
++			cpte_count(CPTE_ST_STORE_FILL, 1);
++		else
++			cpte_count(CPTE_ST_STORE_ZERO, 1);
++	} else if (!direct) {
++		cpte_count(CPTE_ST_STORE_RAM, 1);
++	}
++	return true;
++}
++
++/* One SRCU read section per store, as cpte_store_folio() (cpte.c). */
++bool cpte_shmem_store(struct folio *folio, struct mem_cgroup *target,
++		      bool non_reclaim, bool verify, bool *attempt)
++{
++	bool ret;
++	int idx = srcu_read_lock(&cpte_gate_srcu);
++
++	ret = cpte_shmem_store_body(folio, target, non_reclaim, verify, attempt);
++	srcu_read_unlock(&cpte_gate_srcu, idx);
++	return ret;
++}
++
++/*
++ * The load's pin: the pin taken while the mapping's xa_lock holds the slot, as L2
++ * takes it under the PTL.  The entry is pinned while the slot under the xa_lock
++ * still holds the same value.  A pin is refused while LOCK is held (a store is
++ * publishing), so the loader retries.  @shadow gets the entry's workingset shadow.
++ *
++ * The entry is looked up only after xas_load() under the xa_lock has shown that
++ * the slot still holds the value.  The slot's COUNT then keeps the entry, and so
++ * its chunk, alive: a lookup before that could name a chunk that is being freed.
++ *
++ * Returns 0 (pinned), -EAGAIN (the slot still holds the value, but the entry is busy:
++ * PIN is saturated or LOCK is held), -EEXIST (the slot no longer holds
++ * the value: the caller looks again at once), or -EIO (the slot holds the value but the
++ * table has no entry for it).  The busy case is not a changed slot, so the caller waits
++ * before it pins again instead of retrying at once.  The missing entry is corruption,
++ * not a race: -EEXIST would send shmem_get_folio_gfp() round its goto repeat for ever,
++ * so it is reported (a warning and stats shmem_pin_noentry) and the read fails.
++ */
++int cpte_shmem_pin(struct address_space *mapping, pgoff_t index, softleaf_t value,
++		   unsigned long *shadow)
++{
++	XA_STATE(xas, &mapping->i_pages, index);
++	unsigned long snap = 0;
++	int ret = -EEXIST;
++
++	xas_lock_irq(&xas);
++	if (xas_load(&xas) == swp_to_radix_entry(value)) {
++		struct ctab_entry *e = ctab_lookup(cpte_to_cid(value));
++
++		if (!e) {
++			ret = -EIO;
++		} else if (ctab_pin(e, &snap)) {
++			*shadow = snap & CW1_SHADOW_MASK;
++			ret = 0;
++		} else {
++			ret = -EAGAIN;
++		}
++	}
++	xas_unlock_irq(&xas);
++	if (ret == -EIO) {
++		WARN_ON_ONCE(1);
++		cpte_count(CPTE_ST_SHMEM_PIN_NOENTRY, 1);
++	}
++	return ret;
++}
++
++/* Drop the pin of a load, and free the entry if it was the last reference (L3). */
++void cpte_shmem_unpin(softleaf_t value)
++{
++	u32 cid = cpte_to_cid(value);
++	struct ctab_entry *e = ctab_lookup(cid);
++
++	if (e && ctab_unpin(e) == CPUT_FREE)
++		cpte_entry_free(cid, e);
++}
++
++/* The slot's COUNT, dropped once the slot no longer holds the value. */
++void cpte_shmem_consume(softleaf_t value)
++{
++	cpte_put_count(cpte_to_cid(value));
++}
++
++/*
++ * Fill the folio from the entry, from RAM or disk.  A
++ * same-fill entry is its word; a RAM entry is decompressed (cpte_fault_ram()
++ * latches CW1_ERR on a bad object); a DISK entry is read from the spill file by
++ * cpte_disk_load(), and a failed read latches CW1_ERR here, as the anon fault does.
++ * The caller holds the pin, which keeps the entry and its word 0.  0, -EIO (a
++ * latched or corrupt RAM object, or no entry: the caller poisons the slot),
++ * -ENODATA (a DISK read failed; ERR is latched until a read succeeds, so
++ * the caller keeps the slot and a later load reads again), or -ENOMEM (nothing
++ * latched, and nothing is wrong with the entry).
++ */
++int cpte_shmem_fill(struct folio *folio, softleaf_t value)
++{
++	u32 cid = cpte_to_cid(value);
++	struct ctab_entry *e = ctab_lookup(cid);
++	unsigned long w1;
++	int err;
++
++	if (!e)
++		return -EIO;
++	w1 = atomic_long_read(&e->w1);
++	if (cw1_state(w1) == CST_FILL) {
++		cpte_fill_folio(folio, e->w0);
++		return 0;
++	}
++	if (cw1_state(w1) == CST_DISK) {
++		err = cpte_disk_load(folio, cid, e, READ_ONCE(e->w0));
++		if (err == -ENOMEM)
++			return -ENOMEM;
++		if (!err) {
++			flush_dcache_folio(folio);
++			cpte_count(CPTE_ST_FAULT_DISK, 1);
++			return 0;
++		}
++		atomic_long_or(CW1_ERR, &e->w1);
++		cpte_spill_note_read_err();
++		cpte_count(CPTE_ST_FAULT_DECOMP_ERR, 1);
++		pr_err_ratelimited("cpte: shmem DISK object for cid %u unreadable (%d)\n",
++				   cid, err);
++		return -ENODATA;
++	}
++	return cpte_fault_ram(folio, cid, e) ? -EIO : 0;
++}
++
++/*
++ * The loaded folio is charged to the memcg that stored it: the chunk's objcg,
++ * as the anon fault charges (cpte_fault_fill).  A read() must not move the
++ * page's cost to the reader's memcg.  The caller holds the pin, which keeps the
++ * chunk, and so the objcg, alive.  @mm is the reader's, used only when the
++ * objcg's memcg is offline.
++ */
++int cpte_shmem_charge(struct folio *folio, softleaf_t value, struct mm_struct *mm,
++		      gfp_t gfp)
++{
++	u32 cid = cpte_to_cid(value);
++	struct ctab_chunk_hdr *hdr = ctab_lookup_hdr(cid);
++
++	return mem_cgroup_cpte_charge_folio(folio, hdr->objcg, mm, gfp);
++}
+diff --git a/mm/internal.h b/mm/internal.h
+index 4f9ab3b04..3b51d410a 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -328,6 +328,18 @@ enum cpte_store_result {
+ 	CPTE_STORE_BUSY,	/* refused before unmap, folio untouched, locked */
+ };
+ 
++/*
++ * The attempted mark (PG_cpte_attempted).  Set by the cpte store refusals that need it,
++ * dropped where no compression ran or where the folio leaves RAM for swap.
++ */
++#ifdef CONFIG_CPTE
++void cpte_attempted_mark(struct folio *folio);
++void cpte_attempted_drop(struct folio *folio);
++#else
++static inline void cpte_attempted_mark(struct folio *folio) { }
++static inline void cpte_attempted_drop(struct folio *folio) { }
++#endif
++
+ /*
+  * cpte_dup_ref() returns this when the entry's PIN is saturated or LOCK is held, and it
+  * holds neither a pin nor a COUNT: the fork drops the PTLs, copies the PTE again, and
+@@ -1604,6 +1616,9 @@ int shmem_add_to_page_cache(struct folio *folio,
+ 			    pgoff_t index, void *expected, gfp_t gfp);
+ int shmem_inode_acct_blocks(struct inode *inode, long pages);
+ bool shmem_recalc_inode(struct inode *inode, long alloced, long swapped);
++void shmem_cpte_charge(struct inode *inode, long nr);
++int shmem_cpte_detach(struct folio *folio, void *value);
++void shmem_cpte_charge_done(struct inode *inode, long nr, bool detached);
+ 
+ #ifdef CONFIG_SHRINKER_DEBUG
+ static inline __printf(2, 0) int shrinker_debugfs_name_alloc(
+@@ -1831,4 +1846,5 @@ static inline bool can_spin_trylock(void)
+ /* char-mem.c */
+ bool file_is_dev_zero(const struct file *file);
+ 
++
+ #endif	/* __MM_INTERNAL_H */
+diff --git a/mm/shmem.c b/mm/shmem.c
+index e351cd425..fcc2381e2 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -35,6 +35,7 @@
+ #include <linux/export.h>
+ #include <linux/shmem_fs.h>
+ #include <linux/swap.h>
++#include <linux/delay.h>
+ #include <linux/uio.h>
+ #include <linux/hugetlb.h>
+ #include <linux/fs_parser.h>
+@@ -68,6 +69,7 @@ static struct vfsmount *shm_mnt __ro_after_init;
+ #include <linux/splice.h>
+ #include <linux/security.h>
+ #include <linux/leafops.h>
++#include <linux/cpte.h>
+ #include <linux/mempolicy.h>
+ #include <linux/namei.h>
+ #include <linux/ctype.h>
+@@ -87,6 +89,9 @@ static struct vfsmount *shm_mnt __ro_after_init;
+ #include <linux/uaccess.h>
+ 
+ #include "internal.h"
++#if IS_ENABLED(CONFIG_CPTE)
++#include "cpte_internal.h"
++#endif
+ 
+ #define VM_ACCT(size)    (PAGE_ALIGN(size) >> PAGE_SHIFT)
+ 
+@@ -161,7 +166,7 @@ static unsigned long shmem_default_max_inodes(void)
+ 
+ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
+ 			struct folio **foliop, enum sgp_type sgp, gfp_t gfp,
+-			struct vm_fault *vmf, vm_fault_t *fault_type);
++			struct vm_fault *vmf, vm_fault_t *fault_type, bool settle);
+ 
+ static inline struct shmem_sb_info *SHMEM_SB(struct super_block *sb)
+ {
+@@ -1211,6 +1216,18 @@ static bool shmem_free_swap(struct address_space *mapping,
+ 		swap_put_entries_direct(swp, nr_pages);
+ 		*nr_swaps_freed += nr_pages;
+ 	}
++	/*
++	 * cpte: a cpte value holds one COUNT, the slot's.  The
++	 * slot is already cleared, so drop that COUNT: the entry is freed here
++	 * if it was the last reference.  Counted as a freed swap page, or
++	 * info->swapped stays high and the inode never leaves the swaplist.
++	 */
++#if IS_ENABLED(CONFIG_CPTE)
++	if (nr_pages && softleaf_is_cpte(swp)) {
++		cpte_put_count(cpte_to_cid(swp));
++		*nr_swaps_freed += nr_pages;
++	}
++#endif
+ 
+ 	return nr_pages;
+ }
+@@ -1324,7 +1341,7 @@ static struct folio *shmem_get_partial_folio(struct inode *inode, pgoff_t index)
+ 	 * Truncation can look up a large swap entry at or beyond i_size.
+ 	 * Swap it in directly to bypass the size check in shmem_get_folio().
+ 	 */
+-	if (shmem_swapin_folio(inode, index, &folio, SGP_READ, gfp, NULL, NULL) == -EEXIST)
++	if (shmem_swapin_folio(inode, index, &folio, SGP_READ, gfp, NULL, NULL, true) == -EEXIST)
+ 		goto retry;
+ 	return folio;
+ }
+@@ -1741,7 +1758,7 @@ static int shmem_unuse_swap_entries(struct inode *inode,
+ 		struct folio *folio = fbatch->folios[i];
+ 
+ 		error = shmem_swapin_folio(inode, indices[i], &folio, SGP_CACHE,
+-					mapping_gfp_mask(mapping), NULL, NULL);
++					mapping_gfp_mask(mapping), NULL, NULL, false);
+ 		if (error == 0) {
+ 			folio_unlock(folio);
+ 			folio_put(folio);
+@@ -1834,13 +1851,234 @@ int shmem_unuse(unsigned int type)
+ 	return error;
+ }
+ 
++#if IS_ENABLED(CONFIG_CPTE)
++/*
++ * Disabling cpte: fault every cpte value of @inode back into the page cache.  This is
++ * shmem_unuse_inode() with the type SWP_CPTE, and it reuses the finder and the swap-in
++ * (shmem_find_swap_entries(), shmem_swapin_folio(), which sends a cpte value to
++ * shmem_cpte_swapin()).  The error policy differs.  shmem_unuse_swap_entries() drops a
++ * failed entry and returns 0, so the same entry is found again and a persistent error
++ * loops.  Here an unreadable value is poisoned by shmem_cpte_swapin() and skipped for
++ * this pass (the batch cursor moves past it, so it is not found again), and the drain
++ * goes on.  Only -ENOMEM and -EINTR stop it.  A -EEXIST is a racing fault that already
++ * loaded the slot, which is progress, not an error.
++ */
++static int shmem_cpte_swapin(struct inode *inode, pgoff_t index, softleaf_t value,
++			     struct mm_struct *fault_mm, struct folio **foliop,
++			     gfp_t gfp, bool drain, bool settle);
++
++static int shmem_cpte_unuse_inode(struct inode *inode)
++{
++	struct address_space *mapping = inode->i_mapping;
++	pgoff_t start = 0;
++	struct folio_batch fbatch;
++	pgoff_t indices[FOLIO_BATCH_SIZE];
++	unsigned int i;
++	int error;
++
++	for (;;) {
++		folio_batch_init(&fbatch);
++		if (!shmem_find_swap_entries(mapping, start, &fbatch, indices, SWP_CPTE))
++			return 0;
++
++		for (i = 0; i < folio_batch_count(&fbatch); i++) {
++			struct folio *folio = fbatch.folios[i];
++
++			/*
++			 * SWP_CPTE values only: the slot holds a cpte value, so the cpte load runs
++			 * directly, with the drain's poisoning counted as the drain's.
++			 */
++			error = shmem_cpte_swapin(inode, indices[i],
++						  radix_to_swp_entry(folio), NULL, &folio,
++						  mapping_gfp_mask(mapping), true, false);
++			if (error == -EEXIST)
++				continue;
++			if (error == -ENOMEM || error == -EINTR)
++				return error;
++			if (error) {
++				/*
++				 * An unreadable value: shmem_cpte_swapin() has poisoned the slot,
++				 * and the access gets SIGBUS (as unuse_pte() does for swap), or
++				 * the value has no table entry (-EIO from the pin, reported
++				 * there).  The drain goes on; the batch cursor below moves past
++				 * the slot.
++				 */
++				continue;
++			}
++			folio_unlock(folio);
++			folio_put(folio);
++		}
++
++		if (fatal_signal_pending(current))
++			return -EINTR;
++		start = indices[folio_batch_count(&fbatch) - 1] + 1;
++	}
++}
++
++/*
++ * Disabling cpte: the cpte side of shmem_unuse() over shmem_swaplist.  The list walk is
++ * shmem_unuse()'s: the eviction guard keeps the inode alive while the swaplist lock is
++ * dropped.  An inode whose swapped count is 0 leaves the list, so the walk ends when the
++ * last cpte value of every inode is loaded.
++ */
++int shmem_cpte_unuse(void)
++{
++	struct shmem_inode_info *info, *next;
++	int error = 0;
++
++	if (list_empty(&shmem_swaplist))
++		return 0;
++
++	spin_lock(&shmem_swaplist_lock);
++start_over:
++	list_for_each_entry_safe(info, next, &shmem_swaplist, swaplist) {
++		if (!info->swapped) {
++			list_del_init(&info->swaplist);
++			continue;
++		}
++		shmem_disallow_eviction(info);
++		spin_unlock(&shmem_swaplist_lock);
++
++		error = shmem_cpte_unuse_inode(&info->vfs_inode);
++		cond_resched();
++
++		spin_lock(&shmem_swaplist_lock);
++		shmem_allow_eviction(info);
++		if (error)
++			break;
++		if (list_empty(&info->swaplist))
++			goto start_over;
++		next = list_next_entry(info, swaplist);
++		if (!info->swapped)
++			list_del_init(&info->swaplist);
++	}
++	spin_unlock(&shmem_swaplist_lock);
++
++	return error;
++}
++#endif
++
++/* The inode joins shmem_swaplist, once.  Called with no LOCK held (a spinlock only). */
++static void shmem_swaplist_join(struct shmem_inode_info *info)
++{
++	spin_lock(&shmem_swaplist_lock);
++	if (list_empty(&info->swaplist))
++		list_add(&info->swaplist, &shmem_swaplist);
++	spin_unlock(&shmem_swaplist_lock);
++}
++
++/*
++ * The shmem store's page-cache step (the cpte value replaces the folio) in three parts, run
++ * by cpte_shmem_store() in this order:
++ *
++ *  - shmem_cpte_charge(), before the compressor context, the freeze and the entry's LOCK:
++ *    the inode's charge for the folio's pages, as shmem_writeout() takes its recalc before
++ *    it deletes the folio from the page cache.  The recalc may sleep (the quota case of
++ *    shmem_inode_unacct_blocks(), when a punch's recalc is still pending), and nothing
++ *    that may sleep runs under the per-CPU ctx mutex, LOCK or with the folio frozen.  It
++ *    joins the inode to shmem_swaplist when the recalc raised swapped from 0.
++ *  - shmem_cpte_detach(), under LOCK: the folio leaves the page cache and the cpte value
++ *    takes its slot.  The slot change is all that needs LOCK; it does no
++ *    inode accounting.
++ *  - shmem_cpte_charge_done(), after the folio's unfreeze: undoes the charge if the store
++ *    did not detach the folio.  Either way it ends the eviction guard that
++ *    shmem_cpte_charge() took.
++ *
++ * The caller holds the folio locked and uptodate, at count 2 (the page cache's and the
++ * isolation's references) before the freeze; on success the count stays 0 and the caller
++ * unfreezes it.  No swap entry is involved.  shmem_cpte_detach() returns -ENOENT if the
++ * slot no longer holds the folio.
++ */
++void shmem_cpte_charge(struct inode *inode, long nr)
++{
++	struct shmem_inode_info *info = SHMEM_I(inode);
++	bool first_swapped;
++
++	shmem_disallow_eviction(info);
++	/*
++	 * swapped is raised before nrpages is lowered, as shmem_writeout() does:
++	 * shmem_recalc_inode() balances alloced against nrpages and swapped, and
++	 * its special case for a raised swapped assumes nrpages is not yet lowered.
++	 * Until the slot change lowers nrpages (under LOCK, later), alloced - swapped -
++	 * nrpages is -nr: a reader's recalc sees a negative freed and frees nothing.
++	 */
++	first_swapped = shmem_recalc_inode(inode, 0, nr);
++	/*
++	 * Join shmem_swaplist now, as shmem_writeout()'s swap branch joins right after its recalc.
++	 * The store can still fail after this point (its stage, its freeze, its detach), and
++	 * its undo never unlists the inode.  An inode on the list with swapped 0 is harmless:
++	 * shmem_unuse() drops it (its "if (!info->swapped) list_del_init()" test).
++	 */
++	if (first_swapped)
++		shmem_swaplist_join(info);
++}
++
++int shmem_cpte_detach(struct folio *folio, void *value)
++{
++	struct address_space *mapping = folio->mapping;
++	long nr = folio_nr_pages(folio);
++	int error;
++
++	xa_lock_irq(&mapping->i_pages);
++	error = shmem_replace_entry(mapping, folio->index, folio, value);
++	if (!error) {
++		folio->mapping = NULL;
++		mapping->nrpages -= nr;
++		shmem_update_stats(folio, -nr);
++	}
++	xa_unlock_irq(&mapping->i_pages);
++	return error;
++}
++
++void shmem_cpte_charge_done(struct inode *inode, long nr, bool detached)
++{
++	struct shmem_inode_info *info = SHMEM_I(inode);
++
++	if (!detached)
++		shmem_recalc_inode(inode, 0, -nr);	/* undo: nothing was swapped */
++	shmem_allow_eviction(info);
++}
++
++/*
++ * A large folio that a swap-out split counts as a THP swap-out fallback, as
++ * the swap path always did.  The cpte store's split is one too, even when
++ * the store then refuses and the folio stays resident (no swap, or a redirty):
++ * the split happened either way.
++ */
++static void shmem_count_swpout_fallback(struct folio *folio, int order)
++{
++#ifdef CONFIG_TRANSPARENT_HUGEPAGE
++	if (order >= HPAGE_PMD_ORDER) {
++		count_memcg_folio_events(folio, THP_SWPOUT_FALLBACK, 1);
++		count_vm_event(THP_SWPOUT_FALLBACK);
++	}
++#endif
++	count_mthp_stat(order, MTHP_STAT_SWPOUT_FALLBACK);
++}
++
+ /**
+  * shmem_writeout - Write the folio to swap
+  * @ctx: swap I/O context
+  * @folio: The folio to write
+  * @folio_list: list to put back folios on split
+  *
+- * Move the folio from the page cache to the swap cache.
++ * Move the folio from the page cache to the swap cache.  The cpte tier
++ * takes the folio first when it can; the swap path takes what
++ * it refuses.
++ *
++ * Return:
++ *  - AOP_CPTE_STORED, folio locked: reclaim (@folio_list set) took it, and
++ *    the tier stored it out of the page cache.
++ *  - 0, folio unlocked: the tier stored a direct writer's folio (@folio_list
++ *    NULL, from shmem_write_folio()), or the swap path started the write, for
++ *    reclaim and for a direct writer alike.
++ *  - AOP_WRITEPAGE_ACTIVATE, folio locked (redirty): SHMEM_F_LOCKED or
++ *    noswap; a failed split (cpte's, or the swap path's); no swap space;
++ *    swap_writeout() refused the folio; or an unfinished fallocate covers
++ *    the folio's index (counted in shmem_falloc->nr_unswapped, which makes
++ *    shmem_fallocate() give up when there are too many).
++ *    A tier refusal alone is not a cause: the swap path then gets the folio.
++ *  - another error from the swap path, folio unlocked.
+  */
+ int shmem_writeout(struct swap_io_ctx *ctx, struct folio *folio,
+ 		struct list_head *folio_list)
+@@ -1852,10 +2090,67 @@ int shmem_writeout(struct swap_io_ctx *ctx, struct folio *folio,
+ 	pgoff_t index;
+ 	int nr_pages, ret;
+ 	bool split = false;
++#if IS_ENABLED(CONFIG_CPTE)
++	bool attempt = false;	/* cpte refused this folio: POOR, no room */
++#endif
+ 
+ 	if ((info->flags & SHMEM_F_LOCKED) || sbinfo->noswap)
+ 		goto redirty;
+ 
++	/*
++	 * cpte: the RAM tier takes the folio before the swap checks.
++	 * Only an uptodate folio; a fallocated one keeps the path below.  A large
++	 * folio is split first, as on the non-THP_SWAP path.  Refusal (the tier
++	 * cannot take it) goes on to the swap path, which still gets the page.
++	 */
++#if IS_ENABLED(CONFIG_CPTE)
++	if (folio_test_uptodate(folio) && cpte_store_ready(folio_nid(folio))) {
++		/*
++		 * A direct writer's folio may sit in this CPU's LRU-add
++		 * batch.  Its reference makes a large folio's split fail,
++		 * and the folio is then never stored.  Drain the batch
++		 * before the split, once per call (lru_add_drain() takes
++		 * no folio lock).  The store's freeze needs the batch
++		 * empty as well.
++		 */
++		if (!folio_list)
++			lru_add_drain();
++		if (folio_test_large(folio)) {
++			int order = folio_order(folio);
++
++			/*
++			 * Ensure the subpages are still dirty, as the swap path below does:
++			 * the caller cleared the dirty bit, and reclaim drops a clean tail
++			 * without a write.
++			 */
++			folio_test_set_dirty(folio);
++			if (split_folio_to_list(folio, folio_list))
++				goto redirty;
++			shmem_count_swpout_fallback(folio, order);
++			folio_clear_dirty(folio);
++		}
++		/*
++		 * Reclaim (a folio_list) isolated the folio and takes it back as
++		 * AOP_CPTE_STORED, locked.  A direct writer (shmem_write_folio, NULL
++		 * list: TTM's backup, i915) holds it locked and not isolated, and
++		 * expects the writeout contract: 0 or -errno with the folio unlocked.
++		 */
++		if (cpte_shmem_store(folio, ctx->target, !folio_list, ctx->cpte_verify, &attempt)) {
++			if (folio_list)
++				return AOP_CPTE_STORED;
++			folio_unlock(folio);
++			return 0;
++		}
++	} else {
++		/*
++		 * A folio the RAM tier does not take here (not uptodate, or no store
++		 * ready) gets no compression now, so a set mark is cleared (as the anon store does
++		 * on its not-ready exit).
++		 */
++		cpte_attempted_drop(folio);
++	}
++#endif
++
+ 	if (!total_swap_pages)
+ 		goto redirty;
+ 
+@@ -1885,13 +2180,7 @@ int shmem_writeout(struct swap_io_ctx *ctx, struct folio *folio,
+ 		if (split_folio_to_list(folio, folio_list))
+ 			goto redirty;
+ 
+-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+-		if (order >= HPAGE_PMD_ORDER) {
+-			count_memcg_folio_events(folio, THP_SWPOUT_FALLBACK, 1);
+-			count_vm_event(THP_SWPOUT_FALLBACK);
+-		}
+-#endif
+-		count_mthp_stat(order, MTHP_STAT_SWPOUT_FALLBACK);
++		shmem_count_swpout_fallback(folio, order);
+ 
+ 		folio_clear_dirty(folio);
+ 	}
+@@ -1998,6 +2287,15 @@ int shmem_writeout(struct swap_io_ctx *ctx, struct folio *folio,
+ 		goto try_split;
+ redirty:
+ 	folio_mark_dirty(folio);
++	/*
++	 * The mark is set after the redirty, so a dirty hook that clears the mark cannot
++	 * clear it in the same reclaim.  A folio that stays in the page cache is marked, not
++	 * swapped.
++	 */
++#if IS_ENABLED(CONFIG_CPTE)
++	if (attempt)
++		cpte_attempted_mark(folio);
++#endif
+ 	return AOP_WRITEPAGE_ACTIVATE;	/* Return with folio locked */
+ }
+ 
+@@ -2501,10 +2799,219 @@ static int shmem_split_large_entry(struct inode *inode, pgoff_t index,
+  * Returns 0 and the folio in foliop if success. On failure, returns the
+  * error code and NULL in *foliop.
+  */
++#if IS_ENABLED(CONFIG_CPTE)
++/*
++ * cpte: the slot's cpte value becomes the poisoned marker, as
++ * shmem_set_folio_swapin_error() does for a swap entry, and the value's COUNT is
++ * dropped.  The caller still holds the pin.  Returns false when the slot no longer holds
++ * @value (a racer changed it): nothing is poisoned, and the caller decides what that means.
++ */
++static bool shmem_cpte_poison(struct inode *inode, pgoff_t index, softleaf_t value, bool drain)
++{
++	struct address_space *mapping = inode->i_mapping;
++	void *old;
++
++	old = xa_cmpxchg_irq(&mapping->i_pages, index, swp_to_radix_entry(value),
++			     swp_to_radix_entry(make_poisoned_swp_entry()), 0);
++	if (old != swp_to_radix_entry(value))
++		return false;
++	cpte_put_count(cpte_to_cid(value));
++	shmem_recalc_inode(inode, 0, -1);
++	/*
++	 * Counted only here: a truncate that raced the cmpxchg poisoned nothing.  The
++	 * stat names the cause: the drain's walk (drain) or a normal load.
++	 */
++	cpte_count(drain ? CPTE_ST_DRAIN_POISONED : CPTE_ST_SHMEM_POISONED, 1);
++	return true;
++}
++
++/*
++ * A busy pin (cpte_shmem_pin() returns -EAGAIN: PIN saturated or LOCK held) is not a
++ * changed slot, so the load does not go round shmem_get_folio_gfp()'s goto repeat at
++ * once (pinners sleeping in a disk read would leave a reader spinning).
++ * LOCK is held for about a microsecond, so the first SHMEM_PIN_BUSY_SPINS refusals only
++ * reschedule.  After that the load sleeps 2 ms a try: usleep_range() sleeps at least its
++ * minimum, so one wait episode makes at most 500 tries a second.  Each call
++ * of shmem_cpte_swapin() starts an episode of its own.
++ */
++#define SHMEM_PIN_BUSY_SPINS	3
++
++static void shmem_pin_busy_wait(unsigned int busy)
++{
++	if (busy < SHMEM_PIN_BUSY_SPINS)
++		cond_resched();
++	else
++		usleep_range(2000, 3000);
++}
++
++/*
++ * cpte: a cpte value in the slot is loaded from RAM.  The entry is pinned first
++ * (cpte_shmem_pin(), under the mapping's xa_lock); the folio is allocated (it
++ * may sleep, the pin keeps the entry); it is filled by decompression; then the
++ * swap-in sequence of shmem_swapin_folio() step by step: locked, swapbacked, uptodate, the charge,
++ * the insert with the value as the expected entry, the workingset refault (only
++ * once the insert succeeded: a lost insert frees the folio, which must not carry
++ * PG_active), the LRU add, the accounting, the promote note, the slot's COUNT
++ * dropped, and the folio dirty (without the dirty bit the only copy of the data
++ * looks clean and the next reclaim would drop it: zeros on read).
++ * -EEXIST: a racer changed the slot, and the caller retries the lookup.  -EIO from
++ * the pin: the slot's value has no table entry (reported there); nothing is retried.
++ * A busy pin waits here (shmem_pin_busy_wait) and pins again, so -EAGAIN never
++ * leaves this function.  A fault may see -EINTR (a fatal signal during a busy
++ * wait, see below); the other callers never do.
++ *
++ * @settle is set by a caller that cannot retry later (the partial-folio
++ * lookup of truncate and hole punch, shmem_get_partial_folio()).  Such a caller gets
++ * NULL for any error and goes on, so a -ENODATA (a failed DISK read) must poison the
++ * slot there: a kept slot would load its stale bytes once the
++ * device recovers.  A caller that can retry keeps the slot.  If a racer changed the slot
++ * before the poison (a reader inserted its folio), the poison has lost and the settle
++ * caller gets -EEXIST: its retry finds that folio, so it is zeroed, not skipped.
++ *
++ * A plain reader (neither settle nor drain: read(), a fault) whose poison lost gets
++ * -EEXIST too.  The racer's folio holds the good bytes, and its retry returns them; -EIO
++ * would fail a read of data that is in the page cache.  A poison that won still gives -EIO,
++ * so a reader of a really poisoned slot never retries.  The drain keeps its own rule: its
++ * loop re-checks the slot, and the poison's outcome is reported as before.
++ */
++static int shmem_cpte_swapin(struct inode *inode, pgoff_t index, softleaf_t value,
++			     struct mm_struct *fault_mm, struct folio **foliop,
++			     gfp_t gfp, bool drain, bool settle)
++{
++	struct address_space *mapping = inode->i_mapping;
++	struct shmem_inode_info *info = SHMEM_I(inode);
++	struct cpte_refault ref;
++	struct cpte_stall stall;
++	struct folio *folio;
++	unsigned long shadow = 0;
++	unsigned int busy;
++	int error;
++
++	for (busy = 0; ; busy++) {
++		error = cpte_shmem_pin(mapping, index, value, &shadow);
++		if (error != -EAGAIN)
++			break;
++		/*
++		 * A fatal signal ends the wait, for a fault (fault_mm) only.
++		 * The other callers keep waiting: shmem_get_partial_folio()
++		 * takes NULL for any error, and that NULL skips zeroing a
++		 * punched partial page; shmem_unuse_swap_entries() skips the
++		 * entry.  shmem_get_folio_gfp() and shmem_read_folio_gfp()
++		 * pass the error up, and a fault's -EINTR becomes SIGBUS
++		 * (vmf_error()) in a task that dies anyway.  No pin is held
++		 * here.
++		 *
++		 * VM_FAULT_RETRY is the usual answer to a fatal signal in a
++		 * fault (__folio_lock_or_retry() in filemap.c).  It needs
++		 * FAULT_FLAG_ALLOW_RETRY and the mmap lock released with it,
++		 * and this wait runs under shmem_get_folio() for callers that
++		 * cannot retry, so the fault returns SIGBUS instead.  That is
++		 * harmless: the fatal signal is already pending, the task dies
++		 * on the way out, and a kernel-mode access gets -EFAULT
++		 * (vm_fault_to_errno() maps VM_FAULT_SIGBUS to it).
++		 */
++		if (busy >= SHMEM_PIN_BUSY_SPINS && fault_mm &&
++		    fatal_signal_pending(current)) {
++			error = -EINTR;
++			break;
++		}
++		shmem_pin_busy_wait(busy);
++	}
++	if (error)
++		return error;
++
++	folio = shmem_alloc_folio(gfp, 0, info, index);
++	if (!folio) {
++		cpte_shmem_unpin(value);
++		return -ENOMEM;
++	}
++	/*
++	 * The refault test runs before the fill, which is a memory stall for
++	 * a working-set refault (cpte_stall_enter()); its result is applied below,
++	 * where the refault always ran.  The shmem folio is charged only after
++	 * the fill, so the test does not compare the shadow's lruvec with the
++	 * folio's: that compare stays in the apply.  Sleepable context: the
++	 * allocation above may sleep, and only our pin (cpte_shmem_pin()) is held.
++	 */
++	cpte_stall_enter(&stall, workingset_test_cpte(shadow, &ref));
++	error = cpte_shmem_fill(folio, value);
++	cpte_stall_leave(&stall);
++	if (error) {
++		bool lost = false;
++
++		folio_put(folio);
++		/*
++		 * No memory is no corruption: the slot stays, and the caller retries.
++		 * A failed DISK read (-ENODATA) keeps the slot too, and the
++		 * access gets -EIO; a later load reads again, so a device error that
++		 * clears gives the data back.  The drain poisons it all the same, as it
++		 * does an anon PTE whose read failed: the tier must empty.  A
++		 * settle caller cannot retry, so it poisons the slot too (see above).
++		 */
++		if (error != -ENOMEM && (error != -ENODATA || drain || settle)) {
++			/*
++			 * A reader that filled the value in the window has
++			 * inserted its folio, and the poison lost its cmpxchg.  A caller that
++			 * can retry gets -EEXIST and its retry finds that folio.  A settle caller
++			 * must not go on with NULL: the folio holds the old bytes of the range it
++			 * is about to remove, and the retry zeroes it.  A plain reader must not
++			 * fail a read of good data.  A drain caller keeps the error: its loop
++			 * re-checks the slot.
++			 */
++			lost = !shmem_cpte_poison(inode, index, value, drain) && !drain;
++		}
++		cpte_shmem_unpin(value);
++		if (lost)
++			return -EEXIST;
++		return error == -ENODATA ? -EIO : error;
++	}
++
++	__folio_set_locked(folio);
++	__folio_set_swapbacked(folio);
++	folio_mark_uptodate(folio);
++	/*
++	 * The storing memcg pays (cpte_shmem_charge), as swap-in charges the memcg
++	 * of the swap entry.  The reader's mm is the fallback when that memcg is gone.
++	 */
++	if (cpte_shmem_charge(folio, value, fault_mm ? fault_mm : current->mm, gfp)) {
++		folio_unlock(folio);
++		folio_put(folio);
++		cpte_shmem_unpin(value);
++		return -ENOMEM;
++	}
++	error = shmem_add_to_page_cache(folio, mapping, index,
++					swp_to_radix_entry(value), gfp);
++	if (error) {
++		mem_cgroup_uncharge(folio);
++		folio_unlock(folio);
++		folio_put(folio);
++		cpte_shmem_unpin(value);
++		return error;
++	}
++
++	/*
++	 * The refault runs only once the folio is ours to keep: a lost add (-EEXIST)
++	 * frees it above, and PG_active must not reach that free.
++	 */
++	workingset_refault_cpte(folio, &ref);
++	/* On the LRU, or reclaim cannot see it (as the allocating paths do). */
++	folio_add_lru(folio);
++	shmem_recalc_inode(inode, 0, -1);
++	/* cpte: a kept disk load notes its segment (the pin still holds the entry). */
++	cpte_shmem_promote_note(folio, value);
++	cpte_shmem_consume(value);
++	cpte_shmem_unpin(value);
++	folio_mark_dirty(folio);
++	*foliop = folio;
++	return 0;
++}
++
++#endif /* CONFIG_CPTE */
++
+ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
+ 			     struct folio **foliop, enum sgp_type sgp,
+ 			     gfp_t gfp, struct vm_fault *vmf,
+-			     vm_fault_t *fault_type)
++			     vm_fault_t *fault_type, bool settle)
+ {
+ 	struct address_space *mapping = inode->i_mapping;
+ 	struct vm_area_struct *vma = vmf ? vmf->vma : NULL;
+@@ -2522,6 +3029,13 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
+ 	swap = index_entry;
+ 	*foliop = NULL;
+ 
++	/* A cpte value is loaded from RAM. */
++#if IS_ENABLED(CONFIG_CPTE)
++	if (softleaf_is_cpte(index_entry))
++		return shmem_cpte_swapin(inode, index, index_entry, fault_mm, foliop, gfp, false,
++					 settle);
++#endif
++
+ 	if (softleaf_is_poison_marker(index_entry))
+ 		return -EIO;
+ 
+@@ -2723,7 +3237,7 @@ static int shmem_get_folio_gfp(struct inode *inode, pgoff_t index,
+ 
+ 	if (xa_is_value(folio)) {
+ 		error = shmem_swapin_folio(inode, index, &folio,
+-					   sgp, gfp, vmf, fault_type);
++					   sgp, gfp, vmf, fault_type, false);
+ 		if (error == -EEXIST)
+ 			goto repeat;
+ 
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 57c632828..fa096db86 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -704,6 +704,8 @@ typedef enum {
+ 	PAGE_SUCCESS,
+ 	/* folio is clean and locked */
+ 	PAGE_CLEAN,
++	/* cpte took the data: the folio is out of the page cache, locked */
++	PAGE_FREED,
+ } pageout_t;
+ 
+ /*
+@@ -750,6 +752,11 @@ static pageout_t pageout(struct swap_io_ctx *ctx, struct address_space *mapping,
+ 	else
+ 		res = swap_writeout(ctx, folio);
+ 
++	if (res == AOP_CPTE_STORED) {
++		folio_clear_reclaim(folio);
++		return PAGE_FREED;
++	}
++
+ 	if (res < 0)
+ 		handle_write_error(mapping, folio, res);
+ 	if (res == AOP_WRITEPAGE_ACTIVATE) {
+@@ -1631,6 +1638,31 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 					nr_pages = 1;
+ 				}
+ 				goto activate_locked;
++			case PAGE_FREED:
++				/*
++				 * A large folio that cpte took was split first, so it is one
++				 * order-0 folio now: count it once, as the other PAGEOUT cases
++				 * do.  Its tails are stored and counted when they are reclaimed.
++				 */
++				if (nr_pages > 1 && !folio_test_large(folio)) {
++					sc->nr_scanned -= (nr_pages - 1);
++					nr_pages = 1;
++				}
++				/*
++				 * cpte took the data: the folio is out of the page
++				 * cache and only the isolation's reference is left.  Freeze it
++				 * as the lazyfree path does.  A racing lookup that still holds
++				 * a reference makes the freeze fail: the isolation's reference
++				 * is then dropped here, and the racer frees the folio.
++				 */
++				if (!folio_ref_freeze(folio, 1)) {
++					folio_unlock(folio);
++					folio_put(folio);
++					nr_reclaimed += nr_pages;
++					continue;
++				}
++				folio_unlock(folio);
++				goto free_it;
+ 			case PAGE_SUCCESS:
+ 				if (nr_pages > 1 && !folio_test_large(folio)) {
+ 					sc->nr_scanned -= (nr_pages - 1);
+-- 
+2.98.0
+

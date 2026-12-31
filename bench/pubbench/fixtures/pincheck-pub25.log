@@ -1,0 +1,148 @@
+c[?7l[2J[    0.000000] Linux version 7.4.0-rc3-g7172bee256ef (builder@buildhost) (gcc (GCC) 16.2.1 20260819 (Red Hat 16.2.1-2), GNU ld version 2.46.1-1.fc44) #7 SMP PREEMPT_DYNAMIC Sat Dec 26 05:41:58 CST 2026
+[    2.618573] KTAP version 1
+[    2.643046]     KTAP version 1
+[    2.643051]     # Subtest: zsmalloc_slot
+[    2.643101]     # module: zsmalloc_kunit
+[    2.718537]     ok 1 zsmalloc_slot_handles
+[    2.736873]     ok 2 zsmalloc_slot_mixed
+[    2.736975] # zsmalloc_slot: pass:2 fail:0 skip:0 total:2
+[    2.736985] # Totals: pass:2 fail:0 skip:0 total:2
+[    2.736992] ok 1 zsmalloc_slot
+[    2.737379]     KTAP version 1
+[    2.737381]     # Subtest: cpte_ctab
+[    2.737383]     # module: cpte_ctab_kunit
+[    2.747590]     ok 1 cpte_marked_gauge
+[    2.753213]     # cpte_ctab_alloc_free: ctab before: chunks_allocated=0 entries_used=0
+[    2.957912]     # cpte_ctab_alloc_free: ctab after: chunks_allocated=2 entries_used=0
+[    2.960219]     ok 2 cpte_ctab_alloc_free
+[    2.965337]     ok 3 cpte_ctab_overflow
+[    3.567136]     ok 4 cpte_ctab_overflow_race
+[    3.578254]     # cpte_ctab_ovf_lost_slot: cid 100353 index 1: T1 ret 0, T2 ret 0 ovf 1, T3 gone 1 node_freed 1, stores 3 injected 1; COUNT 0xff ext 1
+[    3.590065]     ok 5 cpte_ctab_ovf_lost_slot
+[    4.162785]     ok 6 cpte_ctab_alloc_race
+[  137.873642]     # cpte_ctab_single_freer: Test should be marked slow (runtime: 133.706558263s)
+[  137.882101]     ok 7 cpte_ctab_single_freer
+[  137.886648]     ok 8 cpte_ctab_mover
+[  138.098997]     ok 9 cpte_ctab_lock_held_spin
+[  138.314143]     ok 10 cpte_ctab_commit_held_spin
+[  138.522033]     ok 11 cpte_ctab_commit_pin_in_spin
+[  138.734672]     ok 12 cpte_ctab_commit_pin_at_release
+[  138.762022]     ok 13 cpte_ctab_claim_false_exits
+[  138.777159]     ok 14 cpte_ctab_claim_balance
+[  138.781920]     ok 15 cpte_ctab_commit_pin_balance
+[  138.785519]     ok 16 cpte_ctab_cid_range
+[  138.785530] # cpte_ctab: pass:16 fail:0 skip:0 total:16
+[  138.785593] # Totals: pass:16 fail:0 skip:0 total:16
+[  138.785596] ok 2 cpte_ctab
+[  138.787578]     KTAP version 1
+[  138.787581]     # Subtest: cpte_spill
+[  138.787583]     # module: cpte_spill_kunit
+[  138.793282]     ok 1 cpte_disk_word_limits
+[  138.810892]     ok 2 cpte_disk_word_fchunk_range
+[  138.820281]     ok 3 cpte_disk_word_fields
+[  138.835763]     ok 4 cpte_obj_hdr_roundtrip
+[  138.839647]     ok 5 cpte_obj_hdr_flips
+[  138.843116]     ok 6 cpte_seg_lifecycle
+[  138.844228]     ok 7 cpte_seg_zero_and_bad
+[  138.846564]     ok 8 cpte_seg_quarantine_reuse
+[  138.878872]     ok 9 cpte_seg_race
+[  138.895762]     ok 10 cpte_seg_id_instance
+[  138.908305]     ok 11 cpte_stage_fill_readback
+[  138.929403]     ok 12 cpte_stage_read_open
+[  138.955112]     ok 13 cpte_stage_read_after_free
+[  139.016830]     ok 14 cpte_stage_readers_race
+[  139.041992]     ok 15 cpte_stage_two_chunks
+[  139.051358]     ok 16 cpte_stage_read_aba_test
+[  139.065280]     ok 17 cpte_stage_read_same_seg_gen_test
+[  139.079448]     ok 18 cpte_stage_read_wrong_cid
+[  139.092128]     ok 19 cpte_stage_lookup
+[  139.104812]     ok 20 cpte_stage_move_not_live
+[  139.109864]     ok 21 cpte_spill_room_skips_gc
+[  139.114628]     ok 22 cpte_tier_wake_on_free
+[  139.122568]     ok 23 cpte_stage_drain_moved
+[  139.129620]     ok 24 cpte_stage_done_drain
+[  139.140262]     ok 25 cpte_scan_lost_next_cases
+[  139.158763]     ok 26 cpte_seg_walk_cases
+[  139.171289]     ok 27 cpte_grow_lat_worked
+[  139.173820]     ok 28 cpte_grow_lat_edges
+[  139.185380]     ok 29 cpte_size_headroom_worked
+[  139.188966]     ok 30 cpte_size_rate_inputs
+[  139.210367]     ok 31 cpte_grow_left_at_cases
+[  139.210426]         KTAP version 1
+[  139.210428]         # Subtest: cpte_grow_kill_class_cases
+[  139.224020]         ok 1 peek, CHARGE, OK
+[  139.235479]         ok 2 peek, ALLOC, OK
+[  139.251367]         ok 3 peek, ALLOC, OK, no grow coming
+[  139.260091]         ok 4 peek, CHARGE, KTHREAD
+[  139.260952]         ok 5 peek, ALLOC, KTHREAD
+[  139.264040]         ok 6 peek, CHARGE, NOFS
+[  139.264505]         ok 7 peek, CHARGE, MEMALLOC
+[  139.267323]         ok 8 peek, CHARGE, DYING
+[  139.268133]         ok 9 peek, CHARGE, FREEZE
+[  139.269338]         ok 10 peek, CHARGE, NOSTORE
+[  139.270307]         ok 11 peek, ALLOC, NOFS
+[  139.271900]         ok 12 peek, NONE, OK (memory.max write)
+[  139.273239]         ok 13 peek, NONE, KTHREAD
+[  139.275204]         ok 14 peek, NONE, prov FS
+[  139.276398]         ok 15 peek, ALLOC, prov FS
+[  139.281808]         ok 16 peek, ALLOC, prov !FS
+[  139.283070]         ok 17 peek, CHARGE, prov FS
+[  139.301951]         ok 18 prov, window open
+[  139.309845]         ok 19 prov at CHARGE, window open
+[  139.320313]         ok 20 prov, window closed
+[  139.324262]         ok 21 waiter, not held, window open
+[  139.329599]         ok 22 waiter, not held, window closed
+[  139.331637]         ok 23 NOFS, not held, window open
+[  139.333956]         ok 24 provisioner gone
+[  139.337789]         ok 25 no grow coming
+[  139.341955]         ok 26 prov, one jiffy left
+[  139.342234]     # cpte_grow_kill_class_cases: pass:26 fail:0 skip:0 total:26
+[  139.342250]     ok 32 cpte_grow_kill_class_cases
+[  139.347471]     ok 33 cpte_room_cap_cases
+[  139.347535]         KTAP version 1
+[  139.347538]         # Subtest: cpte_ds_of_cases
+[  139.349634]         ok 1 room 9000: ROOM
+[  139.355016]         ok 2 room 3000: CATCHUP
+[  139.360226]         ok 3 room 2 at FLOOR: GROWING
+[  139.374091]         ok 4 ceiling room 0 at FLOOR: AT_LIMIT
+[  139.382401]         ok 5 room unknown at FLOOR: NONE
+[  139.384843]         ok 6 room unknown, one manual chunk, 900 free: ROOM
+[  139.388649]         ok 7 room P - 1, no latch: CATCHUP
+[  139.392963]         ok 8 room P - 1, latched: GROWING
+[  139.395134]         ok 9 room P, no latch: ROOM
+[  139.409399]         ok 10 room P, latched: ROOM
+[  139.429122]         ok 11 room 9000, latched: ROOM
+[  139.439428]         ok 12 FLOOR, left 1: GROWING
+[  139.465444]         ok 13 FLOOR, left 0: EXPIRED
+[  139.469432]         ok 14 OK latched room < P, left 1: GROWING
+[  139.471465]         ok 15 OK latched room < P, left 0: CATCHUP
+[  139.494041]         ok 16 FLOOR, ceiling room one chunk - 1 segment: AT_LIMIT
+[  139.516306]         ok 17 FLOOR, ceiling room one chunk: GROWING
+[  139.532786]         ok 18 FLOOR, ceiling room 0, left 0: AT_LIMIT
+[  139.545286]         ok 19 OK room < P, ceiling room one chunk - 1 segment: ROOM
+[  139.559346]         ok 20 OK room < P, provisioner gone: ROOM
+[  139.578458]         ok 21 OK room < P, room unknown: ROOM
+[  139.594342]         ok 22 FLOOR, provisioner gone: AT_LIMIT
+[  139.599188]         ok 23 NOCHUNK, grow possible: GROWING
+[  139.624617]         ok 24 NOCHUNK, room unknown: NONE
+[  139.630145]         ok 25 NOCHUNK, left 0: EXPIRED
+[  139.637867]         ok 26 NOCHUNK, ceiling room 0: AT_LIMIT
+[  139.654280]         ok 27 BUSY latched room < P: GROWING
+[  139.676404]         ok 28 BUSY room >= P: ROOM
+[  139.698529]         ok 29 FLOOR, ceiling room two chunks, wait off: AT_LIMIT
+[  139.707021]         ok 30 FLOOR, ceiling room two chunks, wait on: GROWING
+[  139.710904]         ok 31 OK latched room < P, wait off: ROOM
+[  139.711699]         ok 32 OK latched room < P, wait on: GROWING
+[  139.713741]         ok 33 NOCHUNK, grow possible, wait off: AT_LIMIT
+[  139.740859]         ok 34 NOCHUNK, room unknown, wait off: NONE
+[  139.740881]     # cpte_ds_of_cases: pass:34 fail:0 skip:0 total:34
+[  139.740897]     ok 34 cpte_ds_of_cases
+[  139.765866]     ok 35 cpte_ds_reader_cases
+[  139.769504]     ok 36 cpte_ds_retry_cases
+[  139.772748]     ok 37 cpte_room_fresh_at_cases
+[  139.778233]     ok 38 cpte_file_run_end_cases
+[  139.784824]     ok 39 cpte_disk_pages_cases
+[  139.784949] # cpte_spill: pass:39 fail:0 skip:0 total:39
+[  139.784962] # Totals: pass:97 fail:0 skip:0 total:97
+[  139.784965] ok 3 cpte_spill
+grow_prov_alive 0 grow_kill_held 0 grow_kill_agent 0 grow_kill_expired 0 grow_kill_none 0 grow_kill_nowait 0 grow_force 0 grow_force_kthread 0 grow_user_wait 0 grow_user_wait_attached 0 grow_user_wait_timeout 0 grow_user_wait_gone 0 grow_user_wait_signal 0 grow_user_wait_skip 0 grow_force_budget_out 0 grow_user_wait_budget 0 grow_force_clock_room 0 grow_force_clock_prov 0 grow_brink_age_ms -1 grow_start_age_ms -1 grow_brink_comm - grow_n3_hold 0 grow_n3_budget_out 0 grow_n3_clock_out 0 grow_q_mark 0 grow_user_wait_room 0 grow_reserve_pages 0 grow_reserve_oom 0 grow_reserve_cap 0 grow_reserve_nomem 0 grow_hr_ok 0 grow_hr_fail 0 grow_hr_nohold 0

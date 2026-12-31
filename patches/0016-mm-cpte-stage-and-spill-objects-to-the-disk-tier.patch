@@ -1,0 +1,3818 @@
+From c402b02cc84ffb1cb65c80830915061a5b07e378 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:17 +0000
+Subject: [PATCH 16/29] mm/cpte: stage and spill objects to the disk tier
+
+Add the write side of the disk tier: the staging buffers, the mover that
+spills RAM-tier objects to disk, the stores that go to disk directly,
+and the entry points that a shrinker uses to drive the mover.
+
+Each node has four staging buffers of one segment (64 KiB) each, plus
+one buffer of its own for the garbage collector.  A buffer is opened on
+a free segment, objects are appended behind their in-band headers, and
+the buffer is sealed when it is full or, from the node's tick, when it
+has been open for 50 ms; it is then written by an unbound WQ_MEM_RECLAIM
+workqueue, because the completions free the memory that reclaim waits
+for.  While a segment is in flight, a fault reads its objects from the
+buffer.  A store never waits for a buffer: with none free or open with
+room, the tier refuses it as BUSY.
+
+The mover moves a RAM entry to disk in four steps: it claims the entry
+(LOCK and MOVE in one cmpxchg), copies the object into the node's open
+buffer under LOCK, keeps MOVE after the copy, and the completion worker
+commits the entry to its DISK word once the write is done; if the write
+failed, MOVE is released and the RAM copy stays.  MOVE is a reference,
+so the entry, its cid and its table chunk stay allocated while a move
+is in flight and the commit needs no ABA check.  The mover scans the
+COLD table chunks first, then the WARM ones born before the oldest COLD
+chunk, oldest first in each class.  It never blocks: no free buffer or
+segment just ends the scan.
+
+A store can also append directly to a buffer, with no RAM copy.  Such
+an object has no other copy until its segment is written, so a failed
+write keeps the buffer.  The node's tick then puts each live object of a
+kept buffer either into another buffer or back into the RAM tier, or
+writes the whole buffer again to a new segment and moves each object's
+DISK word there.  A failed write makes its segment BAD; three failures
+fence the chunk, which then takes no new segment.  A direct append
+fails only when no buffer or segment can take the object (-ENOSPC),
+and the store then keeps the folio in RAM.  A copy of the mover that
+fails the same way leaves its RAM object in place, and one whose entry
+lost its last reference, or whose commit finds a new pin, is dropped
+with nothing left to undo.
+
+The shrinker that drives the mover is added later in this series.  This
+patch adds what it calls: cpte_spill_scan() queues the copies, and
+their RAM is freed at IO completion; cpte_spill_ram_count() counts the
+RAM-tier pages in scope; cpte_spill_offer_now() tells whether a store
+may open another segment on a node.  No write or discard is submitted
+while storage is suspended (cpte_storage_off()).
+
+Reclaim learns about refused stores through reclaim_state.  When the
+BUSY refusals of a shrink_node() pass (the mover's share capped at
+SWAP_CLUSTER_MAX) exceed the pages it reclaimed and the tier is still
+BUSY, the reclaimer waits as it would for writeback, and a buffer that
+becomes free wakes it through the new reclaim_throttle_wake_writeback().
+While the disk tier waits for a grow, the stores it refuses for want of
+segments count the same way, with at most one such sleep of 100 ms per
+reclaim call.  This patch also adds the disk tier's state (ROOM,
+CATCHUP, GROWING, EXPIRED, AT_LIMIT, NONE), which those decisions and
+the later grow wait read.  The waits are documented in
+Documentation/admin-guide/mm/cpte.rst ("Waiting for a grow"; "Locking
+and lifetime rules": L3, L6), added later in this series.
+
+With CONFIG_CPTE=n, the changes that build are the three counters
+in reclaim_state, reclaim_throttle_wake_writeback(), which nothing
+calls, and the throttle that shrink_node() runs after each pass.  The
+throttle has no effect: the counters stay 0, and cpte_tier_busy_now()
+and cpte_rprime_pass() return false.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ include/linux/cpte.h |   11 +
+ include/linux/swap.h |   22 +
+ mm/cpte.c            |   18 +
+ mm/cpte_internal.h   |  406 ++++++
+ mm/cpte_spill.c      | 2876 ++++++++++++++++++++++++++++++++++++++++--
+ mm/internal.h        |    7 +
+ mm/vmscan.c          |  109 ++
+ 7 files changed, 3335 insertions(+), 114 deletions(-)
+
+diff --git a/include/linux/cpte.h b/include/linux/cpte.h
+index 4cd83401a..08f805f76 100644
+--- a/include/linux/cpte.h
++++ b/include/linux/cpte.h
+@@ -93,12 +93,23 @@ unsigned long cpte_avail_pages(unsigned long nr_anon_lru);
+ void cpte_meminfo(unsigned long *ram_bytes, unsigned long *pages,
+ 		  unsigned long *meta_bytes, u64 *spill_bytes,
+ 		  u64 *spill_file_bytes);
++/*
++ * Is the disk tier of @nid still refusing stores as BUSY (no store buffer of
++ * the node FREE or OPEN with room)?  shrink_node()'s writeback throttle asks
++ * it last.
++ */
++bool cpte_tier_busy_now(int nid);
+ #else
+ static inline unsigned long cpte_swap_count(softleaf_t entry)
+ {
+ 	return 1;
+ }
+ 
++static inline bool cpte_tier_busy_now(int nid)
++{
++	return false;
++}
++
+ static inline bool cpte_anon_store_on(void)
+ {
+ 	return false;
+diff --git a/include/linux/swap.h b/include/linux/swap.h
+index bd477593a..0c72601fb 100644
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -158,6 +158,28 @@ union swap_header {
+ struct reclaim_state {
+ 	/* pages reclaimed outside of LRU-based reclaim */
+ 	unsigned long reclaimed;
++	/*
++	 * Stores the cpte disk tier refused in this shrink_node() pass because
++	 * it was BUSY (no store buffer FREE or OPEN with room).  Zeroed at the
++	 * start of each pass and read by its writeback throttle.
++	 */
++	unsigned long nr_tier_busy;
++	/*
++	 * The part of those refusals that the cpte mover's shrinker counted
++	 * (a BUSY tier refused its scan, or its count() saw BUSY).  Kept
++	 * apart, because shrink_slab() asks the mover once per memcg visited in
++	 * a pass (MGLRU may revisit one): the throttle counts at most
++	 * SWAP_CLUSTER_MAX of it.
++	 * Zeroed with nr_tier_busy.
++	 */
++	unsigned long nr_tier_busy_mover;
++	/*
++	 * Refusals in this shrink_node() pass that wait for the cpte disk
++	 * tier's grow, counted only while its disk state is GROWING: FLOOR
++	 * and NOCHUNK store refusals and the marked folios the scan moved on
++	 * unoffered.  Zeroed with nr_tier_busy and read by throttle_rprime().
++	 */
++	unsigned long nr_tier_rprime;
+ #ifdef CONFIG_LRU_GEN
+ 	/* per-thread mm walk data */
+ 	struct lru_gen_mm_walk *mm_walk;
+diff --git a/mm/cpte.c b/mm/cpte.c
+index 4eed0363b..4c97dff6a 100644
+--- a/mm/cpte.c
++++ b/mm/cpte.c
+@@ -2209,3 +2209,21 @@ void cpte_meminfo(unsigned long *ram_bytes, unsigned long *pages,
+ 	*spill_file_bytes = (u64)atomic_long_read(&cpte_disk_attached_segs) *
+ 			    CPTE_STAGE_BYTES;
+ }
++
++/* The most one scan() call is asked to take (SHRINK_BATCH, mm/shrinker.c; ->batch is 0). */
++#define CPTE_SHRINK_BATCH	128UL
++
++/*
++ * No cpte write or discard is submitted while storage is suspended.
++ * The spill workqueue is frozen over that window, which covers its work.  It does not cover a
++ * reclaimer that spills in its own context: memcg reclaim builds sc.gfp_mask from the caller's
++ * gfp (try_to_free_mem_cgroup_pages, mm/vmscan.c) and never applies gfp_allowed_mask, so the
++ * shrinker's gfp_has_io_fs() test passes there.  So the shrinker and the in-context test
++ * writers ask this.
++ */
++bool cpte_storage_off(void)
++{
++	if (pm_suspended_storage())
++		return true;
++	return false;
++}
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+index ace50a41d..477155c50 100644
+--- a/mm/cpte_internal.h
++++ b/mm/cpte_internal.h
+@@ -97,6 +97,8 @@ struct shrinker;
+ #define CW0_D_RAW_SHIFT		61
+ #define CW0_D_RAW		BIT(CW0_D_RAW_SHIFT)
+ #define CW0_D_SPARE_MASK	(~((BIT(CW0_D_RAW_SHIFT + 1)) - 1))	/* bits 62..63 */
++#define CW0_D_SEG_BYTES		(64UL << 10)
++#define CW0_D_CHUNK_SEGS	(1UL << CW0_D_SEG_BITS)
+ #define CW0_D_NR_FCHUNKS	(1UL << CW0_D_FCHUNK_BITS)
+ 
+ struct cpte_disk_loc {
+@@ -107,6 +109,30 @@ struct cpte_disk_loc {
+ 	bool raw;
+ };
+ 
++static inline unsigned long cpte_disk_encode(struct cpte_disk_loc l)
++{
++	/*
++	 * The layout is fixed at compile time: a segment's bytes and a chunk's
++	 * segments give 256 MiB, and a raw page with its header fits clen.
++	 */
++	BUILD_BUG_ON(CW0_D_CHUNK_SEGS * CW0_D_SEG_BYTES != 256UL << 20);
++	BUILD_BUG_ON(PAGE_SIZE + 8 >= (1UL << CW0_D_CLEN_BITS));
++	BUILD_BUG_ON(CW0_D_OFF_SHIFT + CW0_D_OFF_BITS != CW0_D_SEG_SHIFT);
++	BUILD_BUG_ON(CW0_D_SEG_SHIFT + CW0_D_SEG_BITS != CW0_D_FCHUNK_SHIFT);
++	BUILD_BUG_ON(CW0_D_FCHUNK_SHIFT + CW0_D_FCHUNK_BITS != CW0_D_CLEN_SHIFT);
++	BUILD_BUG_ON(CW0_D_CLEN_SHIFT + CW0_D_CLEN_BITS != CW0_D_RAW_SHIFT);
++
++	/* A field that does not fit would alias another location: refuse it. */
++	WARN_ON_ONCE(l.offset >= CW0_D_SEG_BYTES || l.segment >= CW0_D_CHUNK_SEGS ||
++		     l.fchunk >= CW0_D_NR_FCHUNKS || l.clen >= (1UL << CW0_D_CLEN_BITS));
++
++	return ((unsigned long)l.offset << CW0_D_OFF_SHIFT) |
++	       ((unsigned long)l.segment << CW0_D_SEG_SHIFT) |
++	       ((unsigned long)l.fchunk << CW0_D_FCHUNK_SHIFT) |
++	       ((unsigned long)l.clen << CW0_D_CLEN_SHIFT) |
++	       (l.raw ? CW0_D_RAW : 0);
++}
++
+ /* A DISK word with bits 62..63 set was not written by the encoder: reject it. */
+ static inline bool cpte_disk_word_ok(unsigned long w)
+ {
+@@ -296,6 +322,58 @@ static inline void ctab_lock_leave(void)
+ 	preempt_enable();
+ }
+ 
++/*
++ * Mover claim: requires COUNT >= 1, PIN == 0, !LOCK, !MOVE
++ * and the expected STATE; sets LOCK | MOVE in one cmpxchg.  MOVE is a
++ * reference, so the entry is not freed while the move is in flight (L3/L6).
++ */
++static inline bool ctab_claim_move(struct ctab_entry *e, unsigned long state)
++{
++	long old = atomic_long_read(&e->w1), new;
++
++	ctab_lock_enter();	/* before LOCK can be seen: L6, a held LOCK is never preemptible */
++	do {
++		if (cw1_count(old) == 0 || cw1_pin(old) ||
++		    (old & (CW1_LOCK | CW1_MOVE)) || cw1_state(old) != state) {
++			ctab_lock_leave();
++			return false;
++		}
++		new = old | CW1_LOCK | CW1_MOVE;
++	} while (!atomic_long_try_cmpxchg(&e->w1, &old, new));
++	return true;
++}
++
++/*
++ * Mover commit lock (L6): LOCK only, requiring PIN == 0; false means a pinner
++ * appeared and the move must be abandoned.
++ */
++static inline bool ctab_lock_for_commit(struct ctab_entry *e)
++{
++	long old = atomic_long_read(&e->w1), new;
++
++	ctab_lock_enter();
++	do {
++		if (cw1_pin(old))
++			goto pinned;
++		/*
++		 * Another LOCK holder (L6: brief, never across IO): spin here, so that
++		 * new is computed from the value the cmpxchg compares, and give up as
++		 * soon as a pinner shows up in any re-read.
++		 */
++		while (old & CW1_LOCK) {
++			cpu_relax();
++			old = atomic_long_read(&e->w1);
++			if (cw1_pin(old))
++				goto pinned;
++		}
++		new = old | CW1_LOCK;
++	} while (!atomic_long_try_cmpxchg(&e->w1, &old, new));
++	return true;
++pinned:
++	ctab_lock_leave();
++	return false;
++}
++
+ /*
+  * Clear LOCK and/or MOVE; returns CPUT_FREE if that made the entry free (the
+  * deferred free of L3).  There is no atomic_long_andnot_return() in the tree,
+@@ -600,6 +678,8 @@ struct cpte_fchunk {
+ };
+ 
+ struct cpte_fchunk *cpte_fchunk_new(u32 id, u32 nr_segs);
++/* The BAD segments of @fc with no live object (nr_bad - nr_bad_live, at least 0). */
++int cpte_fchunk_bad_dead(struct cpte_fchunk *fc);
+ 
+ /*
+  * The generation of a FULL segment (-1 if not FULL or the chunk is gone), and its allocation
+@@ -637,10 +717,20 @@ struct cpte_disk_totals {
+ 	unsigned long long u_live_bytes;
+ };
+ void cpte_spill_totals(struct cpte_disk_totals *t);
++ssize_t cpte_spill_chunk_table(char *buf);
+ void cpte_spill_queue_work(struct work_struct *w);
++bool cpte_spill_queue_delayed(struct delayed_work *dw, unsigned long delay);
+ void cpte_gc_note_free(void);
++int cpte_stage_flush(struct cpte_stage *b);
++void cpte_gc_commit(struct cpte_stage *b);
++void cpte_gc_batch_done(void);
++void cpte_gc_kick(void);
++int cpte_gc_init(void);
+ int cpte_file_discard(struct cpte_file *f, u32 seg, sector_t *sect, u32 *nsect, u32 *nreq);
+ void cpte_gc_note_discard(void);
++void cpte_gc_note_drain_fallback(void);
++void cpte_gc_note_write(unsigned int bytes, bool gc);
++void cpte_gc_spill_show(struct seq_file *m);
+ int cpte_fchunk_register(struct cpte_fchunk *fc);
+ struct cpte_fchunk *cpte_fchunk_unregister(u32 id);
+ struct cpte_fchunk *cpte_fchunk_lookup(u32 id);
+@@ -695,6 +785,17 @@ bool cpte_seg_live_sub(struct cpte_fchunk *fc, u32 seg, unsigned int bytes,
+  * under a lock that a fault could take: the sources are kernel memory.
+  */
+ #define CPTE_STAGE_BYTES	(64UL << 10)
++#define CPTE_STAGE_PER_NODE	4
++/*
++ * The GC's own buffer, one per node, at index CPTE_STAGE_GC_IDX.  It is
++ * outside the four: stores, direct writes and rescues walk only buf[0..CPTE_STAGE_PER_NODE), and
++ * only cpte_gc_open_buf opens it.  Walks that must see every buffer (reads, the tick, the
++ * debugfs dump) use CPTE_STAGE_NR.  It is never kept: a failed GC write frees it.
++ */
++#define CPTE_STAGE_GC_IDX	CPTE_STAGE_PER_NODE
++#define CPTE_STAGE_NR		(CPTE_STAGE_PER_NODE + 1)
++/* An open buffer is sealed and written once it is this old (the node's tick). */
++#define CPTE_STAGE_FLUSH_MS	50
+ 
+ enum cpte_stage_state {
+ 	CPTE_STAGE_FREE,
+@@ -716,6 +817,15 @@ struct cpte_flush {
+ 	int err;			/* 0, or an error; set before the last count drops */
+ 	struct work_struct work;	/* the completion, in process context */
+ };
++
++/*
++ * A mover's copy waiting for its commit: the entry's cid
++ * and the DISK word that locates the copy.  The commit finds the entry by cid, so
++ * nothing else is kept.  The list is sized once per buffer, and a full list seals
++ * the buffer the same way a full one does: 1024 is 16 KiB, and a minimal copy is
++ * 11 bytes, so the byte limit would allow 5957 (a bound, not a size).
++ */
++#define CPTE_STAGE_PEND_MAX	1024
+ struct cpte_pend {
+ 	u32 cid;
+ 	unsigned long dw;
+@@ -823,6 +933,59 @@ struct cpte_promote_req {
+ 	u64 memcg_id;
+ };
+ 
++#define CPTE_PROMOTE_WINDOW_MS	1000	/* read-only, no knob */
++#define CPTE_PROMOTE_QUEUE	32	/* a bounded ring: a full ring counts, never blocks */
++
++#ifdef CONFIG_MEMCG
++/*
++ * The over-high drain: one node's pending memcgs, the ones the spill
++ * shrinker refused while they were above memory.high.  d->lock is a leaf lock:
++ * taken to link, unlink or walk the list, never under another cpte lock and never across a pass.
++ * The work item is the only remover of an entry, so its head stays valid while a pass runs.
++ * It is delayed work: a kick runs it now (mod_delayed_work 0), and a run that moved nothing
++ * with entries still pending retries it after retry_ms (which doubles per run that moved
++ * nothing, up to 1 s).  retry_ms is read and written under lock only.
++ * It doubles at the end of a run that moved nothing and on a failed drain write,
++ * and it resets to CPTE_STAGE_FLUSH_MS on a successful drain completion and on an arm into an
++ * empty list.
++ */
++struct cpte_drain {
++	spinlock_t lock;		/* leaf lock */
++	struct list_head pend;		/* struct cpte_drain_ent; the head is the next pass */
++	struct delayed_work work;
++	unsigned int retry_ms;		/* the retry delay, under lock */
++	/* A drain write failed and no drain write has succeeded since. */
++	bool wfail;
++	int nid;
++};
++#endif
++
++struct cpte_stage_node {
++	int nid;
++	spinlock_t lock;		/* open and seal */
++	struct cpte_stage buf[CPTE_STAGE_NR];	/* the four, then the GC's (CPTE_STAGE_GC_IDX) */
++	struct delayed_work tick;	/* the flush timer: one per node */
++	/*
++	 * L6: held for the ring indices and one entry copy, never across IO or a
++	 * sleep, taken with no PTL.  Nothing else is taken under it.  The stamps need no lock
++	 * (cmpxchg, READ_ONCE; see cpte_promote_note).
++	 */
++	spinlock_t promote_lock;
++	struct cpte_promote_req promote_q[CPTE_PROMOTE_QUEUE];
++	unsigned int promote_head, promote_tail;
++	struct work_struct promote_work;
++	/*
++	 * The worker's copy of the segment it reads: CPTE_FILE_SEG_PAGES pages and the
++	 * CPTE_STAGE_BYTES buffer they are copied to.  One work item runs at a time per node,
++	 * so the worker needs no lock for them.
++	 */
++	struct page *promote_pages[CPTE_FILE_SEG_PAGES];
++	u8 *promote_buf;
++#ifdef CONFIG_MEMCG
++	struct cpte_drain drain;	/* the pending memcgs of this node */
++#endif
++};
++
+ void cpte_promote_note(unsigned long w0, int nid, u64 memcg_id);
+ /*
+  * The GC's identity helpers, shared with the promotion (cpte_spill.c).  cpte_seg_id_same():
+@@ -830,7 +993,37 @@ void cpte_promote_note(unsigned long w0, int nid, u64 memcg_id);
+  * location equals the object the walk found.
+  */
+ bool cpte_seg_id_same(int gen, u32 seq, int gen0, u32 seq0, bool claim);
++bool cpte_disk_loc_same(const struct cpte_disk_loc *a, const struct cpte_disk_loc *b);
++/*
++ * The RAM copy of a promoted DISK object and its accounting (cpte.c).  The caller holds
++ * LOCK|MOVE.
++ */
++int cpte_promote_copy(struct ctab_chunk_hdr *hdr, struct ctab_entry *e, const u8 *payload,
++		      unsigned int clen);
+ void cpte_free_audit_stats_show(struct seq_file *m);
++
++int cpte_spill_init(void);
++int cpte_spill_node_init(int nid);
++/* The completion's drain test, and the back-off step it feeds (KUnit cpte_spill). */
++bool cpte_stage_drained(const struct cpte_stage *b);
++/* The write completion, run directly by KUnit cpte_stage_done_drain. */
++void cpte_stage_done_work(struct work_struct *work);
++
++/* A scan's next step after it lost its buffer past the walk (KUnit cpte_spill). */
++enum cpte_scan_next {
++	CPTE_SCAN_OUT,		/* the scan ends */
++	CPTE_SCAN_NEXT_CLASS,	/* the scan leaves this class */
++	CPTE_SCAN_NEXT_BUF,	/* the scan opens the next buffer in this class */
++};
++
++enum cpte_scan_next cpte_scan_lost_next(bool one_buf, bool moved, bool full, bool budget);
++struct cpte_stage *cpte_stage_open(int nid);
++struct cpte_stage *cpte_stage_open_seq(int nid, u64 *seq, bool drain);
++long cpte_stage_append_direct(struct cpte_stage *b, u32 cid, bool raw,
++			      const void *src, u32 clen);
++long cpte_stage_append_owned(struct cpte_stage *b, u32 cid, const void *src, u32 clen, u64 seq);
++long cpte_stage_append_move(struct cpte_stage *b, u32 cid, const void *src,
++			    u32 clen);
+ long cpte_spill_direct_append(int nid, u32 cid, bool raw, const void *src, u32 clen);
+ enum cpte_direct_stat {
+ 	CPTE_DIRECT_COMPRESSED,		/* a compressed object went to disk */
+@@ -861,29 +1054,242 @@ enum cpte_room {
+ };
+ 
+ enum cpte_room cpte_spill_room_cause(int nid);
++enum cpte_room cpte_spill_cap_read(int nid, long *room, long *floor);
++bool cpte_spill_offer_now(int nid);
+ void cpte_spill_note_noroom(int nid, enum cpte_room cause);
++void cpte_spill_note_mover_noroom(enum cpte_room cause, unsigned long nr);
++
++int cpte_spill_scan(int nid, struct mem_cgroup *memcg, unsigned long nr);
++unsigned long cpte_spill_ram_count(int nid, struct mem_cgroup *memcg);
++bool cpte_spill_room(int nid);
+ bool cpte_spill_has_stage(int nid);
+ extern atomic_long_t cpte_disk_free_segs;
+ extern atomic_long_t cpte_disk_attached_segs;
++void cpte_spill_note_shrink_count(void);
++void cpte_spill_note_shrink_scan(long moved);
++#ifdef CONFIG_MEMCG
++/*
++ * The shrinker refused @memcg on @nid (no staging room) and @memcg is
++ * above its memory.high.  Records (memcg, nid) as pending; the drain runs on the node's
++ * completions.  Called from reclaim: it never sleeps.
++ */
++void cpte_drain_arm(int nid, struct mem_cgroup *memcg);
++#endif
++
++/*
++ * A chunk is empty when every segment below @nr_segs is FREE (@nr_free) or BAD with no live
++ * object (@bad_dead, cpte_fchunk_bad_dead()): what cpte_spill_detach() accepts.  A BAD segment
++ * with live objects keeps the chunk: it is in neither count.  With @bad_dead 0 each predicate
++ * here is the test on nr_free alone.  The counts are samples, so a sum above @nr_segs (one read
++ * high for an instant) is neither empty nor a candidate.
++ */
++static inline bool cpte_chunk_empty(int nr_free, int bad_dead, u32 nr_segs)
++{
++	return nr_free >= 0 && bad_dead >= 0 && (u32)nr_free + (u32)bad_dead == nr_segs;
++}
++
++/*
++ * The disk tier's state.  One function answers both questions
++ * ("offer now?" and "ever storable before the limit?"), so each reader
++ * takes the half it needs from the same evaluation.  EXPIRED is GROWING whose window is spent
++ * (the spent window lives in the state itself): every reader treats it as
++ * AT_LIMIT.
++ */
++enum cpte_ds {
++	CPTE_DS_ROOM,
++	CPTE_DS_CATCHUP,
++	CPTE_DS_GROWING,
++	CPTE_DS_AT_LIMIT,
++	CPTE_DS_NONE,
++	CPTE_DS_EXPIRED,
++	CPTE_DS_NR,
++};
++
++/*
++ * The state's inputs, filled by cpte_disk_state() from one read (cpte_file.c).  @cap is the
++ * capacity cause (cpte_room_cap; BUSY counts as OK),
++ * @room the unfenced free segments, @floor the GC reserve floor (readout only), @pace the pace
++ * mark P in segments, @ceil_room_segs what the ceiling with the provisioner's room still lets
++ * attach (cpte_size_ceiling_now(attached, true) - attached, segments, 0 when none), @left the
++ * jiffies left in the grow's window (cpte_grow_left_at), @latched the grow's brink is set,
++ * @base cpte_grow_base() (the hold's own tests; not a state input).  @key and @now are the
++ * read's grow key and jiffies (the brink's mark and the readout; not state inputs).
++ * @ceil_room_segs holds the room term only while the room report is fresh
++ * (cpte_room_fresh_at); @room_age is the report's age in jiffies, -1 with none (readout only,
++ * cpte/disk_state's room_age_ms).  @wait_off is cpte/grow_wait_off: no grow counts
++ * as coming, so can_grow is 0.
++ */
++struct cpte_ds_in {
++	enum cpte_room cap;
++	long room;
++	long floor;
++	long pace;
++	long ceil_room_segs;
++	long room_age;
++	unsigned long left;
++	bool room_known;
++	bool prov_alive;
++	bool wait_off;
++	bool latched;
++	bool base;
++	u64 key;
++	unsigned long now;
++};
++
++/*
++ * can_grow: a provisioner that reported its room, and a chunk's worth under the ceiling.
++ * And the grow is not switched off (cpte/grow_wait_off), which cpte_grow_base() has
++ * always tested for the hold; without it the state read GROWING while nothing could hold, so
++ * readout and kill disagreed while the switch was on.
++ */
++static inline bool cpte_ds_can_grow(const struct cpte_ds_in *in)
++{
++	return in->room_known && in->prov_alive && !in->wait_off &&
++	       in->ceil_room_segs >= CPTE_SEG_NR;
++}
++
++/*
++ * The state:
++ *
++ *   cap OK:            can_grow && room < P ? (latched && left ? GROWING : CATCHUP) : ROOM
++ *   cap FLOOR/NOCHUNK: !room_known ? NONE : !can_grow ? AT_LIMIT : !left ? EXPIRED : GROWING
++ *
++ * A latched grow whose cause reads OK again (a GC freed a few segments above the floor) stays
++ * GROWING while the room is under P: the latch (@latched) is what keeps the hold from flickering.
++ * Pure, so KUnit tests every row (cpte_spill_kunit.c).
++ */
++static inline enum cpte_ds cpte_ds_of(const struct cpte_ds_in *in)
++{
++	bool can_grow = cpte_ds_can_grow(in);
++
++	switch (in->cap) {
++	case CPTE_NOROOM_FLOOR:
++	case CPTE_NOROOM_NOCHUNK:
++		if (!in->room_known)
++			return CPTE_DS_NONE;
++		if (!can_grow)
++			return CPTE_DS_AT_LIMIT;
++		return in->left ? CPTE_DS_GROWING : CPTE_DS_EXPIRED;
++	default:
++		if (!can_grow || in->room >= in->pace)
++			return CPTE_DS_ROOM;
++		return in->latched && in->left ? CPTE_DS_GROWING : CPTE_DS_CATCHUP;
++	}
++}
++
++/* The state's name in cpte/disk_state. */
++static inline const char *cpte_ds_name(enum cpte_ds st)
++{
++	static const char * const names[CPTE_DS_NR] = {
++		[CPTE_DS_ROOM] = "ROOM", [CPTE_DS_CATCHUP] = "CATCHUP",
++		[CPTE_DS_GROWING] = "GROWING", [CPTE_DS_AT_LIMIT] = "AT_LIMIT",
++		[CPTE_DS_NONE] = "NONE", [CPTE_DS_EXPIRED] = "EXPIRED",
++	};
++
++	return st < CPTE_DS_NR ? names[st] : "?";
++}
++
++/*
++ * The readers.  Offer: reclaim offers a marked folio only while a store can open a
++ * segment now, cap OK (BUSY too: a completion ends it).  Unstorable: the marked folios are not
++ * reclaimable anon (zone_reclaimable_pages, the verify walk) only when no grow can make them
++ * storable: AT_LIMIT, NONE, or the window spent.  Throttle: the tier makes the reclaimer wait (the
++ * throttle_rprime() sleep) at BUSY, or at FLOOR or NOCHUNK while a grow is coming in its
++ * window (GROWING).  Pure (KUnit tests it with a table).
++ */
++static inline bool cpte_ds_offer(enum cpte_room cap)
++{
++	return cap == CPTE_ROOM_OK || cap == CPTE_NOROOM_BUSY;
++}
++
++/*
++ * The grow holds a kill off (cpte_grow_holds_kill) iff its own tests hold (@in->base:
++ * a grow coming, the wait on, the provisioner alive, no swap, stores on) and the state is
++ * GROWING.  EXPIRED holds nothing.
++ */
++static inline bool cpte_ds_holds(const struct cpte_ds_in *in, enum cpte_ds st, bool provcause)
++{
++	if (!in->base)
++		return false;
++	return provcause ? in->left > 0 : st == CPTE_DS_GROWING;
++}
++
++/* The capacity cause's name in cpte/disk_state. */
++static inline const char *cpte_room_cap_name(enum cpte_room cap)
++{
++	static const char * const names[CPTE_ROOM_NR] = {
++		[CPTE_ROOM_OK] = "OK", [CPTE_NOROOM_NOCHUNK] = "NOCHUNK",
++		[CPTE_NOROOM_FLOOR] = "FLOOR", [CPTE_NOROOM_BUSY] = "BUSY",
++	};
++
++	return cap < CPTE_ROOM_NR ? names[cap] : "?";
++}
+ 
+ #if IS_ENABLED(CONFIG_CPTE_FILE)
++enum cpte_ds cpte_disk_state(int nid, struct cpte_ds_in *in);
+ /* The hint at the store's room read and Q's state (cpte_file.c). */
+ void cpte_q_hint(int nid, bool store);
++bool cpte_q_on(unsigned long now);
+ #else
+ static inline void cpte_q_hint(int nid, bool store)
+ {
+ }
++
++static inline bool cpte_q_on(unsigned long now)
++{
++	return false;
++}
++
++/*
++ * No file tier: no provisioner, so the room is never known and no grow comes.  The state is the
++ * capacity cause's: ROOM at OK, NONE at FLOOR or NOCHUNK.
++ */
++static inline enum cpte_ds cpte_disk_state(int nid, struct cpte_ds_in *in)
++{
++	*in = (struct cpte_ds_in){ .pace = CPTE_SEG_NR, .room_age = -1 };
++	in->cap = cpte_spill_cap_read(nid, &in->room, &in->floor);
++	return cpte_ds_of(in);
++}
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_CPTE_FILE)
++bool cpte_size_grow_coming(void);
+ void cpte_size_floor_kick(void);
++void cpte_grow_stats_show(struct seq_file *m);
+ #else
+ 
++/* No file tier, so no provisioner: no grow can come. */
++static inline bool cpte_size_grow_coming(void)
++{
++	return false;
++}
++
+ static inline void cpte_size_floor_kick(void)
+ {
+ }
++
++static inline void cpte_grow_stats_show(struct seq_file *m)
++{
++}
+ #endif
+ 
++enum cpte_hold_stat {
++	CPTE_HOLD_SCAN,			/* scans past the off and gfp tests */
++	CPTE_HOLD_SCAN_RAN,		/* of those, the scans that ran cpte_spill_scan() */
++	CPTE_HOLD_SCAN_MOVED,		/* the objects those scans queued */
++	CPTE_HOLD_DRAIN,		/* drain attempts */
++	CPTE_HOLD_DRAIN_SKIP_BUSY,	/* of those, the ones skipped as busy */
++	CPTE_HOLD_DRAIN_PASS,		/* of those, the ones that ran a pass */
++	CPTE_HOLD_DRAIN_MOVED,		/* the objects those passes queued */
++	CPTE_HOLD_NR,
++};
++
++int cpte_stage_seal(struct cpte_stage *b);
++int cpte_stage_read(struct cpte_stage *b, u32 cid, unsigned long diskword, void *dst);
++int cpte_stage_lookup_read(u32 cid, unsigned long diskword, void *dst);
++void cpte_stage_complete(struct cpte_stage *b);
++int cpte_stage_flush(struct cpte_stage *b);
++
+ /* The store counters (cpte_count()); moved here from cpte.c for cpte_shmem.c. */
+ enum cpte_stat {
+ 	CPTE_ST_STORE_ATTEMPT,
+diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
+index 038993dbc..891b4afa2 100644
+--- a/mm/cpte_spill.c
++++ b/mm/cpte_spill.c
+@@ -400,6 +400,16 @@ struct cpte_fchunk *cpte_fchunk_unregister(u32 id)
+ 	return xa_is_zero(fc) || xa_is_err(fc) ? NULL : fc;
+ }
+ 
++/*
++ * Lockless: the caller holds no reference.  The detach frees the chunk
++ * only after an RCU grace period (cpte_file_detach), so a chunk a lookup found stays
++ * valid only inside the RCU read-side section the lookup ran in.  Outside one, only
++ * a DISK entry's live units pin it (a detach is refused while a segment is not
++ * FREE), and that pin ends at the cmpxchg that frees the chunk's last segment: code
++ * that touches the chunk after such a cmpxchg must hold RCU across it (see the
++ * lifetime comment above cpte_seg_live_sub()).
++ */
++
+ struct cpte_fchunk *cpte_fchunk_lookup(u32 id)
+ {
+ 	struct cpte_fchunk *fc;
+@@ -412,6 +422,12 @@ struct cpte_fchunk *cpte_fchunk_lookup(u32 id)
+ 	return fc;
+ }
+ 
++/*
++ * The lowest FREE segment becomes OPEN, under fc->lock so that two allocators
++ * do not pick the same one (the cmpxchg would catch it, the lock keeps the
++ * search cheap and the order "lowest first").  -ENOSPC when none is free.
++ */
++
+ static long gc_reserve_floor(void)
+ {
+ 	return CPTE_GC_RESERVE_SEGS;
+@@ -761,6 +777,29 @@ bool cpte_seg_move(struct cpte_fchunk *fc, u32 seg, enum cpte_seg_state from,
+ 	} while (true);
+ }
+ 
++/*
++ * The BAD segments of @fc with no live object, nr_bad - nr_bad_live, at least 0.
++ * The caller keeps @fc alive (RCU, fc->lock or the file registry's lock: the chunk is freed
++ * after its registry entry is gone and a grace period).  A sample, like nr_free: a live_sub to 0
++ * racing the read is seen late (one tick later empty or done), and a move to BAD is never read
++ * as dead while its live is uncounted (the order in cpte_seg_move).  It reads one high on a late
++ * add into a BAD word at live 0, between that add's cmpxchg and its nr_bad_live increment
++ * (seg_live_add_at, counted in live_add_late); the detach then refuses with -EBUSY (its walk
++ * under fc->lock decides, as for any race).  An unlocked reader that reads nr_free and then this
++ * count (the chunk view) can see the sum reach nr_segs for an instant while a segment holds data
++ * (a free segment that was taken, failed its write and went BAD between the two reads); the
++ * sizing tick may then name the chunk early, and the detach's walk under fc->lock refuses it
++ * with -EBUSY.
++ */
++int cpte_fchunk_bad_dead(struct cpte_fchunk *fc)
++{
++	int bad = atomic_read(&fc->nr_bad);
++
++	/* Paired with the smp_mb__after_atomic() in cpte_seg_move's move to BAD. */
++	smp_rmb();
++	return max(0, bad - atomic_read(&fc->nr_bad_live));
++}
++
+ /* Live adds into a segment that is not OPEN or IN_FLIGHT (see cpte_seg_live_add). */
+ static atomic_long_t cpte_live_add_late = ATOMIC_LONG_INIT(0);
+ 
+@@ -868,9 +907,160 @@ bool cpte_seg_live_sub(struct cpte_fchunk *fc, u32 seg, unsigned int bytes,
+ 	} while (true);
+ }
+ 
++/*
++ * Staging buffers.  Lock order: the
++ * node lock, then a buffer lock, then the chunk lock (cpte_seg_alloc).  A free
++ * takes the buffer lock only.  The reader count is the reference: see
++ * cpte_internal.h.
++ */
++static struct cpte_stage_node *cpte_stage_tab[MAX_NUMNODES];
++
++/*
++ * The flush workqueue.  WQ_MEM_RECLAIM: the completions free the memory that
++ * reclaim waits for, so they must not depend on a rescuer-less pool.  Made by
++ * the first node; nodes are made at init, before any flush.
++ *
++ * Unbound.  A per-CPU work item queued from a reclaimer's CPU (the tick's
++ * seal and submit) or the IRQ's (the completion) waited, under PREEMPT_LAZY, for
++ * that CPU's next tick or for the reclaimer there to sleep, while the stores
++ * refused for want of a buffer (they never wait).  No work item needs a
++ * given CPU: the mover's per-CPU bounce is used inside one preempt_disable()
++ * section (spill_copy_one, under the entry's LOCK, L6), and the compressor
++ * contexts are taken by mutex (acomp_pcpu_lock).  A work item never runs on two
++ * workers at once, so the tick stays serial per node.
++ */
++static struct workqueue_struct *cpte_spill_wq;
++
++/* Segment writes that failed (the segment went BAD); shown in debugfs. */
++static atomic_long_t cpte_spill_write_err = ATOMIC_LONG_INIT(0);
++
++/* The mover's counters, shown in debugfs spill. */
++static atomic_long_t cpte_spill_moved = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_spill_abandoned = ATOMIC_LONG_INIT(0);
++/*
++ * A copy refused because the scan's buffer is no longer its own (a tick seal, a
++ * reopen): not an abandon, the RAM copy stays and a later scan moves it.
++ */
++static atomic_long_t cpte_spill_buf_lost = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_spill_freed_in_move = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_spill_claimed = ATOMIC_LONG_INIT(0);
++
++/* Why a staging buffer was sealed: full, or the 50 ms tick. */
++static atomic_long_t cpte_spill_flush_full = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_spill_flush_tick = ATOMIC_LONG_INIT(0);
++
++/* The direct-to-disk counters, shown in debugfs cpte/spill. */
++static atomic_long_t cpte_spill_direct[CPTE_DIRECT_RAW_COMPFAIL + 1];
++/* Counters: kept buffers written again, the writes that failed, objects moved. */
++static atomic_long_t cpte_kept_resubmit = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_kept_resubmit_err = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_kept_switch = ATOMIC_LONG_INIT(0);
++/*
++ * A claim that found a store between its stage_put and its publish (LOCK,
++ * INFLIGHT).
++ */
++static atomic_long_t cpte_kept_inflight_retry = ATOMIC_LONG_INIT(0);
++/* A store passed over an OPEN rescue buffer (spill_direct_put). */
++static atomic_long_t cpte_direct_rescue_skip = ATOMIC_LONG_INIT(0);
++/* A store refused by stage_put's locked rescue check (a readout). */
++static atomic_long_t cpte_direct_rescue_locked = ATOMIC_LONG_INIT(0);
++/*
++ * Counter: the GC victim scan's skips of a FULL segment under
++ * a resubmit's hold.
++ */
++static atomic_long_t cpte_victim_held = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_spill_fenced = ATOMIC_LONG_INIT(0);
++
++void cpte_spill_note_direct(enum cpte_direct_stat what)
++{
++	atomic_long_inc(&cpte_spill_direct[what]);
++}
++
++/*
++ * A no-room refusal of a store, counted in total (direct_reject_noroom) and by the cause
++ * the store's room read gave (cpte_spill_room_cause), in every build: the split sums to the total.
++ */
++static atomic_long_t cpte_noroom_cause[CPTE_ROOM_NR];
++/*
++ * The offer is refused at the floor (or with no chunk) while a grow is coming
++ * (cpte_spill_offer_now).  The count of those answers: a check that the rule holds
++ * reads it.
++ */
++static atomic_long_t cpte_closed_floor_coming;
++
++/*
++ * The mover's scans refused for lack of room with a throttling cause
++ * (noroom_busy_mover), and the pages that all BUSY refusals, store and mover, counted into
++ * their reclaim pass (tier_busy_pages; only those of a task in reclaim are signalled).
++ */
++static atomic_long_t cpte_noroom_busy_mover;
++static atomic_long_t cpte_tier_busy_pages;
++/* Store buffers that went FREE while a reclaimer of their node was throttled (tier_wake). */
++static atomic_long_t cpte_tier_wake;
++
++/*
++ * A staged store's counts (BIT(cpte_direct_stat) in @mask) are noted by its
++ * publisher, after cpte_publish_ram().  Noting them at stage would leave them raised
++ * when the store aborts before the publish (cpte_discard_staged() takes the bytes back,
++ * not the counts).
++ */
++void cpte_spill_note_direct_mask(unsigned int mask)
++{
++	unsigned int what;
++
++	for (what = 0; what <= CPTE_DIRECT_RAW_COMPFAIL; what++)
++		if (mask & BIT(what))
++			cpte_spill_note_direct(what);
++}
++
++/* The shrinker's counters, shown in debugfs cpte/spill. */
++static atomic_long_t cpte_spill_shrink_count = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_spill_shrink_scan = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_spill_shrink_moved = ATOMIC_LONG_INIT(0);
++
++#ifdef CONFIG_MEMCG
++/*
++ * The over-high drain is shown in debugfs spill.  drain_arm: entries
++ * recorded; drain_pending: entries now; drain_pass: passes run; drain_moved: the objects they
++ * queued; drain_stop_*: entries dropped, by the rule that dropped them.
++ */
++enum cpte_drain_stop {
++	DRAIN_STOP_UNDER,	/* the memcg is no longer above memory.high */
++	DRAIN_STOP_EMPTY,	/* no RAM tier of the memcg on the node */
++	DRAIN_STOP_OFFLINE,	/* the memcg is offline */
++	DRAIN_STOP_NOMOVE,	/* a pass moved nothing and the memcg has no RAM left on the node */
++	DRAIN_STOP_NR,
++};
++
++static atomic_long_t cpte_drain_arm_n = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_drain_pending_n = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_drain_pass_n = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_drain_moved_n = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_drain_stop_n[DRAIN_STOP_NR];
++static atomic_long_t cpte_drain_kick_n = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_drain_keep_n = ATOMIC_LONG_INIT(0);
++/*
++ * drain_retry: delayed retries queued (the back-off's, cpte_drain_work).
++ */
++static atomic_long_t cpte_drain_retry_n = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_drain_skip_busy_n = ATOMIC_LONG_INIT(0);
++/* drain_skip_kept: attempts skipped because a buffer of the node is kept. */
++static atomic_long_t cpte_drain_skip_kept_n = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_drain_inj_n = ATOMIC_LONG_INIT(0);
++/*
++ * drain_backoff_max: retries queued at the back-off's cap (CPTE_DRAIN_RETRY_MAX_MS).
++ */
++static atomic_long_t cpte_drain_backoff_max_n = ATOMIC_LONG_INIT(0);
++/* The segments a drain pass flushed, and their bytes (fill) at the flush. */
++static atomic_long_t cpte_drain_seg_n = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_drain_seg_bytes_n = ATOMIC_LONG_INIT(0);
++#endif
++
+ /* The fault's reads from DISK: where the object came from, and the re-reads. */
+ static atomic_long_t cpte_spill_read_staging = ATOMIC_LONG_INIT(0);
+ static atomic_long_t cpte_spill_read_disk = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_spill_reread = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_spill_read_err = ATOMIC_LONG_INIT(0);
+ /* DISK words whose clen no object can have (cpte_disk_read refuses them before any copy). */
+ static atomic_long_t cpte_spill_read_badlen = ATOMIC_LONG_INIT(0);
+ /* DISK reads refused because the caller passed fewer pages than the object spans. */
+@@ -880,6 +1070,35 @@ static atomic_long_t cpte_spill_read_short_pg = ATOMIC_LONG_INIT(0);
+  * header in cpte_disk_read), and the latched DISK errors a later read cleared.
+  */
+ static atomic_long_t cpte_spill_read_ioerr = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_spill_err_cleared = ATOMIC_LONG_INIT(0);
++/*
++ * Visits of RAM entries the mover left alone because their CW1_ERR is latched (a RAM
++ * error is final, cpte_err_final(); a move would make it a DISK entry whose error can clear).
++ * This counts visits, not entries: a sweep that meets the same entry again counts it again.
++ */
++static atomic_long_t cpte_spill_move_skip_err = ATOMIC_LONG_INIT(0);
++/*
++ * A RAM source the mover could not read (-EHWPOISON from copy_mc, -EIO from a header
++ * that cannot be an object).  Each one latches the entry's ERR (spill_move_cb).
++ */
++static atomic_long_t cpte_spill_src_err = ATOMIC_LONG_INIT(0);
++
++/* The mover's bounce for one RAM object: PAGE_SIZE + 2, per CPU (no sleep under LOCK). */
++static u8 __percpu *cpte_mover_buf;
++
++static void cpte_stage_tick(struct work_struct *work);
++#ifdef CONFIG_MEMCG
++static void cpte_drain_work(struct work_struct *work);
++#endif
++
++/*
++ * A victim's identity is its generation and its allocation sequence.  The
++ * 8-bit generation wraps: 256 reuses bring it back to gen0.  The sequence is taken per allocation
++ * (a per-chunk counter that only increases), so it does not repeat within a chunk's life.  The
++ * identity is compared at the recheck after the read, and at the claim (under LOCK|MOVE, where the
++ * claimed entry keeps the segment from going FREE, so the sequence cannot change after the claim).
++ * @claim selects the claim's check.  The GC's victim and the promotion share it.
++ */
+ 
+ bool cpte_seg_id_same(int gen, u32 seq, int gen0, u32 seq0, bool claim)
+ {
+@@ -888,10 +1107,139 @@ bool cpte_seg_id_same(int gen, u32 seq, int gen0, u32 seq0, bool claim)
+ 	return seq == seq0;
+ }
+ 
++/*
++ * A location names no generation.  Shared by the GC's move and the promotion.
++ */
++bool cpte_disk_loc_same(const struct cpte_disk_loc *a, const struct cpte_disk_loc *b)
++{
++	return a->fchunk == b->fchunk && a->segment == b->segment && a->offset == b->offset &&
++	       a->clen == b->clen && a->raw == b->raw;
++}
++
++/*
++ * Allocates a node's four buffers and its GC buffer.  Idempotent; cpte_store_init()
++ * calls it.
++ */
++int cpte_spill_node_init(int nid)
++{
++	struct cpte_stage_node *n;
++	struct page *pg[CPTE_STAGE_NR] = { NULL };
++	int i;
++
++	/* A flush covers one segment, which is one buffer: 16 pages of 4 KiB. */
++	BUILD_BUG_ON(CPTE_FILE_SEG_PAGES * PAGE_SIZE != CPTE_STAGE_BYTES);
++	if (READ_ONCE(cpte_stage_tab[nid]))
++		return 0;
++	if (!cpte_spill_wq) {
++		/*
++		 * WQ_FREEZABLE: every spill actor (segment writes and discards, GC passes, the
++		 * node ticks) is frozen with the other kernel threads, so none of them submits
++		 * IO between the snapshot and the thaw.  Otherwise a GC commit queued before the
++		 * hibernation snapshot can free and discard a segment that the image still
++		 * maps.  The tasks that wait on this queue's work run in
++		 * user context and are frozen before the kernel threads, so a freeze never
++		 * waits on them while the queue is frozen.
++		 *
++		 * Two holes in that argument.  With CONFIG_SUSPEND_FREEZER=n,
++		 * suspend_freeze_processes() is a no-op (kernel/power/power.h), so suspend-to-RAM
++		 * freezes no queue.  And memcg reclaim spills in its own context, which the queue
++		 * does not cover: cpte_storage_off() gates it.  pm_io_storage_off counts the IO
++		 * that reaches the device while storage is suspended, whichever path sent it.
++		 */
++		cpte_spill_wq = alloc_workqueue("cpte_spill",
++						WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_FREEZABLE, 0);
++		if (!cpte_spill_wq)
++			return -ENOMEM;
++	}
++	n = kzalloc_node(sizeof(*n), GFP_KERNEL, nid);
++	if (!n)
++		return -ENOMEM;
++	n->nid = nid;
++	for (i = 0; i < CPTE_STAGE_NR; i++) {
++		pg[i] = alloc_pages_node(nid, GFP_KERNEL | __GFP_ZERO,
++					 get_order(CPTE_STAGE_BYTES));
++		if (!pg[i])
++			goto fail;
++	}
++	if (!cpte_mover_buf) {
++		cpte_mover_buf = __alloc_percpu(PAGE_SIZE + 2, sizeof(u64));
++		if (!cpte_mover_buf)
++			goto fail;
++	}
++	/* The promotion worker's segment: its pages, and the buffer they are copied to. */
++	for (i = 0; i < CPTE_FILE_SEG_PAGES; i++) {
++		n->promote_pages[i] = alloc_pages_node(nid, GFP_KERNEL, 0);
++		if (!n->promote_pages[i])
++			goto fail;
++	}
++	n->promote_buf = kvmalloc_node(CPTE_STAGE_BYTES, GFP_KERNEL, nid);
++	if (!n->promote_buf)
++		goto fail;
++	spin_lock_init(&n->lock);
++	INIT_DELAYED_WORK(&n->tick, cpte_stage_tick);
++	spin_lock_init(&n->promote_lock);
++	INIT_WORK(&n->promote_work, cpte_promote_work);
++#ifdef CONFIG_MEMCG
++	spin_lock_init(&n->drain.lock);
++	INIT_LIST_HEAD(&n->drain.pend);
++	INIT_DELAYED_WORK(&n->drain.work, cpte_drain_work);
++	n->drain.retry_ms = CPTE_STAGE_FLUSH_MS;
++	n->drain.nid = nid;
++#endif
++	for (i = 0; i < CPTE_STAGE_NR; i++) {
++		struct cpte_stage *b = &n->buf[i];
++
++		spin_lock_init(&b->lock);
++		b->mem = page_address(pg[i]);
++		b->node = n;
++		b->state = CPTE_STAGE_FREE;
++		atomic_set(&b->readers, 0);
++		b->fl.b = b;
++		INIT_WORK(&b->fl.work, cpte_stage_done_work);
++		b->pend = kvzalloc_node(CPTE_STAGE_PEND_MAX * sizeof(*b->pend),
++					GFP_KERNEL, nid);
++		if (!b->pend) {
++			while (i-- > 0)
++				kvfree(n->buf[i].pend);
++			goto fail;
++		}
++	}
++	WRITE_ONCE(cpte_stage_tab[nid], n);
++	return 0;
++fail:
++	for (i = 0; i < CPTE_STAGE_NR; i++)
++		if (pg[i])
++			__free_pages(pg[i], get_order(CPTE_STAGE_BYTES));
++	for (i = 0; i < CPTE_FILE_SEG_PAGES; i++)
++		if (n->promote_pages[i])
++			__free_page(n->promote_pages[i]);
++	kvfree(n->promote_buf);
++	kfree(n);
++	return -ENOMEM;
++}
++
++static const char * const cpte_stage_names[] = {
++	"FREE", "OPEN", "IN_FLIGHT",
++};
++
+ static const char * const cpte_seg_names[] = {
+ 	"FREE", "OPEN", "IN_FLIGHT", "FULL", "BAD",
+ };
+ 
++/*
++ * A GC victim's object failed its crc.  The segment is reported and quarantined: it
++ * stays where it is (its other objects are still readable) and is never picked as a victim again,
++ * so one corrupt segment cannot take the victim slots of every pass.  Reported, not retried.
++ *
++ * The quarantine marks the allocation the victim was read in, and no other.  The victim
++ * was picked at (gen0, seq0); its walk (or its read) can outlast the claim hold, and in that time
++ * the segment can be freed and reallocated.  The bit would then land on the new allocation: it is
++ * never collected, and it is left out of gc_full_segs.  So the bit is set only if, under fc->lock,
++ * the segment is still FULL at seq0.  The allocation clears the bit under the same lock
++ * (seg_seq_take, the word, the clear), so the check and the set cannot interleave with a reuse.
++ * The sequence, not the 8-bit generation: the generation wraps after 256 reuses.
++ */
++
+ /*
+  * A chunk's live bytes, as the chunk table shows them and the drain counts them (L_t).
+  * The caller holds rcu_read_lock over cpte_fchunks (fc is freed only after a grace period).
+@@ -915,143 +1263,2423 @@ static u64 cpte_fchunk_live_bytes(struct cpte_fchunk *fc)
+ 	return live;
+ }
+ 
+-/*
+- * The bytes of a DISK object, for the fault: the payload,
+- * which is the RAM object's [hdr][dlen] bytes, copied into @buf (the acomp buffer:
+- * PAGE_SIZE + CPTE_OBJ_HDR_BYTES + 2, since the in-band header is copied in with
+- * the payload and stripped after its check).  A staging buffer serves an object
+- * whose segment is still in flight (its reader reference, cpte_stage_lookup_read).
+- * Otherwise the segment is read from the device into @pg (@nr_pg pages, from the
+- * caller: allocated before the acomp context is taken, since a reclaim it could
+- * start would store through that same context), then the in-band header is checked
+- * against the cid.  Sleeps on the device read, so the caller may hold a mutex but
+- * no spinlock.  Returns the payload length, -ENOMEM (no bio), or -EIO.
+- */
+-int cpte_disk_read(u32 cid, unsigned long w0, u8 *buf, struct page **pg,
+-		   unsigned int nr_pg)
++void cpte_spill_totals(struct cpte_disk_totals *t)
+ {
+-	struct cpte_disk_loc loc;
++	struct cpte_fchunk *fc;
++	unsigned long id, seg;
+ 
+-	/* A word with the spare bits set is not ours; refuse it before any IO. */
+-	if (!cpte_disk_word_ok(w0))
+-		return -EIO;
+-	loc = cpte_disk_decode(w0);
+-	unsigned int total = CPTE_OBJ_HDR_BYTES + loc.clen;
+-	unsigned int off = loc.offset & (PAGE_SIZE - 1);
+-	unsigned int done, i, nr;
+-	struct cpte_file *f;
+-	unsigned long first;
+-	int ret;
++	memset(t, 0, sizeof(*t));
++	rcu_read_lock();
++	xa_for_each(&cpte_fchunks, id, fc) {
++		unsigned long full = 0;
++		unsigned long long live = 0;
++		bool usable;
+ 
+-	/*
+-	 * No object is longer than PAGE_SIZE + 2 (a compressed page), and a raw one is a
+-	 * page.  A longer clen is a corrupt word: the copy below would run past @buf
+-	 * before the header check could refuse it.  Reported, never read past.
+-	 */
+-	if (loc.clen > PAGE_SIZE + 2 || (loc.raw && loc.clen != PAGE_SIZE)) {
+-		atomic_long_inc(&cpte_spill_read_badlen);
+-		pr_err_ratelimited("cpte: DISK word of cid %u has clen %u raw %d, refused\n",
+-				   cid, loc.clen, loc.raw);
+-		return -EIO;
+-	}
++		if (xa_is_zero(fc))
++			continue;
++		/*
++		 * A fenced or detaching chunk's segments are not usable: no pass
++		 * can take them.
++		 */
++		usable = !READ_ONCE(fc->fenced) && !READ_ONCE(fc->detaching);
++		t->attached_segs += fc->nr_segs;
++		t->free_segs += atomic_read(&fc->nr_free);
++		for (seg = 0; seg < fc->nr_segs; seg++) {
++			u32 w = READ_ONCE(fc->segtab[seg]);
++			u32 units = seg_live(w);
+ 
+-	ret = cpte_stage_lookup_read(cid, w0, buf);
+-	if (ret != -EAGAIN) {
+-		if (ret)
+-			return -EIO;
+-		atomic_long_inc(&cpte_spill_read_staging);
+-		return loc.clen;
++			/*
++			 * CpteSpill counts every segment but a FREE one, whose live is 0
++			 * (L7: FREE only at live 0; an add into a FREE segment is a bug, counted
++			 * in live_add_late).  A resubmit's hold is one unit that is no object (the
++			 * live audit's rule); the hold is set before its add, so a
++			 * held word may still read 0.
++			 */
++			if (test_bit(seg, fc->resub_held) && units)
++				units--;
++			if (seg_flags(w) != CPTE_SEG_FREE)
++				t->spill_live_bytes += (unsigned long long)units * CPTE_SEG_UNIT;
++			/* A quarantined segment (crc) is not reclaimable: not in the trigger. */
++			/* A resubmit's hold segment is not a candidate either. */
++			if (seg_flags(w) == CPTE_SEG_FULL && !test_bit(seg, fc->gc_bad) &&
++			    !test_bit(seg, fc->resub_held)) {
++				full++;
++				live += (unsigned long long)seg_live(w) * CPTE_SEG_UNIT;
++			}
++		}
++		t->full_segs += full;
++		t->live_bytes += live;
++		if (usable) {
++			t->u_attached_segs += fc->nr_segs;
++			t->u_free_segs += atomic_read(&fc->nr_free);
++			t->u_full_bytes += (unsigned long long)full * CPTE_STAGE_BYTES;
++			t->u_live_bytes += live;
++		}
+ 	}
++	rcu_read_unlock();
++	t->full_bytes = (unsigned long long)t->full_segs * CPTE_STAGE_BYTES;
++}
+ 
+-	/*
+-	 * The object lies within its segment and spans at most three pages: a raw
+-	 * object is 8 + PAGE bytes, and a page-aligned start is not guaranteed.  The
+-	 * clen check above keeps every accepted object within three, so here
+-	 * cpte_disk_pages() is the exact span (its clamp never acts).
+-	 */
+-	if (loc.offset + total > CPTE_STAGE_BYTES || total > 3 * PAGE_SIZE)
+-		return -EIO;
+-	first = loc.offset >> PAGE_SHIFT;
+-	nr = cpte_disk_pages(loc);
+-	/*
+-	 * The caller sized @pg by the same span.  Fewer pages is the
+-	 * caller's bug: reported and refused before any IO, never read short.
+-	 */
+-	if (nr > nr_pg) {
+-		atomic_long_inc(&cpte_spill_read_short_pg);
+-		pr_err_ratelimited("cpte: DISK object of cid %u at offset %u clen %u spans %u pages, %u given\n",
+-				   cid, loc.offset, loc.clen, nr, nr_pg);
+-		return -EIO;
+-	}
+-	f = cpte_file_get(loc.fchunk);
+-	if (!f)
+-		return -EIO;
+-	ret = cpte_file_read(f, loc.segment, first << PAGE_SHIFT, nr << PAGE_SHIFT,
+-			     pg, nr);
+-	if (ret) {
++/*
++ * One line per attached chunk for sysfs spill/chunk_table:
++ * "id N nr_free F used U live_bytes L eligible E draining D".  nr_free counts the FREE
++ * segments, used is the usable segments that are not (nr_segs - nr_free), live_bytes is the
++ * chunk's share of CpteSpill (the live bytes of every segment but a FREE one, as
++ * cpte_spill_totals computes spill_live_bytes; cpte_fchunk_live_bytes), and eligible is the
++ * sizing tick's own test, size_empty() in cpte_size.c (cpte_chunk_empty(), every segment
++ * FREE or BAD with no live object): the chunk is a shrink candidate once it has been empty for
++ * the idle time and the free segments left keep a chunk's worth.  It reads under rcu_read_lock over
++ * cpte_fchunks, the lock cpte_spill_totals (the stats reader) takes; the chunk is freed only
++ * after a grace period (cpte_file_detach).  A sysfs page holds about 40 chunks; the rest is
++ * not shown.  L1-L7 are untouched: nothing here takes a ctab lock.  The draining field is the
++ * chunk's drain mark (struct cpte_fchunk).  The done field is whether that mark is a done drain's
++ * (drain_done set).  A cut table ends with "truncated shown S of N" (the lines shown,
++ * every chunk), so a reader never takes it for the whole table; each line keeps 40 bytes free
++ * for that last line.  bad_dead is cpte_fchunk_bad_dead(), the BAD segments with no live
++ * object (in used: they are not FREE), before bad_live, which stays the last field.
++ */
++ssize_t cpte_spill_chunk_table(char *buf)
++{
++	struct cpte_fchunk *fc;
++	unsigned long id;
++	ssize_t len = 0, room = PAGE_SIZE;
++	u32 shown = 0, all = 0;
++	bool cut = false;
++
++	rcu_read_lock();
++	xa_for_each(&cpte_fchunks, id, fc) {
++		u32 nr_free;
++		int dead;
++
++		if (xa_is_zero(fc))
++			continue;
++		all++;
+ 		/*
+-		 * -EIO from cpte_file_read() is the device's (the bio, or the
+-		 * decrypt of what it read; -EINVAL is a location out of the chunk), counted
+-		 * here.  No bio is no memory: -ENOMEM, which latches nothing.
++		 * A line is up to 120 bytes with bad_live, up to 134 with bad_dead.  A cut table
++		 * counts on.
+ 		 */
+-		if (ret == -EIO)
+-			atomic_long_inc(&cpte_spill_read_ioerr);
+-		if (ret != -ENOMEM)
+-			ret = -EIO;
+-		goto out;
++		if (cut || len + 144 + 40 > room) {
++			cut = true;
++			continue;
++		}
++		shown++;
++		nr_free = atomic_read(&fc->nr_free);
++		/* One read for eligible and bad_dead, so the line agrees with itself. */
++		dead = cpte_fchunk_bad_dead(fc);
++		/*
++		 * draining, done, bad_dead and bad_live come last: the older fields keep their
++		 * places.  bad_dead goes before bad_live, which readers take as the last field.
++		 */
++		len += sysfs_emit_at(buf, len,
++				     "id %lu nr_free %u used %u live_bytes %llu eligible %d draining %d done %d bad_dead %d bad_live %d\n",
++				     id, nr_free, fc->nr_segs - nr_free,
++				     (unsigned long long)cpte_fchunk_live_bytes(fc),
++				     cpte_chunk_empty(nr_free, dead, fc->nr_segs),
++				     !!READ_ONCE(fc->draining), !!READ_ONCE(fc->drain_done), dead,
++				     atomic_read(&fc->nr_bad_live));
+ 	}
+-	/* The object's bytes: from the first page at its in-page offset, then across. */
+-	for (i = 0, done = 0; i < nr; i++) {
+-		unsigned int from = i ? 0 : off;
+-		unsigned int n = min_t(unsigned int, PAGE_SIZE - from, total - done);
++	rcu_read_unlock();
++	if (cut)
++		len += sysfs_emit_at(buf, len, "truncated shown %u of %u\n", shown, all);
++	return len;
++}
+ 
+-		memcpy(buf + done, page_address(pg[i]) + from, n);
+-		done += n;
++static int cpte_spill_show(struct seq_file *m, void *v)
++{
++	unsigned long id;
++	struct cpte_fchunk *fc;
++	int nid, i;
++
++	seq_printf(m, "write_err %ld\n", atomic_long_read(&cpte_spill_write_err));
++	seq_printf(m, "discard_stale_file %ld\n", atomic_long_read(&cpte_spill_discard_stale));
++	seq_printf(m, "spill_claimed %ld spill_moved %ld spill_abandoned %ld spill_freed_in_move %ld\n",
++		   atomic_long_read(&cpte_spill_claimed),
++		   atomic_long_read(&cpte_spill_moved),
++		   atomic_long_read(&cpte_spill_abandoned),
++		   atomic_long_read(&cpte_spill_freed_in_move));
++	seq_printf(m, "spill_buf_lost %ld\n", atomic_long_read(&cpte_spill_buf_lost));
++	seq_printf(m, "spill_src_err %ld\n", atomic_long_read(&cpte_spill_src_err));
++	seq_printf(m, "spill_shrink_count %ld spill_shrink_scan %ld spill_shrink_moved %ld\n",
++		   atomic_long_read(&cpte_spill_shrink_count),
++		   atomic_long_read(&cpte_spill_shrink_scan),
++		   atomic_long_read(&cpte_spill_shrink_moved));
++#ifdef CONFIG_MEMCG
++	seq_printf(m, "drain_arm %ld drain_pending %ld drain_pass %ld drain_moved %ld drain_kick %ld\n",
++		   atomic_long_read(&cpte_drain_arm_n), atomic_long_read(&cpte_drain_pending_n),
++		   atomic_long_read(&cpte_drain_pass_n), atomic_long_read(&cpte_drain_moved_n),
++		   atomic_long_read(&cpte_drain_kick_n));
++	seq_printf(m, "drain_stop_under %ld drain_stop_empty %ld drain_stop_offline %ld drain_stop_nomove %ld drain_keep_nomove %ld\n",
++		   atomic_long_read(&cpte_drain_stop_n[DRAIN_STOP_UNDER]),
++		   atomic_long_read(&cpte_drain_stop_n[DRAIN_STOP_EMPTY]),
++		   atomic_long_read(&cpte_drain_stop_n[DRAIN_STOP_OFFLINE]),
++		   atomic_long_read(&cpte_drain_stop_n[DRAIN_STOP_NOMOVE]),
++		   atomic_long_read(&cpte_drain_keep_n));
++	seq_printf(m, "drain_retry %ld drain_skip_busy %ld drain_skip_kept %ld drain_inj %ld drain_backoff_max %ld\n",
++		   atomic_long_read(&cpte_drain_retry_n),
++		   atomic_long_read(&cpte_drain_skip_busy_n),
++		   atomic_long_read(&cpte_drain_skip_kept_n),
++		   atomic_long_read(&cpte_drain_inj_n),
++		   atomic_long_read(&cpte_drain_backoff_max_n));
++	seq_printf(m, "drain_seg %ld drain_seg_bytes %ld\n",
++		   atomic_long_read(&cpte_drain_seg_n),
++		   atomic_long_read(&cpte_drain_seg_bytes_n));
++#endif
++	seq_printf(m, "flush_full %ld flush_tick %ld\n",
++		   atomic_long_read(&cpte_spill_flush_full),
++		   atomic_long_read(&cpte_spill_flush_tick));
++	seq_printf(m, "direct_compressed %ld direct_raw %ld direct_zsfail %ld direct_reject_full %ld direct_reappend %ld chunk_write_fenced %ld\n",
++		   atomic_long_read(&cpte_spill_direct[CPTE_DIRECT_COMPRESSED]),
++		   atomic_long_read(&cpte_spill_direct[CPTE_DIRECT_RAW]),
++		   atomic_long_read(&cpte_spill_direct[CPTE_DIRECT_ZSFAIL]),
++		   atomic_long_read(&cpte_spill_direct[CPTE_DIRECT_REJECT_FULL]),
++		   atomic_long_read(&cpte_spill_direct[CPTE_DIRECT_REAPPEND]),
++		   atomic_long_read(&cpte_spill_fenced));
++	{
++		int knid, kcnt = 0;
++
++		for (knid = 0; knid < MAX_NUMNODES; knid++) {
++			struct cpte_stage_node *kn = READ_ONCE(cpte_stage_tab[knid]);
++			int i;
++
++			if (!kn)
++				continue;
++			for (i = 0; i < CPTE_STAGE_NR; i++)
++				kcnt += READ_ONCE(kn->buf[i].kept);
++		}
++		seq_printf(m, "kept_bufs %d direct_reappend_ram %ld\n",
++			   kcnt,
++			   atomic_long_read(&cpte_spill_direct[CPTE_DIRECT_REAPPEND_RAM]));
++		seq_printf(m, "kept_resubmit %ld kept_resubmit_err %ld kept_switch %ld kept_inflight_retry %ld\n",
++			   atomic_long_read(&cpte_kept_resubmit),
++			   atomic_long_read(&cpte_kept_resubmit_err),
++			   atomic_long_read(&cpte_kept_switch),
++			   atomic_long_read(&cpte_kept_inflight_retry));
++		seq_printf(m, "victim_held %ld direct_rescue_skip %ld direct_rescue_locked %ld\n",
++			   atomic_long_read(&cpte_victim_held),
++			   atomic_long_read(&cpte_direct_rescue_skip),
++			   atomic_long_read(&cpte_direct_rescue_locked));
+ 	}
+-	ret = cpte_obj_hdr_check(buf, cid, loc.clen, loc.raw, buf + CPTE_OBJ_HDR_BYTES);
+-	if (ret) {
+-		ret = -EIO;
+-		goto out;
++	seq_printf(m, "live_add_late %ld\n", atomic_long_read(&cpte_live_add_late));
++	/* What the store's room check answers, per node (cpte_spill_room). */
++	for_each_online_node(nid)
++		seq_printf(m, "spill_room %d %d\n", nid, cpte_spill_room(nid) ? 1 : 0);
++	cpte_gc_spill_show(m);
++	cpte_grow_stats_show(m);
++	seq_printf(m, "closed_floor_coming %ld\n", atomic_long_read(&cpte_closed_floor_coming));
++	seq_printf(m, "direct_reject_noroom %ld direct_reject_noio %ld direct_raw_compfail %ld noroom_busy %ld noroom_floor %ld noroom_nochunk %ld\n",
++		   atomic_long_read(&cpte_spill_direct[CPTE_DIRECT_REJECT_NOROOM]),
++		   atomic_long_read(&cpte_spill_direct[CPTE_DIRECT_REJECT_NOIO]),
++		   atomic_long_read(&cpte_spill_direct[CPTE_DIRECT_RAW_COMPFAIL]),
++		   atomic_long_read(&cpte_noroom_cause[CPTE_NOROOM_BUSY]),
++		   atomic_long_read(&cpte_noroom_cause[CPTE_NOROOM_FLOOR]),
++		   atomic_long_read(&cpte_noroom_cause[CPTE_NOROOM_NOCHUNK]));
++	seq_printf(m, "noroom_busy_mover %ld tier_busy_pages %ld tier_wake %ld\n",
++		   atomic_long_read(&cpte_noroom_busy_mover),
++		   atomic_long_read(&cpte_tier_busy_pages),
++		   atomic_long_read(&cpte_tier_wake));
++	seq_printf(m, "spill_read_staging %ld spill_read_disk %ld spill_reread %ld spill_read_err %ld spill_read_badlen %ld\n",
++		   atomic_long_read(&cpte_spill_read_staging),
++		   atomic_long_read(&cpte_spill_read_disk),
++		   atomic_long_read(&cpte_spill_reread),
++		   atomic_long_read(&cpte_spill_read_err),
++		   atomic_long_read(&cpte_spill_read_badlen));
++	seq_printf(m, "spill_read_ioerr %ld spill_err_cleared %ld move_skip_err %ld\n",
++		   atomic_long_read(&cpte_spill_read_ioerr),
++		   atomic_long_read(&cpte_spill_err_cleared),
++		   atomic_long_read(&cpte_spill_move_skip_err));
++	seq_printf(m, "spill_read_short_pg %ld\n", atomic_long_read(&cpte_spill_read_short_pg));
++	seq_printf(m, "promote_window_ms %u\n", CPTE_PROMOTE_WINDOW_MS);
++	for_each_online_node(nid) {
++		struct cpte_stage_node *n = cpte_stage_tab[nid];
++
++		if (!n)
++			continue;
++		spin_lock(&n->lock);
++		seq_printf(m, "node %d\n", nid);
++		for (i = 0; i < CPTE_STAGE_NR; i++) {
++			struct cpte_stage *b = &n->buf[i];
++			bool bound;
++
++			spin_lock(&b->lock);
++			/*
++			 * The resubmit's state and target (rs, wfc, wseg),
++			 * then the segment the buffer is bound to (bfc, bseg; -1 0 when FREE),
++			 * so a reader can name the pages a held buffer serves.  Last
++			 * on the line: the readers of the fields before it are unchanged.
++			 */
++			bound = b->state != CPTE_STAGE_FREE;
++			seq_printf(m, "  buf %d %s fill %u readers %d gc %d open %llu rs %d wfc %d wseg %u bfc %d bseg %u\n",
++				   i, cpte_stage_names[b->state], b->fill,
++				   atomic_read(&b->readers), b->gc, (unsigned long long)b->open_seq,
++				   (int)b->rs, b->wfc ? (int)b->wfc->id : -1, b->wseg,
++				   bound ? (int)b->fchunk : -1, bound ? b->seg : 0);
++			spin_unlock(&b->lock);
++		}
++		spin_unlock(&n->lock);
+ 	}
+-	memmove(buf, buf + CPTE_OBJ_HDR_BYTES, loc.clen);
+-	atomic_long_inc(&cpte_spill_read_disk);
+-	ret = loc.clen;
+-out:
+-	cpte_file_put(f);
+-	return ret;
++	rcu_read_lock();
++	xa_for_each(&cpte_fchunks, id, fc) {
++		u32 counts[ARRAY_SIZE(cpte_seg_names)] = { 0 };
++		u32 seg, qn = 0, qlive = 0, blive = 0;
++
++		if (xa_is_zero(fc))
++			continue;
++		for (seg = 0; seg < CPTE_SEG_NR; seg++) {
++			u32 w = READ_ONCE(fc->segtab[seg]);
++			u32 f = (w >> CPTE_SEG_FLAGS_SHIFT) & 0xff;
++
++			if (f < ARRAY_SIZE(counts))
++				counts[f]++;
++			/* A quarantined FULL segment (crc) is not reclaimable: reported */
++			if (f == CPTE_SEG_FULL && test_bit(seg, fc->gc_bad)) {
++				qn++;
++				qlive += seg_live(w) * CPTE_SEG_UNIT;
++			}
++			/* A failed write's kept objects: in CpteSpill, not gc_live_bytes */
++			if (f == CPTE_SEG_BAD)
++				blive += seg_live(w) * CPTE_SEG_UNIT;
++		}
++		seq_printf(m, "chunk %lu nr_free %d", id, atomic_read(&fc->nr_free));
++		for (i = 0; i < ARRAY_SIZE(counts); i++)
++			seq_printf(m, " %s %u", cpte_seg_names[i], counts[i]);
++		seq_printf(m, " quarantined %u qlive %u", qn, qlive);
++		/* The fenced flag. */
++		seq_printf(m, " fenced %d", READ_ONCE(fc->fenced) ? 1 : 0);
++		seq_printf(m, " blive %u", blive);
++		seq_puts(m, "\n");
++	}
++	rcu_read_unlock();
++	return 0;
+ }
++DEFINE_SHOW_ATTRIBUTE(cpte_spill);
+ 
+ /*
+- * Frees a DISK object: the segment's live drops by the
+- * object's bytes, and no IO is done.  The chunk is found from the word's fchunk
+- * without a reference: the entry's segment holds live until this
+- * call, so detach cannot have freed the chunk before it.  A segment that reaches
+- * live 0 while FULL becomes FREE (cpte_seg_live_sub), and from that cmpxchg on
+- * a detach may free the chunk: it stays valid through the rest of live_sub
+- * because live_sub runs in one RCU read-side section, which the detach's
+- * synchronize_rcu() waits for.  The chunk is not touched after live_sub.
++ * Debugfs cpte/disk_state, the disk state of node 0 (cpte_disk_state)
++ * from one evaluation, a peek (no brink is marked): its inputs, the state, and holds, the kill
++ * hold's answer from the same evaluation (cpte_ds_holds: base && GROWING).  key is the grow key
++ * the window was read with.
++ * room_age_ms is the room report's age at the read (-1 with none); ceil_room_segs holds
++ * the room term only while that age is under T_room (CPTE_SIZE_ROOM_AGE_MS).  woff is
++ * cpte/grow_wait_off as the evaluation read it (1 makes can_grow 0).  q is
++ * whether Q marks allocations at the read's jiffies (cpte_q_on: the hint, the clock).
+  */
+-void cpte_disk_free(struct ctab_chunk_hdr *hdr, u32 cid, struct ctab_entry *e,
+-		    unsigned long w0)
++static int cpte_disk_state_show(struct seq_file *m, void *v)
+ {
+-	struct cpte_disk_loc loc = cpte_disk_decode(w0);
+-	struct cpte_fchunk *fc = cpte_fchunk_lookup(loc.fchunk);
++	struct cpte_ds_in in;
++	enum cpte_ds st = cpte_disk_state(0, &in);
++	bool holds = cpte_ds_holds(&in, st, false);
++	long age_ms = in.room_age < 0 ? -1 : (long)jiffies_to_msecs(in.room_age);
++
++	seq_printf(m, "state=%s cap=%s room=%ld floor=%ld pace=%ld can_grow=%d room_known=%d prov=%d ceil_room_segs=%ld latched=%d left_ms=%u holds=%d key=%llx room_age_ms=%ld woff=%d q=%d\n",
++		   cpte_ds_name(st), cpte_room_cap_name(in.cap), in.room, in.floor, in.pace,
++		   cpte_ds_can_grow(&in), in.room_known, in.prov_alive, in.ceil_room_segs,
++		   in.latched, jiffies_to_msecs(in.left), holds, in.key, age_ms, in.wait_off,
++		   cpte_q_on(in.now));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(cpte_disk_state);
++
++int cpte_spill_init(void)
++{
++	struct dentry *dir;
++	int nid, ret;
++
++	/* A failure leaves the disk GC off (cpte_gc_init logs it); the tier works without it. */
++	cpte_gc_init();
++	for_each_online_node(nid) {
++		ret = cpte_spill_node_init(nid);
++		if (ret)
++			return ret;
++	}
++	dir = debugfs_lookup("cpte", NULL);
++	if (dir) {
++		debugfs_create_file("spill", 0444, dir, NULL, &cpte_spill_fops);
++		debugfs_create_file("disk_state", 0444, dir, NULL, &cpte_disk_state_fops);
++		dput(dir);
++	}
++	return 0;
++}
+ 
++static void cpte_stage_free(struct cpte_stage *b)
++{
++	spin_lock(&b->lock);
++	b->state = CPTE_STAGE_FREE;
++	b->fill = 0;
++	b->first_append = 0;
++	b->fc = NULL;
++	b->direct = false;
++	b->npend = 0;
++	WRITE_ONCE(b->rs, CPTE_RS_NONE);
++	WRITE_ONCE(b->wfc, NULL);
++	spin_unlock(&b->lock);
+ 	/*
+-	 * The DISK count is released even when the chunk is gone.  Returning first left
+-	 * the entry counted, a permanent leak.
++	 * One FREE store buffer ends BUSY, so the reclaimers that BUSY
++	 * throttled are woken now, not at their HZ/10 timeout.  The GC's buffer (buf[4]) never
++	 * takes a store, so its free ends nothing.  b->lock was just dropped.  The caller may
++	 * still hold other locks: a fault reads a staged object into its page with the acomp
++	 * per-CPU ctx mutex held (cpte_stage_read() frees the buffer it drained), and the
++	 * mover's stage_discard runs inside a reclaimer.  The wake is safe there all the same:
++	 * wake_up() takes only the waitqueue lock, a leaf under every cpte lock (rules
++	 * L1-L7), and never sleeps or allocates.
+ 	 */
+-	if (WARN_ON_ONCE(!fc)) {
+-		ctab_disk_del(hdr, CPTE_OBJ_HDR_BYTES + loc.clen);
+-		return;
+-	}
+-	cpte_seg_live_sub(fc, loc.segment, CPTE_OBJ_HDR_BYTES + loc.clen, e);
+-	ctab_disk_del(hdr, CPTE_OBJ_HDR_BYTES + loc.clen);
++	if (b - b->node->buf < CPTE_STAGE_PER_NODE &&
++	    reclaim_throttle_wake_writeback(NODE_DATA(b->node->nid)))
++		atomic_long_inc(&cpte_tier_wake);
+ }
+ 
+ /*
+- * Undoes a direct append whose store aborted before its publish (the shmem
+- * store after cpte_stage_ram): the object's bytes leave the segment's live count as in
++ * The segment comes from the lowest-id registered chunk that has a free one:
++ * the table is scanned in id order, so a chunk fills before the next is used.
++ * Returns the chunk, or NULL with no segment.
++ */
++static struct cpte_fchunk *stage_alloc_seg(int *seg, int want, enum cpte_seg_alloc_kind kind)
++{
++	struct cpte_fchunk *fc, *found = NULL;
++	bool unmarked = false;
++	unsigned long id;
++
++	/* Lower ids first, as before; the walk is over what is attached (xarray). */
++	rcu_read_lock();
++	xa_for_each(&cpte_fchunks, id, fc) {
++		int s;
++
++		if (xa_is_zero(fc) || atomic_read(&fc->nr_free) == 0 || READ_ONCE(fc->fenced))
++			continue;
++		/*
++		 * Pass 1: a chunk being drained is skipped (seg_alloc refuses it under
++		 * lock as well, so a mark set after this read is kept too).
++		 */
++		if (READ_ONCE(fc->draining))
++			continue;
++		if (want >= 0 && id != want)
++			continue;
++		s = cpte_seg_alloc_for(fc, kind);
++		if (s >= 0) {
++			*seg = s;
++			found = fc;
++			break;
++		}
++	}
++	/*
++	 * Pass 2: a store never fails for a drain.  With no other chunk, it takes
++	 * the lowest-id draining chunk that has a FREE segment, and the same lock hold that takes
++	 * the segment clears the mark (seg_alloc_in).  The GC never falls back: its destination is
++	 * named (want), and a drain's must not be the chunk it empties.
++	 */
++	if (!found && kind != CPTE_SEG_ALLOC_GC && want < 0) {
++		xa_for_each(&cpte_fchunks, id, fc) {
++			int s;
++
++			if (xa_is_zero(fc) || atomic_read(&fc->nr_free) == 0 ||
++			    READ_ONCE(fc->fenced) || !READ_ONCE(fc->draining))
++				continue;
++			s = seg_alloc_in(fc, kind, true, &unmarked);
++			if (s >= 0) {
++				*seg = s;
++				found = fc;
++				break;
++			}
++		}
++	}
++	rcu_read_unlock();
++	if (unmarked)
++		cpte_gc_note_drain_fallback();
++	return found;
++}
++
++/* The open token: monotonic, so a reopen never repeats one. */
++static atomic64_t cpte_stage_seq = ATOMIC64_INIT(0);
++
++/*
++ * A FREE buffer becomes OPEN with a fresh segment from a registered chunk.
++ * NULL when every buffer is busy, when no chunk is registered, or when no
++ * chunk has a free segment: the caller rejects the store; nothing blocks here.
++ * @gc: the buffer is a GC buffer.  It is set before the buffer is published: once it is
++ * OPEN, a lock-free appender may see it, and must already see that it is a GC buffer.
++ * @alloc_gc: the segment is a rescue's: a
++ * re-append of kept objects rewrites live data, as the GC does, so it may go below the store's
++ * floor (to one free segment, see cpte_seg_reserve).  A store's segment keeps the
++ * floor.  A GC buffer always allocates as the GC does.
++ */
++static struct cpte_stage *stage_open_as(int nid, int want, bool gc, bool alloc_gc, bool drain,
++					u64 *seq)
++{
++	struct cpte_stage_node *n = cpte_stage_tab[nid];
++	struct cpte_stage *b = NULL;
++	enum cpte_seg_alloc_kind kind = gc ? CPTE_SEG_ALLOC_GC :
++		alloc_gc ? CPTE_SEG_ALLOC_RESCUE : CPTE_SEG_ALLOC_STORE;
++	/*
++	 * A GC open takes the node's GC buffer and no other; the four
++	 * are for stores, direct writes and rescues.  A GC buffer is never one of the four, so
++	 * the GC never waits on a kept buffer, and a kept buffer never blocks a pass.
++	 */
++	int first = gc ? CPTE_STAGE_GC_IDX : 0;
++	int last = gc ? CPTE_STAGE_NR : CPTE_STAGE_PER_NODE;
++	int i;
++
++	if (!n)
++		return NULL;
++	spin_lock(&n->lock);
++	for (i = first; i < last; i++) {
++		struct cpte_stage *c = &n->buf[i];
++		struct cpte_fchunk *fc;
++		int seg;
++
++		spin_lock(&c->lock);
++		if (c->state != CPTE_STAGE_FREE) {
++			spin_unlock(&c->lock);
++			continue;
++		}
++		fc = stage_alloc_seg(&seg, want, kind);
++		if (!fc) {
++			spin_unlock(&c->lock);
++			break;
++		}
++		/*
++		 * The buffer's kind is written before it is OPEN, but these are plain
++		 * stores with no release, so a lock-free reader that sees OPEN may still see a
++		 * stale kind.  The locked check in stage_put decides regardless; a lock-free
++		 * reader only skips or tries a buffer, so it does not need the order.
++		 */
++		c->gc = gc;
++		c->cons = false;	/* gc_submit_batch sets it */
++		c->rescue = kind == CPTE_SEG_ALLOC_RESCUE;
++		c->state = CPTE_STAGE_OPEN;
++		c->fc = fc;
++		WRITE_ONCE(c->fchunk, fc->id);
++		c->seg = seg;
++		c->gen = seg_gen(READ_ONCE(fc->segtab[seg]));
++		/* The identity the readers check (fixed while OPEN for this buffer). */
++		c->seq = READ_ONCE(fc->seg_seq[seg]);
++		c->open_seq = atomic64_inc_return(&cpte_stage_seq);
++		if (seq)
++			*seq = c->open_seq;
++		c->fill = 0;
++		c->first_append = 0;
++		c->direct = false;
++		c->npend = 0;
++		/*
++		 * A buffer the drain pass opens is the drain's from its
++		 * open, under c->lock.  Whoever seals it (the node tick, the walk's flush), its
++		 * completion is a drain completion: it resets the back-off and clears wfail
++		 * (cpte_drain_kick).  If the walk moved an object into it
++		 * (cpte_stage_drained).
++		 */
++		c->drain = drain;
++		/*
++		 * The writer's reference, held until stage_complete.  Release
++		 * orders the fields above before the count, so a reader that wins
++		 * atomic_inc_not_zero() sees them: the fully ordered
++		 * atomic_inc_not_zero() on success pairs with this.
++		 */
++		atomic_set_release(&c->readers, 1);
++		spin_unlock(&c->lock);
++		b = c;
++		break;
++	}
++	spin_unlock(&n->lock);
++	return b;
++}
++
++static struct cpte_stage *stage_open(int nid, int want, bool gc, bool drain, u64 *seq)
++{
++	return stage_open_as(nid, want, gc, false, drain, seq);
++}
++
++struct cpte_stage *cpte_stage_open(int nid)
++{
++	return stage_open(nid, -1, false, false, NULL);
++}
++
++/* The scan opens its buffer with the token, read under the lock that opened it. */
++struct cpte_stage *cpte_stage_open_seq(int nid, u64 *seq, bool drain)
++{
++	return stage_open(nid, -1, false, drain, seq);
++}
++
++/* Who appends. A buffer's kind is fixed when it opens. */
++/*
++ * STAGE_DIRECT: a re-append (may take a rescue's buffer).  STAGE_STORE: a store's new
++ * object (refused by a rescue's buffer, under its lock).
++ */
++enum stage_kind { STAGE_DIRECT, STAGE_STORE, STAGE_MOVE, STAGE_GC };
++
++static long stage_put(struct cpte_stage *b, u32 cid, bool raw, const void *src,
++		      u32 clen, enum stage_kind kind, u64 seq);
++
++void cpte_spill_queue_work(struct work_struct *w)
++{
++	if (cpte_spill_wq)
++		queue_work(cpte_spill_wq, w);
++}
++
++/*
++ * A delayed work on the spill workqueue.  False when the work is already pending (the
++ * queue is then a no-op, so a delayed kick is armed at most once).
++ */
++bool cpte_spill_queue_delayed(struct delayed_work *dw, unsigned long delay)
++{
++	return cpte_spill_wq && queue_delayed_work(cpte_spill_wq, dw, delay);
++}
++
++/*
++ * A buffer that cannot take one more object of a page (8 B header + PAGE_SIZE) is full for
++ * a store: 15 raw objects (61,560 B) are.  Sealed at that point (stage_put kicks the tick, the
++ * tick seals), it gives its slot back after the write; left OPEN, it refused every store until
++ * its age passed (nothing waits in reclaim, so the store cannot wait for it).
++ */
++static bool cpte_fill_too_full(u32 fill)
++{
++	return fill + CPTE_OBJ_HDR_BYTES + PAGE_SIZE > CPTE_STAGE_BYTES;
++}
++
++static bool cpte_buf_too_full(struct cpte_stage *b)
++{
++	return cpte_fill_too_full(READ_ONCE(b->fill));
++}
++
++/*
++ * Appends one object under b->lock: its 8 B header, then clen bytes, and the
++ * DISK word that locates it (clen is the payload length, as the header stores
++ * it).  -ENOSPC when the header and payload do not fit, or, for a mover copy,
++ * when the pending list is full.  The object may straddle a page inside the
++ * buffer; it may not run past the buffer end.  A mover copy (@move) is not live
++ * until its commit, so it is recorded on the pending list
++ * instead; a direct object is live from here.
++ */
++static long stage_put(struct cpte_stage *b, u32 cid, bool raw, const void *src,
++		      u32 clen, enum stage_kind kind, u64 seq)
++{
++	u32 total = CPTE_OBJ_HDR_BYTES + clen;
++	bool move = kind == STAGE_MOVE || kind == STAGE_GC;
++	bool gc_kind = kind == STAGE_GC;
++	struct cpte_disk_loc loc;
++	long ret;
++	u32 off;
++
++	spin_lock(&b->lock);
++	if (b->state != CPTE_STAGE_OPEN) {
++		ret = -EINVAL;
++		goto out;
++	}
++	/*
++	 * A buffer's kind is fixed when it opens. A GC buffer takes the GC's
++	 * moves only; a spill buffer takes the spill's moves and direct stores only. Checked
++	 * under b->lock, where the buffer's kind is set.
++	 */
++	if (gc_kind != b->gc) {
++		ret = -EBUSY;
++		goto out;
++	}
++	/*
++	 * The spill mover's copy goes into the buffer its scan opened: the token names the open,
++	 * and a reopen (for a GC or a direct store) changes it. Checked under the same lock.
++	 */
++	if (kind == STAGE_MOVE && seq && b->open_seq != seq) {
++		ret = -EINVAL;
++		goto out;
++	}
++	/*
++	 * A GC buffer takes moves only.  Checked here, under b->lock: the
++	 * lock-free test in cpte_spill_direct_append is a shortcut, and this one decides.
++	 */
++	if (!move && b->gc) {
++		ret = -EBUSY;
++		goto out;
++	}
++	/*
++	 * A store does not fill a rescue's buffer, which may be below
++	 * the store floor; the kept objects it was opened for need its room.  spill_direct_put's
++	 * lock-free skip is a shortcut: a store that passed it before the open lands here, and
++	 * this one decides.
++	 */
++	if (kind == STAGE_STORE && b->rescue) {
++		atomic_long_inc(&cpte_direct_rescue_locked);
++		ret = -EBUSY;
++		goto out;
++	}
++	if (b->fill + total > CPTE_STAGE_BYTES ||
++	    (move && b->npend == CPTE_STAGE_PEND_MAX)) {
++		ret = -ENOSPC;
++		goto out;
++	}
++	off = b->fill;
++	cpte_obj_hdr_write(b->mem + off, cid, clen, raw, src);
++	memcpy(b->mem + off + CPTE_OBJ_HDR_BYTES, src, clen);
++	b->fill += total;
++	loc.fchunk = b->fc->id;
++	loc.segment = b->seg;
++	loc.offset = off;
++	loc.clen = clen;
++	loc.raw = raw;
++	ret = cpte_disk_encode(loc);
++	if (move) {
++		b->pend[b->npend].cid = cid;
++		b->pend[b->npend].dw = ret;
++		b->npend++;
++	} else {
++		b->direct = true;
++		cpte_seg_live_add(b->fc, b->seg, total);
++	}
++	/* Only a chunk with a file is flushed by the tick (see cpte_stage_tick). */
++	if (off == 0) {
++		/*
++		 * The first object in a store's or a rescue's segment ends a
++		 * rest.  An open that is discarded empty (a shrinker scan's, spill_scan_scope) does
++		 * not, and a direct store into a scan's open buffer does.  The GC's and the drain's
++		 * buffers do not: they rewrite data already on the disk.  Lock-free (WRITE_ONCE),
++		 * so it may run here under b->lock.
++		 */
++		if (!b->gc)
++			cpte_rest_note();
++		b->first_append = jiffies;
++		if (b->fc->file)
++			queue_delayed_work(cpte_spill_wq, &b->node->tick,
++					   msecs_to_jiffies(CPTE_STAGE_FLUSH_MS));
++	}
++	/*
++	 * Too full for a page: no point in waiting out the age; the tick runs now and seals
++	 * it.  A GC buffer is sealed by its pass only, so it does not kick.
++	 * Only the append that crosses into too full kicks (@off is the fill before it); a later,
++	 * smaller mover append to the same buffer finds the tick already queued for it.
++	 */
++	if (!b->gc && b->fc->file && cpte_fill_too_full(b->fill) && !cpte_fill_too_full(off))
++		mod_delayed_work(cpte_spill_wq, &b->node->tick, 0);
++out:
++	spin_unlock(&b->lock);
++	return ret;
++}
++
++/* A direct object: live from its append. */
++long cpte_stage_append_direct(struct cpte_stage *b, u32 cid, bool raw,
++			      const void *src, u32 clen)
++{
++	return stage_put(b, cid, raw, src, clen, STAGE_DIRECT, 0);
++}
++
++/*
++ * A direct-to-disk object: appended to an OPEN buffer of @nid
++ * that has room, else to a buffer opened now.  It never waits: the store runs in
++ * reclaim.  Returns the DISK word, or -ENOSPC when no buffer or segment can take
++ * it; the store then rejects (direct_reject_full).
++ *
++ * @reappend: the kept buffers' re-append: its segment may go below the store's floor;
++ * a store may not.
++ */
++static long spill_direct_try(int nid, u32 cid, bool raw, const void *src, u32 clen, bool reappend)
++{
++	struct cpte_stage_node *n = READ_ONCE(cpte_stage_tab[nid]);
++	struct cpte_stage *b;
++	long ret;
++	int i;
++
++	if (!n)
++		return -ENOSPC;
++	for (i = 0; i < CPTE_STAGE_PER_NODE; i++) {
++		b = &n->buf[i];
++		/* The walk is the four direct buffers: the GC's buf[4] is never one. */
++		if (READ_ONCE(b->state) != CPTE_STAGE_OPEN)
++			continue;
++		/*
++		 * A store does not fill a rescue's buffer, which may sit below the
++		 * store floor; the kept objects that the rescue opened it for need its room.
++		 */
++		if (!reappend && READ_ONCE(b->rescue)) {
++			atomic_long_inc(&cpte_direct_rescue_skip);
++			continue;
++		}
++		ret = stage_put(b, cid, raw, src, clen, reappend ? STAGE_DIRECT : STAGE_STORE, 0);
++		if (ret >= 0)
++			return ret;
++	}
++	b = stage_open_as(nid, -1, false, reappend, false, NULL);
++	if (!b)
++		return -ENOSPC;
++	/*
++	 * A new segment took free space: the trigger is looked at once per segment.
++	 * Queued, not walked here: this runs under the entry LOCK (ctab_lock).
++	 */
++	cpte_gc_note_free();
++	return stage_put(b, cid, raw, src, clen, reappend ? STAGE_DIRECT : STAGE_STORE, 0);
++}
++
++/*
++ * No admission comes first: a refusal is spill_direct_try()'s -ENOSPC, and the
++ * store takes its reject path (direct_reject_full).
++ */
++static long spill_direct_put(int nid, u32 cid, bool raw, const void *src, u32 clen, bool reappend)
++{
++	return spill_direct_try(nid, cid, raw, src, clen, reappend);
++}
++
++long cpte_spill_direct_append(int nid, u32 cid, bool raw, const void *src, u32 clen)
++{
++	return spill_direct_put(nid, cid, raw, src, clen, false);
++}
++
++/* A mover's copy: not live until the commit; see stage_put(). */
++long cpte_stage_append_move(struct cpte_stage *b, u32 cid, const void *src,
++			    u32 clen)
++{
++	return stage_put(b, cid, false, src, clen, STAGE_MOVE, 0);
++}
++
++/* The scan's copy, checked against the token of the buffer the scan opened. */
++long cpte_stage_append_owned(struct cpte_stage *b, u32 cid, const void *src, u32 clen, u64 seq)
++{
++	return stage_put(b, cid, false, src, clen, STAGE_MOVE, seq);
++}
++
++/*
++ * OPEN -> IN_FLIGHT.  The writer's reference was taken at open and is not
++ * touched here: the readers count does not change at seal.
++ *
++ * The segment move cannot fail here.  A buffer is OPEN only on a segment that
++ * stage_open_as took OPEN (cpte_seg_alloc_for: FREE -> OPEN), and the one move out of OPEN
++ * for a buffer's segment is this one, under b->lock with the state checked just above.  The
++ * other OPEN -> FREE moves are of segments that no buffer holds (the resubmit's give-back
++ * of the segment it took), and the live counts' cmpxchg
++ * keeps the flags.  -EIO would leave the buffer OPEN, and nothing re-arms the tick for it
++ * (only an -ENOMEM submit does), so it is a broken invariant: warned, never retried around.
++ */
++int cpte_stage_seal(struct cpte_stage *b)
++{
++	struct cpte_stage_node *n = b->node;
++	int ret = 0;
++
++	spin_lock(&n->lock);
++	spin_lock(&b->lock);
++	if (b->state != CPTE_STAGE_OPEN)
++		ret = -EINVAL;
++	else if (WARN_ON_ONCE(!cpte_seg_move(b->fc, b->seg, CPTE_SEG_OPEN, CPTE_SEG_IN_FLIGHT)))
++		ret = -EIO;
++	else
++		b->state = CPTE_STAGE_IN_FLIGHT;
++	spin_unlock(&b->lock);
++	spin_unlock(&n->lock);
++	return ret;
++}
++
++/*
++ * A faulter's read of one object.  The reference is taken only
++ * while the buffer is live.  atomic_inc_not_zero() is fully ordered on success,
++ * so it pairs with the release in stage_open: a reader that wins the reference
++ * sees the chunk and segment of the generation it holds.  Those two are then
++ * compared with the DISK word.  A buffer that was freed and reopened for
++ * another segment (the ABA case) fails the comparison, and that is -EAGAIN,
++ * not the other object's bytes.  The header must carry @cid: the caller checks
++ * the entry it faulted on.
++ */
++/*
++ * The buffer's segment is no longer the allocation it was opened for.  Called
++ * with a reader reference held, after the (fchunk, segment) match.  The reference
++ * keeps the buffer's fields (fc, seg, seq) valid (stage_free runs at readers 0).  The
++ * segment table word is read after the reference is taken: the reference's acquire
++ * orders the read after it, so the word is the allocation the reader is checking
++ * against, not an older one.  FREE, or a later allocation,
++ * means the object this buffer names is gone and another buffer may hold the segment
++ * now (cpte_seg_alloc hands out the lowest FREE segment under fc->lock, not b->lock).
++ * The identity is the sequence: the 8-bit generation of a segment reused 256
++ * times is the same again.  The sequence is read after the word, behind the barrier
++ * that pairs with seg_seq_take's store before the word.
++ * The caller tries the next buffer, then the device.  L7: the entry is pinned by the
++ * faulter, so the word the reader holds stays live while the segment is in use.
++ */
++static bool stage_seq_stale(const struct cpte_stage *b)
++{
++	u32 w = READ_ONCE(b->fc->segtab[b->seg]);
++
++	/* The word, then the sequence: pairs with seg_seq_take's store, made before the word. */
++	smp_rmb();
++	return seg_flags(w) == CPTE_SEG_FREE || READ_ONCE(b->fc->seg_seq[b->seg]) != b->seq;
++}
++
++int cpte_stage_read(struct cpte_stage *b, u32 cid, unsigned long diskword, void *dst)
++{
++	struct cpte_disk_loc loc = cpte_disk_decode(diskword);
++	const u8 *obj;
++	int ret;
++
++	if (!atomic_inc_not_zero(&b->readers))
++		return -EAGAIN;
++	if (!b->fc || b->fc->id != loc.fchunk || b->seg != loc.segment) {
++		ret = -EAGAIN;
++	} else if (stage_seq_stale(b)) {
++		ret = -EAGAIN;
++	} else if (loc.offset + CPTE_OBJ_HDR_BYTES + loc.clen > CPTE_STAGE_BYTES) {
++		ret = -EIO;
++	} else {
++		obj = b->mem + loc.offset;
++		ret = cpte_obj_hdr_check(obj, cid, loc.clen, loc.raw,
++					 obj + CPTE_OBJ_HDR_BYTES);
++		if (!ret)
++			memcpy(dst, obj + CPTE_OBJ_HDR_BYTES, loc.clen);
++	}
++	if (atomic_dec_and_test(&b->readers))
++		cpte_stage_free(b);
++	return ret;
++}
++
++/*
++ * The fault path's entry point: finds the buffer that holds the object
++ * named by the DISK word, by its (chunk, segment), and reads it.  Each buffer
++ * is tried whose identity matches; the identity check under the reference
++ * decides.  -EAGAIN when no buffer holds it: the caller reads the disk.
++ */
++int cpte_stage_lookup_read(u32 cid, unsigned long diskword, void *dst)
++{
++	struct cpte_disk_loc loc = cpte_disk_decode(diskword);
++	int nid, i;
++
++	for (nid = 0; nid < MAX_NUMNODES; nid++) {
++		struct cpte_stage_node *n = READ_ONCE(cpte_stage_tab[nid]);
++
++		if (!n)
++			continue;
++		for (i = 0; i < CPTE_STAGE_NR; i++) {
++			struct cpte_stage *b = &n->buf[i];
++			int rc;
++
++			/*
++			 * No dereference of b->fc here (see cpte_stage.fchunk).  A stale
++			 * match is harmless: cpte_stage_read() takes a reader reference (none
++			 * while FREE) and checks b->fc under it.
++			 */
++			if (READ_ONCE(b->fchunk) != loc.fchunk || READ_ONCE(b->seg) != loc.segment)
++				continue;
++			rc = cpte_stage_read(b, cid, diskword, dst);
++			if (rc != -EAGAIN)
++				return rc;
++		}
++	}
++	return -EAGAIN;
++}
++
++/*
++ * The write is done (in a workqueue): the segment is FULL,
++ * and the writer drops its reference.  The buffer is FREE when the last reader
++ * drops its reference, which may be this call.
++ */
++
++void cpte_stage_complete(struct cpte_stage *b)
++{
++	bool freed;
++
++	spin_lock(&b->lock);
++	WARN_ON_ONCE(b->state != CPTE_STAGE_IN_FLIGHT);
++	cpte_seg_move(b->fc, b->seg, CPTE_SEG_IN_FLIGHT, CPTE_SEG_FULL);
++	/* Read under b->lock: the move is the only change to this segment's flags here. */
++	freed = seg_flags(READ_ONCE(b->fc->segtab[b->seg])) == CPTE_SEG_FREE;
++	spin_unlock(&b->lock);
++	if (atomic_dec_and_test(&b->readers))
++		cpte_stage_free(b);
++}
++
++/*
++ * A bio of a segment write completed.  IRQ context: it records an error and
++ * drops a count, and the last count queues the worker.  bio_put() is ours
++ * (cpte_file_write_seg hands the bio over).
++ */
++static void cpte_stage_bio_done(struct bio *bio)
++{
++	struct cpte_flush *fl = bio->bi_private;
++
++	if (bio->bi_status)
++		WRITE_ONCE(fl->err, -EIO);
++	bio_put(bio);
++	if (atomic_dec_and_test(&fl->left))
++		queue_work(cpte_spill_wq, &fl->work);
++}
++
++/*
++ * The mover.  A RAM entry moves to disk in four steps:
++ * claim (one cmpxchg, LOCK|MOVE), copy under LOCK into the node's open segment,
++ * then commit in the completion worker (cpte_spill_commit), or release MOVE if
++ * the write failed (spill_write_failed).  MOVE is a reference (L3): while it is
++ * set the entry, its cid and its chunk stay allocated, so no cid is reused under a
++ * claim and the commit needs no ABA check.
++ */
++
++/*
++ * Releases a claimed entry that does not move: MOVE is cleared, and a freeing put
++ * that waited for it is completed here (L3).  The RAM copy is still the data.
++ */
++static void spill_move_release(u32 cid, struct ctab_entry *e)
++{
++	if (ctab_release_bits(e, CW1_MOVE) == CPUT_FREE)
++		cpte_entry_free(cid, e);
++}
++
++/*
++ * One round of the mover fills one open buffer.  The walk's callback claims an
++ * entry (LOCK|MOVE, one cmpxchg) and copies it at once: the claim's LOCK is the
++ * copy's lock, and it is dropped after the copy with MOVE kept.
++ * A copy waits for its commit with MOVE set, so the next round cannot
++ * claim it again.
++ */
++/*
++ * Entries a walk callback has released to MOVE-free.  Their cpte_entry_free() runs
++ * after the walk returns (spill_defer_drain): a RAM free takes the chunk's lock and,
++ * at nr_ram 0, list_lru_del() on the list the walk holds.
++ */
++#define SPILL_DEFER_MAX 256
++
++struct spill_scan {
++	int nid;
++	int class;			/* CTAB_COLD, then CTAB_WARM */
++	bool warm;			/* WARM: only chunks born before cold_birth */
++	unsigned long cold_birth;	/* the oldest COLD chunk in scope */
++	struct cpte_stage *b;		/* the buffer this round fills */
++	u64 seq;			/* the token of that buffer's open */
++	unsigned long budget;		/* copies still wanted */
++	unsigned long moved;		/* copies made, over all rounds */
++	bool full;			/* the buffer is full: this round stops */
++	u32 defer[SPILL_DEFER_MAX];	/* cids to free after the walk */
++	unsigned int ndefer;
++};
++
++static void spill_defer_drain(struct spill_scan *ss)
++{
++	unsigned int i;
++
++	for (i = 0; i < ss->ndefer; i++)
++		cpte_entry_free(ss->defer[i], ctab_lookup(ss->defer[i]));
++	ss->ndefer = 0;
++}
++
++/*
++ * Copies one claimed entry into the round's buffer; the caller holds the chunk
++ * lock, and the entry's LOCK (from the claim).  The copy runs with preemption off,
++ * so the per-CPU bounce is ours, and nothing in it sleeps.  Returns the copy's
++ * result: a DISK-word, or a negative errno.
++ */
++static long spill_copy_one(struct spill_scan *ss, struct ctab_chunk_hdr *hdr,
++			   struct ctab_entry *e, u32 cid)
++{
++	long dw;
++	int len;
++	u8 *buf;
++
++	preempt_disable();
++	buf = this_cpu_ptr(cpte_mover_buf);
++	len = cpte_ram_copy(hdr, e, buf);
++	dw = len < 0 ? len : cpte_stage_append_owned(ss->b, cid, buf, len, ss->seq);
++	preempt_enable();
++	return dw;
++}
++
++/*
++ * The list_lru walk's callback (the list lock is held, so the chunk
++ * is only trylocked).  The chunk's claims and copies run under hdr->lock: the lock
++ * order is chunk, then the entry's copy (zsmalloc) and the buffer, and nothing
++ * takes them in the other direction.  A release that would free an entry is
++ * deferred until hdr->lock is dropped: a free takes hdr->lock.
++ *
++ * Never LRU_STOP: a full buffer or a spent budget makes the rest of the walk skip,
++ * which costs one trylock per chunk, and the walk keeps its contract simple.
++ */
++static enum lru_status spill_move_cb(struct list_head *item,
++				     struct list_lru_one *list, void *cb_arg)
++{
++	struct spill_scan *ss = cb_arg;
++	struct ctab_chunk_hdr *hdr = container_of(item, struct ctab_chunk_hdr, lru);
++	unsigned int i;
++
++	if (ss->warm && !time_before(READ_ONCE(hdr->birth), ss->cold_birth))
++		return LRU_SKIP;
++	if (!spin_trylock(&hdr->lock))
++		return LRU_SKIP;
++	for (i = 0; i < CTAB_PER_CHUNK && !ss->full && ss->budget && !hdr->dead; i++) {
++		struct ctab_entry *e = &hdr->entries[i];
++		u32 cid = ((u32)hdr->chunk_no << CTAB_CHUNK_SHIFT) | i;
++		unsigned long w1;
++		long dw;
++
++		/* A slot for a free that may follow the release: no claim when none is left. */
++		if (ss->ndefer >= SPILL_DEFER_MAX)
++			break;
++		if (!test_bit(i, hdr->used))
++			continue;
++		/*
++		 * A RAM entry whose ERR is latched stays RAM.  Its bytes fail again on
++		 * DISK, and the DISK entry would clear the latch on a read that then costs a device
++		 * read per fault.  Read before the claim: a latch that comes after is the ordinary
++		 * mover race, and the copy is the data as it was.
++		 */
++		w1 = atomic_long_read(&e->w1);
++		if ((w1 & CW1_ERR) && cw1_state(w1) == CST_RAM) {
++			atomic_long_inc(&cpte_spill_move_skip_err);
++			continue;
++		}
++		if (!ctab_claim_move(e, CST_RAM))
++			continue;
++		atomic_long_inc(&cpte_spill_claimed);
++		dw = spill_copy_one(ss, hdr, e, cid);
++		ctab_release_bits(e, CW1_LOCK);	/* the copy is done; MOVE stays */
++		if (dw >= 0) {
++			ss->moved++;
++			ss->budget--;
++			continue;
++		}
++		/* Not moved: the RAM object is the data, and MOVE is released. */
++		/*
++		 * -EINVAL/-EBUSY mean the buffer is no longer this scan's (or no
++		 * longer OPEN): the walk stops, as at a full buffer.  That is counted
++		 * apart from spill_abandoned, which counts copies lost to a pin or an error,
++		 * since the tick seals a too-full scan buffer in normal runs.
++		 */
++		if (dw == -ENOSPC) {
++			ss->full = true;
++		} else if (dw == -EINVAL || dw == -EBUSY) {
++			atomic_long_inc(&cpte_spill_buf_lost);
++			ss->full = true;
++		} else {
++			atomic_long_inc(&cpte_spill_abandoned);
++		}
++		/*
++		 * A RAM source the copy could not read is latched, as cpte_fault_ram
++		 * latches it.  ERR is set while MOVE is still held: MOVE is a reference (L3,
++		 * the claim's), so the entry is live, and setting ERR changes no COUNT,
++		 * PIN, LOCK or MOVE bit, so it cannot free the entry (the argument of
++		 * cpte_disk_err_clear).  A destination failure (-ENOSPC, -EINVAL, -EBUSY,
++		 * -EAGAIN) never latches: the RAM object is still good, and a later scan moves it.
++		 */
++		if (dw == -EHWPOISON || dw == -EIO) {
++			atomic_long_or(CW1_ERR, &e->w1);
++			atomic_long_inc(&cpte_spill_src_err);
++			pr_err_ratelimited("cpte: spill mover: RAM source of cid %u unreadable (%ld)\n",
++					   cid, dw);
++		}
++		if (ctab_release_bits(e, CW1_MOVE) == CPUT_FREE)
++			ss->defer[ss->ndefer++] = cid;
++	}
++	spin_unlock(&hdr->lock);
++	return LRU_SKIP;
++}
++
++static int cpte_stage_submit(struct cpte_stage *b);
++
++/*
++ * A buffer the scan opened and did not fill is released without IO, if it holds no
++ * object.  Sealing first stops every append (stage_put checks OPEN under b->lock), so
++ * the fill read after the seal is final.  A direct store can append into the scan's
++ * buffer between the scan's open and this discard, since cpte_spill_direct_append takes
++ * any OPEN buffer of the node.  Such a buffer is submitted, not
++ * completed: a FULL segment must hold its objects on the device, or its DISK
++ * words read back another object's bytes.  A submit that fails
++ * for memory leaves the sealed buffer for the tick to submit again.
++ */
++static void stage_discard(struct cpte_stage *b)
++{
++	bool holds;
++
++	if (cpte_stage_seal(b))
++		return;
++	spin_lock(&b->lock);
++	holds = b->fill != 0;
++	spin_unlock(&b->lock);
++	if (!holds) {
++		cpte_stage_complete(b);
++		return;
++	}
++	cpte_stage_submit(b);
++}
++
++/*
++ * The counters of the shrinker, shown in debugfs cpte/spill: count()
++ * calls that reported work, scan() calls, and the copies scan() queued.
++ */
++
++void cpte_spill_note_shrink_count(void)
++{
++	atomic_long_inc(&cpte_spill_shrink_count);
++}
++
++void cpte_spill_note_shrink_scan(long moved)
++{
++	/*
++	 * Only a scan that moved objects ends the rest.  Reclaim scans every
++	 * memcg, and a scan that moves nothing is no activity of the tier.
++	 */
++	if (moved > 0)
++		cpte_rest_note();
++	atomic_long_inc(&cpte_spill_shrink_scan);
++	atomic_long_add(moved, &cpte_spill_shrink_moved);
++}
++
++/*
++ * The COLD chunks in scope: whether there are any, the birth of the oldest (the
++ * cutoff for WARM), and their RAM entries.
++ */
++struct spill_cold {
++	bool any;
++	unsigned long oldest;
++	unsigned long ram;
++};
++
++static enum lru_status spill_cold_cb(struct list_head *item,
++				     struct list_lru_one *list, void *cb_arg)
++{
++	struct spill_cold *sc = cb_arg;
++	struct ctab_chunk_hdr *hdr = container_of(item, struct ctab_chunk_hdr, lru);
++	unsigned long birth = READ_ONCE(hdr->birth);
++
++	if (!sc->any || time_before(birth, sc->oldest))
++		sc->oldest = birth;
++	sc->any = true;
++	if (spin_trylock(&hdr->lock)) {
++		sc->ram += hdr->nr_ram;
++		spin_unlock(&hdr->lock);
++	}
++	return LRU_SKIP;
++}
++
++/*
++ * RAM entries of the WARM chunks in scope, born before @cold_birth when @warm.  A
++ * busy chunk is not counted, so the count is an estimate, never an overcount.
++ */
++struct spill_warm {
++	bool warm;
++	unsigned long cold_birth;
++	unsigned long ram;
++};
++
++static enum lru_status spill_warm_cb(struct list_head *item,
++				     struct list_lru_one *list, void *cb_arg)
++{
++	struct spill_warm *sc = cb_arg;
++	struct ctab_chunk_hdr *hdr = container_of(item, struct ctab_chunk_hdr, lru);
++
++	if (sc->warm && !time_before(READ_ONCE(hdr->birth), sc->cold_birth))
++		return LRU_SKIP;
++	if (spin_trylock(&hdr->lock)) {
++		sc->ram += hdr->nr_ram;
++		spin_unlock(&hdr->lock);
++	}
++	return LRU_SKIP;
++}
++
++/*
++ * The RAM-tier pages the shrinker may spill in scope (count()): the
++ * COLD chunks, and the WARM chunks born before the oldest COLD chunk.  The caller
++ * applies the protection, from the lruvec's disk refaults.
++ */
++unsigned long cpte_spill_ram_count(int nid, struct mem_cgroup *memcg)
++{
++	struct spill_cold cold = { 0 };
++	struct spill_warm warm = { 0 };
++
++	ctab_lru_walk(CTAB_COLD, nid, memcg, spill_cold_cb, &cold, ULONG_MAX);
++	warm.warm = cold.any;		/* no COLD chunk: every WARM chunk counts */
++	warm.cold_birth = cold.oldest;
++	ctab_lru_walk(CTAB_WARM, nid, memcg, spill_warm_cb, &warm, ULONG_MAX);
++	return cold.ram + warm.ram;
++}
++
++/* Whether @nid has a staging node, that is, a disk tier is attached there. */
++bool cpte_spill_has_stage(int nid)
++{
++	return !!READ_ONCE(cpte_stage_tab[nid]);
++}
++
++/*
++ * The offer half of the closed rule: reclaim's question, "may a store open
++ * another segment on @nid now?", where cpte_spill_room_cause() answers "can a store take one
++ * object now?".  An OPEN buffer with room makes the latter OK, but it holds at most one segment
++ * (four buffers are at most 64 raw pages per node), so as a capacity answer it flickers: it
++ * turns OK each time a buffer opens and closed when it fills.  So the offer reads the capacity
++ * cause (cpte_spill_cap_cause: the same function's NOCHUNK and FLOOR tests without the
++ * buffer walk) and is open only at cap OK; BUSY is not a capacity cause, so a busy tier stays
++ * open (a completion ends it, and the throttle applies to it).
++ *
++ * The offer does not ask whether a grow is coming: no chunk and FLOOR read closed while a grow
++ * comes, with the grow wait on or off (cpte/grow_wait_off).  A store refused at the
++ * floor stores nothing, whatever comes later, so offering marked folios then only spends the
++ * pass: NOCHUNK and FLOOR are both closed to the offer, and reclaim's skip
++ * (lru_gen_cpte_closed) passes the marked folios over.  Whether the tier is closed for good
++ * (unstorable: subtract the marks from the reclaimable count, verify closed) is the disk
++ * state's other question (cpte_anon_unstorable): a grow that is coming keeps them storable.
++ */
++bool cpte_spill_offer_now(int nid)
++{
++	long room, floor;
++	enum cpte_room cap = cpte_spill_cap_read(nid, &room, &floor);
++
++	/*
++	 * Every reclaimer that asks, kswapd's included, refreshes
++	 * Q's hint (its predicate is the return-to-user wait's, cpte_q_uwaits).  The fenced lock
++	 * taken in the read above is dropped; cpte_q_hint takes it again in its own evaluation.
++	 */
++	cpte_q_hint(nid, false);
++	/* cpte_ds_offer: the reader KUnit tests (the capacity cause gives no BUSY). */
++	if (cpte_ds_offer(cap))
++		return true;
++	/* Rows read this: the offer refused at the floor while a grow was coming. */
++	if (cpte_size_grow_coming())
++		atomic_long_inc(&cpte_closed_floor_coming);
++	return false;
++}
++
++/*
++ * The mover.  Scans the chunks of @nid (of @memcg, or of
++ * every memcg on the node when NULL) and moves up to @nr RAM entries, in the order
++ * of the RAM tier's classes: the COLD chunks, then the WARM chunks born before the oldest
++ * COLD chunk, oldest first in each class.  A round fills one open buffer, and the
++ * buffer is written when the round ends.  A round ends when the buffer is full (the
++ * next round opens another), when the budget is spent, or when the walk runs out of
++ * candidates.  No free buffer or segment ends the scan: it never blocks.  Returns
++ * the copies made; their commits follow in the completion worker.
++ */
++/* One walk of a class: one memcg's list (its scope), or every memcg's (the test hook). */
++static void spill_walk(int class, int nid, struct mem_cgroup *memcg, bool all,
++		       list_lru_walk_cb cb, void *arg)
++{
++	if (all)
++		ctab_lru_walk_node(class, nid, cb, arg, ULONG_MAX);
++	else
++		ctab_lru_walk(class, nid, memcg, cb, arg, ULONG_MAX);
++}
++
++/*
++ * The scan owns its buffer while it is OPEN in the generation it was opened in
++ * and holds a reader reference.  A tick that sealed, wrote and completed the buffer,
++ * or a direct store that reopened it, leaves the scan no claim on it.
++ */
++/*
++ * The scan owns its buffer while it is the same OPEN (the token) and is not a GC
++ * buffer, and holds a reader reference.  The token is monotonic, so a reopen in the same
++ * generation, on the same segment or another, is a different open.  The generation alone (u8) could
++ * repeat: that was the bug.  The check is made again before the discard and the flush.
++ */
++static bool scan_owns(struct cpte_stage *b, u64 seq)
++{
++	bool own;
++
++	spin_lock(&b->lock);
++	own = b->state == CPTE_STAGE_OPEN && b->open_seq == seq && !b->gc &&
++	      atomic_read(&b->readers) > 0;
++	spin_unlock(&b->lock);
++	return own;
++}
++
++/*
++ * What a scan does when it lost its buffer after the walk (the tick sealed it; it is the IO's now,
++ * so the scan treats it as a full buffer already flushed).  @moved: the walk moved objects into it;
++ * @full: the walk stopped at the full or lost buffer; @budget: budget is left.
++ *
++ * A drain pass (@one_buf) ends: the tick's write is its one segment.  Another scan
++ * opens the next buffer in this class only if the walk moved objects, stopped at the full (or lost)
++ * buffer, and has budget left.  A walk that moved nothing and stopped at the full (or
++ * lost) buffer ends the scan, as the lost buffer before the walk does: this class's
++ * candidates were not walked, so going on to WARM would walk WARM with COLD left (the scan's rule:
++ * "Order: COLD before WARM").  The next shrinker call starts again at COLD.  A walk that stopped
++ * without the buffer full found this class done, or spent the budget: the scan leaves the class.
++ * Not static: the KUnit case cpte_scan_lost_next_cases calls it.
++ */
++enum cpte_scan_next cpte_scan_lost_next(bool one_buf, bool moved, bool full, bool budget)
++{
++	if (one_buf || (!moved && full))
++		return CPTE_SCAN_OUT;
++	if (!full || !budget)
++		return CPTE_SCAN_NEXT_CLASS;
++	return CPTE_SCAN_NEXT_BUF;
++}
++
++/*
++ * @one_buf: the scan stops at its first flush, so it writes one segment.  The
++ * drain's pass uses it: with only the budget as its stop, a first buffer that filled with budget
++ * left was followed by a second buffer, flushed nearly empty.  The shrinker and the debugfs scan
++ * pass false and are unchanged.
++ */
++static int spill_scan_scope(int nid, struct mem_cgroup *memcg, bool all,
++			    unsigned long nr, bool one_buf)
++{
++	struct spill_scan ss = { .nid = nid, .budget = nr };
++	struct spill_cold cold = { 0 };
++	int cls;
++
++	if (!nr || nid < 0 || nid >= MAX_NUMNODES || !READ_ONCE(cpte_stage_tab[nid]))
++		return 0;
++	spill_walk(CTAB_COLD, nid, memcg, all, spill_cold_cb, &cold);
++	ss.cold_birth = cold.oldest;
++
++	for (cls = CTAB_COLD; cls <= CTAB_WARM && ss.budget; cls++) {
++		ss.class = cls;
++		ss.warm = cls == CTAB_WARM && cold.any;
++		for (;;) {
++			unsigned long before = ss.moved;
++			u64 seq = 0;
++			struct cpte_stage *b;
++
++			/* The drain's buffer is the drain's from its open. */
++			b = cpte_stage_open_seq(nid, &seq, one_buf);
++
++			if (!b)
++				goto out;	/* no buffer or segment: stop, never block */
++			/*
++			 * The buffer may have been sealed, written and completed (or
++			 * reopened for another owner) during the delay.  The scan does not walk or
++			 * discard it: the writer's reference is the completion's to drop, and no
++			 * one else's.  The scan ends here, having moved nothing into
++			 * this buffer.  The next class is no place to go on: a drain pass would
++			 * open a second buffer there, and a scan in COLD would walk
++			 * WARM with COLD candidates left (COLD before WARM).  The
++			 * next shrinker call, or the drain's retry, starts again at COLD.
++			 */
++			if (!scan_owns(b, seq)) {
++				goto out;
++			}
++			ss.b = b;
++			ss.seq = seq;
++			ss.full = false;
++			spill_walk(cls, nid, memcg, all, spill_move_cb, &ss);
++			spill_defer_drain(&ss);
++			/*
++			 * The discard and the flush are the owner's: checked
++			 * again, under the token.  A buffer lost here was sealed
++			 * by the tick (too full for a page, or aged) and is the IO's now.
++			 * A drain pass ends here.  If its walk moved objects, the tick's
++			 * write is its one segment (no second buffer), counted
++			 * as the pass's own flush is; if not, that write is no
++			 * drain write (cpte_stage_drained).  What another scan
++			 * does next is cpte_scan_lost_next()'s answer.
++			 */
++			if (!scan_owns(b, seq)) {
++				enum cpte_scan_next next;
++
++				if (one_buf && ss.moved != before)
++					drain_seg_note(b, seq);
++				next = cpte_scan_lost_next(one_buf, ss.moved != before,
++							   ss.full, ss.budget);
++				if (next == CPTE_SCAN_OUT)
++					goto out;
++				if (next == CPTE_SCAN_NEXT_CLASS)
++					break;
++				continue;
++			}
++			if (ss.moved == before) {
++				/*
++				 * The buffer holds only direct stores (no move of this pass).
++				 * Its completion is not a drain completion, so b->drain is cleared
++				 * before the discard: a success must not reset the back-off, and a failure must
++				 * not set wfail.  The owner checked the token just above.
++				 */
++				/*
++				 * The completion's test (cpte_stage_drained: npend == 0)
++				 * says so already, here and on the lost-buffer paths.
++				 * The clear stays so that every reader of b->drain sees no drain
++				 * buffer here.
++				 */
++				spin_lock(&b->lock);
++				b->drain = false;
++				spin_unlock(&b->lock);
++				stage_discard(b);
++				break;
++			}
++			if (one_buf) {
++#ifdef CONFIG_MEMCG
++				/* Read before the flush hands b to the IO. */
++				drain_seg_note(b, seq);
++#endif
++			}
++			cpte_stage_flush(b);	/* a partial segment goes now, not at the tick */
++			if (one_buf)
++				goto out;	/* One segment per drain pass */
++			if (!ss.full || !ss.budget)
++				break;
++		}
++	}
++out:
++	return (int)min_t(unsigned long, ss.moved, INT_MAX);
++}
++
++int cpte_spill_scan(int nid, struct mem_cgroup *memcg, unsigned long nr)
++{
++	int ret = spill_scan_scope(nid, memcg, false, nr, false);
++
++	cpte_gc_kick();	/* The trigger is looked at where the tier moves objects */
++	return ret;
++}
++
++/*
++ * The commit, in the completion worker, once the segment is
++ * on disk.  Each copy is committed under the entry's LOCK, taken only with
++ * PIN == 0: a pinner since the claim makes the copy dead, so it is abandoned and
++ * the RAM copy stays.  COUNT == 0 frees the entry.  Otherwise the RAM object is
++ * freed first (zs_free_slot before word 0 changes, L7), then word 0 and STATE, then
++ * the segment's live: the copy counts from here.  A zap that drops COUNT to 0
++ * while LOCK is held leaves the release with CPUT_FREE, and the entry is freed.
++ */
++static void cpte_spill_commit(struct cpte_stage *b)
++{
++	u32 i;
++
++	for (i = 0; i < b->npend; i++) {
++		u32 cid = b->pend[i].cid;
++		unsigned long dw = b->pend[i].dw;
++		struct ctab_entry *e = ctab_lookup(cid);
++		struct ctab_chunk_hdr *hdr = ctab_lookup_hdr(cid);
++		unsigned long w1;
++
++		if (!ctab_lock_for_commit(e)) {
++			atomic_long_inc(&cpte_spill_abandoned);
++			spill_move_release(cid, e);
++			continue;
++		}
++		w1 = atomic_long_read(&e->w1);
++		if (cw1_count(w1) == 0) {
++			/* No PTE names it: free everything. */
++			atomic_long_inc(&cpte_spill_freed_in_move);
++			if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++				cpte_entry_free(cid, e);
++			continue;
++		}
++		cpte_ram_drop(hdr, e);
++		WRITE_ONCE(e->w0, dw);
++		atomic_long_add((CST_DISK - CST_RAM) << CW1_STATE_SHIFT, &e->w1);
++		ctab_disk_add(hdr, CPTE_OBJ_HDR_BYTES + cpte_disk_decode(dw).clen);
++		cpte_seg_live_add(b->fc, b->seg,
++				  CPTE_OBJ_HDR_BYTES + cpte_disk_decode(dw).clen);
++		atomic_long_inc(&cpte_spill_moved);
++		if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++			cpte_entry_free(cid, e);
++	}
++	b->npend = 0;
++}
++
++/*
++ * A failed segment write.  The segment goes BAD, and the
++ * copies, never committed, keep their RAM objects: those are the data.  A buffer
++ * of mover copies alone is freed now, since nothing in it is needed.  A buffer with
++ * a direct object keeps IN_FLIGHT and the writer's reference,
++ * because direct-to-disk objects have no RAM copy; the copies in it still
++ * release their MOVE.
++ */
++
++/*
++ * A failed write on chunk @fc: three in a row fence it, and seg_alloc then takes no
++ * segment from it.  A failed resubmit counts here too.
++ */
++static void spill_chunk_err(struct cpte_fchunk *fc)
++{
++	if (atomic_inc_return(&fc->err_streak) >= 3) {
++		bool fence = false;
++
++		/*
++		 * The fence is decided once, under the chunk's lock.
++		 * Two completions can both see three failures; only the one that sets the flag adds
++		 * the chunk to cpte_fenced and counts it.
++		 */
++		spin_lock(&fc->lock);
++		if (!fc->fenced) {
++			WRITE_ONCE(fc->fenced, true);
++			fence = true;
++		}
++		spin_unlock(&fc->lock);
++		if (fence) {
++			cpte_fenced_add(fc);
++			atomic_long_inc(&cpte_spill_fenced);
++		}
++	}
++}
++
++static void spill_write_failed(struct cpte_stage *b)
++{
++	u32 i;
++
++	spin_lock(&b->lock);
++	cpte_seg_move(b->fc, b->seg, CPTE_SEG_IN_FLIGHT, CPTE_SEG_BAD);
++	spin_unlock(&b->lock);
++	atomic_long_inc(&cpte_spill_write_err);
++	spill_chunk_err(b->fc);
++	for (i = 0; i < b->npend; i++)
++		spill_move_release(b->pend[i].cid, ctab_lookup(b->pend[i].cid));
++	b->npend = 0;
++	/*
++	 * A GC buffer is never kept.  Its objects are copies of live
++	 * objects that still sit in the victims, so freeing it loses nothing and the victims stay
++	 * live; keeping it would wedge the next pass as the four kept buffers did.
++	 */
++	if (!b->direct) {
++		if (atomic_dec_and_test(&b->readers))
++			cpte_stage_free(b);
++		return;
++	}
++	/*
++	 * A direct object has no RAM copy, so this buffer is its only copy.
++	 * The buffer is kept with its writer's reference; the node tick re-appends the
++	 * live objects (spill_reappend) and then drops the reference.  The tick is the one
++	 * place that does this, so two passes never run at once.
++	 */
++	spin_lock(&b->lock);
++	b->kept = true;
++	spin_unlock(&b->lock);
++	mod_delayed_work(cpte_spill_wq, &b->node->tick, 0);
++}
++
++static bool cpte_loc_same(const struct cpte_disk_loc *a, const struct cpte_disk_loc *b)
++{
++	return a->fchunk == b->fchunk && a->segment == b->segment &&
++	       a->offset == b->offset && a->clen == b->clen && a->raw == b->raw;
++}
++
++/*
++ * Re-appends one live direct object of a failed buffer.  The
++ * entry is claimed with LOCK|MOVE only while it is DISK and its word still names
++ * this object (@want); the object is copied into a live segment by
++ * cpte_spill_direct_append() (live from that append), and the entry's word is
++ * switched inside the same LOCK window.  The old copy leaves the BAD segment's
++ * live count.  A mover copy in the same buffer is RAM (or names another object), so
++ * it is skipped.  A claim blocked by LOCK, MOVE or PIN returns false: retry on the
++ * next tick.  Returns true when the object needs nothing more from this buffer.
++ */
++
++/* spill_reappend_claim() outcomes: nothing to do, retry later, or claimed (MOVE held). */
++enum spill_ra {
++	SPILL_RA_DONE,
++	SPILL_RA_RETRY,
++	SPILL_RA_CLAIMED,
++};
++
++/*
++ * The lookup and the claim of a re-append, as the RCU read side: a freed
++ * chunk leaves the table through call_rcu() (cpte_ctab.c), so ctab_lookup() must run
++ * under rcu_read_lock().  The claim sets MOVE, which keeps the entry, and so its chunk
++ * (a chunk is freed with its last used entry), alive after the unlock.  No sleeping
++ * call below: the copy and the switch run after this returns.
++ */
++static enum spill_ra spill_reappend_claim(u32 cid, const struct cpte_disk_loc *want,
++					  struct ctab_entry **ep)
++{
++	struct ctab_entry *e;
++	struct cpte_disk_loc cur;
++	unsigned long w1;
++	enum spill_ra ret = SPILL_RA_CLAIMED;
++
++	rcu_read_lock();
++	e = ctab_lookup(cid);
++	if (!e) {
++		ret = SPILL_RA_DONE;
++		goto out;
++	}
++	/*
++	 * The acquire orders the w1 load before the w0 load below.  The store
++	 * writes w0 and then publishes w1 with a fully ordered cmpxchg (cpte_publish_ram), so
++	 * a reader that sees the published DISK must also see the w0 it was written with.  A
++	 * plain w1 load lets a weakly ordered CPU (arm64) read the stale pre-store w0 next to
++	 * the new DISK: the walk then judges the buffer DONE and frees it before the entry
++	 * names it, which is the m-B page loss again.  x86 (TSO) cannot show it.
++	 */
++	w1 = atomic_long_read_acquire(&e->w1);
++	cur = cpte_disk_decode(READ_ONCE(e->w0));
++	/*
++	 * An INFLIGHT entry that already names this object is a
++	 * direct store between cpte_stage_ram() (its DISK word) and cpte_publish_ram().
++	 * The object is not done: its publish makes the entry DISK here, so the buffer
++	 * waits for it.  Released before the publish, the buffer would leave the entry
++	 * naming a BAD segment.
++	 */
++	if (cw1_state(w1) == CST_INFLIGHT && cpte_loc_same(&cur, want)) {
++		ret = SPILL_RA_RETRY;
++		goto out;
++	}
++	/*
++	 * A store that holds the entry's LOCK between its stage_put
++	 * and the publish of its DISK word has an object in this buffer, but w0 does not name
++	 * the buffer yet.  Judged done here, the buffer could be freed before the publish, and
++	 * the entry would then name a freed segment.  The store's publish (or its refusal)
++	 * settles it: retry, as above.
++	 */
++	if (cw1_state(w1) == CST_INFLIGHT && (w1 & CW1_LOCK)) {
++		atomic_long_inc(&cpte_kept_inflight_retry);
++		ret = SPILL_RA_RETRY;
++		goto out;
++	}
++	if (cw1_state(w1) != CST_DISK || !cpte_loc_same(&cur, want)) {
++		ret = SPILL_RA_DONE;
++		goto out;
++	}
++	/*
++	 * COUNT 0 (L1): no PTE or overflow slot names the object any more, so its freer
++	 * has freed the slot or is about to (ctab_free() leaves w0 and w1 as they were).
++	 * The object is dead: nothing to re-append, and the claim below (COUNT >= 1)
++	 * would fail on every tick, keeping the buffer kept forever.
++	 */
++	if (cw1_count(w1) == 0) {
++		ret = SPILL_RA_DONE;
++		goto out;
++	}
++	if (!ctab_claim_move(e, CST_DISK)) {
++		ret = SPILL_RA_RETRY;
++		goto out;
++	}
++	*ep = e;
++out:
++	rcu_read_unlock();
++	return ret;
++}
++
++/*
++ * The live objects of a kept buffer go to a new segment, or into zsmalloc when it can take
++ * them.  Here a kept buffer's compressed object that no staging buffer can take
++ * becomes a RAM entry.  The caller holds the entry's LOCK|MOVE with PIN 0 and STATE DISK (its
++ * claim), so word 0 is the DISK location and nobody reads it.  The copy is a zsmalloc
++ * slot of the chunk's node, as a store's is (GFP_NOWAIT); cpte_promote_copy() charges the owner and
++ * takes the DISK count off; then STATE DISK -> RAM and LOCK's release share one cmpxchg, and the
++ * source segment loses the object's live bytes after the publish.  A raw object is a whole page
++ * and zsmalloc cannot hold it: false, with the claim still held (the caller releases it).
++ * True: the object is RAM and the claim is gone.
++ *
++ * The charge is forced (cpte_promote_copy runs under memalloc_noreclaim), so the memcg may go past
++ * memory.max by the rescued copies, which are the kept objects of the node's buffers: at most
++ * CPTE_STAGE_PER_NODE x CPTE_STAGE_BYTES (4 x 64 KiB) per node.  A header that
++ * promotion would refuse (promote_hdr_bad) stays on disk with a ratelimited warning, as a
++ * promotion leaves it: its charge and uncharge would disagree.
++ */
++static bool spill_reappend_ram(struct cpte_stage *b, u32 cid, struct ctab_entry *e,
++			       const struct cpte_disk_loc *want, const void *payload)
++{
++	struct ctab_chunk_hdr *hdr;
++	unsigned long old, new;
++	u32 dlen;
++
++	if (want->raw || want->clen > CPTE_RAM_DLEN_MAX + 2)
++		return false;
++	if (promote_hdr_bad(payload, want->clen, &dlen)) {
++		pr_warn_ratelimited("cpte: kept cid %u (chunk %u seg %u): bad header dlen %u clen %u\n",
++				    cid, want->fchunk, want->segment, dlen, want->clen);
++		return false;
++	}
++	rcu_read_lock();
++	hdr = ctab_lookup_hdr(cid);
++	rcu_read_unlock();
++	/* A refused slot leaves the DISK word alone: the object waits for the next tick. */
++	if (cpte_promote_copy(hdr, e, payload, want->clen))
++		return false;
++	old = atomic_long_read(&e->w1);
++	do {
++		new = (old & ~(CW1_STATE_MASK | CW1_LOCK | CW1_MOVE)) |
++		      (CST_RAM << CW1_STATE_SHIFT);
++	} while (!atomic_long_try_cmpxchg(&e->w1, &old, new));
++	/* The word we replaced held LOCK: this cmpxchg is its release (ctab_lock_enter). */
++	ctab_lock_leave();
++	/* Freed by a zap that ran during the claim: the copy is dropped with it (L3). */
++	if (cw1_is_free(new))
++		cpte_entry_free(cid, e);
++	cpte_seg_live_sub(b->fc, b->seg, CPTE_OBJ_HDR_BYTES + want->clen, NULL);
++	cpte_spill_note_direct(CPTE_DIRECT_REAPPEND_RAM);
++	return true;
++}
++
++static bool spill_reappend_one(struct cpte_stage *b, u32 cid,
++			       const struct cpte_disk_loc *want, const void *payload, bool *noroom)
++{
++	struct ctab_entry *e;
++	struct cpte_disk_loc cur;
++	long dw;
++
++	switch (spill_reappend_claim(cid, want, &e)) {
++	case SPILL_RA_DONE:
++		return true;
++	case SPILL_RA_RETRY:
++		return false;
++	case SPILL_RA_CLAIMED:
++		break;
++	}
++	/* Under LOCK|MOVE the word cannot change (a move needs MOVE). */
++	cur = cpte_disk_decode(READ_ONCE(e->w0));
++	if (!cpte_loc_same(&cur, want) || cw1_count(atomic_long_read(&e->w1)) == 0) {
++		if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++			cpte_entry_free(cid, e);
++		return true;
++	}
++	/*
++	 * L7: a pinned reader may hold a snapshot of word 0 and reads the
++	 * object at that location while PIN > 0, so the word may not move while PIN > 0.
++	 * The kept buffer is that location until the switch.  A pin blocks the switch:
++	 * leave the entry as it is and retry on the next tick.
++	 */
++	if (cw1_pin(atomic_long_read(&e->w1))) {
++		if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++			cpte_entry_free(cid, e);
++		return false;
++	}
++	dw = spill_direct_put(b->node->nid, cid, want->raw, payload, want->clen, true);
++	if (dw < 0) {
++		/* No OPEN or FREE buffer has room: the RAM tier takes a compressed one. */
++		if (spill_reappend_ram(b, cid, e, want, payload))
++			return true;
++		/*
++		 * No room anywhere: the object stays in this buffer.  The walk
++		 * reports it, and the buffer is then written again (spill_resubmit_start).
++		 */
++		*noroom = true;
++		if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++			cpte_entry_free(cid, e);
++		return false;
++	}
++	/*
++	 * PIN cannot have risen since the claim: a pin is taken only by ctab_pin(), which
++	 * refuses while LOCK is held (cpte_internal.h), and LOCK is held from the claim to
++	 * here.  So the claim-time check above is the only PIN check (L7); this one is
++	 * a debug assertion of that.
++	 */
++	VM_WARN_ON_ONCE(cw1_pin(atomic_long_read(&e->w1)));
++	/* The new copy is live from its append; the old one leaves the BAD segment. */
++	WRITE_ONCE(e->w0, dw);
++	cpte_seg_live_sub(b->fc, b->seg, CPTE_OBJ_HDR_BYTES + want->clen, NULL);
++	cpte_spill_note_direct(CPTE_DIRECT_REAPPEND);
++	if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++		cpte_entry_free(cid, e);
++	return true;
++}
++
++/*
++ * Under L7, one live object of a resubmitted buffer moves to
++ * the resubmit's segment.  The claim is the re-append's (the word must still name the old location,
++ * and the entry must be DISK with COUNT >= 1); PIN must be 0, since a pinned reader holds the old
++ * word and reads the buffer through it.  The new copy is live from its live add, which comes before
++ * the word is published; the old copy leaves the old segment after.  Returns true when the object
++ * needs nothing more, false to retry on a later tick (LOCK, MOVE or PIN in the way).
++ */
++static bool spill_switch_one(struct cpte_stage *b, u32 cid, const struct cpte_disk_loc *want)
++{
++	struct ctab_entry *e;
++	struct cpte_disk_loc cur, nl;
++	long dw;
++
++	switch (spill_reappend_claim(cid, want, &e)) {
++	case SPILL_RA_DONE:
++		return true;
++	case SPILL_RA_RETRY:
++		return false;
++	case SPILL_RA_CLAIMED:
++		break;
++	}
++	/* Under LOCK|MOVE the word cannot change (a move needs MOVE); as spill_reappend_one. */
++	cur = cpte_disk_decode(READ_ONCE(e->w0));
++	if (!cpte_loc_same(&cur, want) || cw1_count(atomic_long_read(&e->w1)) == 0) {
++		if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++			cpte_entry_free(cid, e);
++		return true;
++	}
++	/* L7: a pinned reader may hold the old word; it stays until the pin is gone. */
++	if (cw1_pin(atomic_long_read(&e->w1))) {
++		if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++			cpte_entry_free(cid, e);
++		return false;
++	}
++	nl = *want;
++	nl.fchunk = b->wfc->id;
++	nl.segment = b->wseg;
++	dw = cpte_disk_encode(nl);
++	seg_live_add_at(b->wfc, b->wseg, CPTE_OBJ_HDR_BYTES + want->clen, true);
++	WRITE_ONCE(e->w0, dw);
++	cpte_seg_live_sub(b->fc, b->seg, CPTE_OBJ_HDR_BYTES + want->clen, NULL);
++	atomic_long_inc(&cpte_kept_switch);
++	if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++		cpte_entry_free(cid, e);
++	return true;
++}
++
++/*
++ * One walk over the live objects of a kept buffer, in append order.  @resub false: each object
++ * goes to a buffer or zsmalloc (spill_reappend_one).  @resub true: each object's DISK word moves
++ * to the resubmit's segment, the buffer's offset unchanged (spill_switch_one).  Returns true when
++ * every object has nothing more to do here; @noroom (@resub false only) is set when an object has
++ * no room in any buffer or zsmalloc.
++ */
++static bool spill_walk_kept(struct cpte_stage *b, bool resub, bool *noroom)
++{
++	struct cpte_disk_loc want;
++	u32 off = 0;
++	bool done = true;
++
++	while (off + CPTE_OBJ_HDR_BYTES <= b->fill) {
++		u64 hdr = get_unaligned_le64(b->mem + off);
++		u32 cid = hdr & 0xffffffffU;
++		u32 clen = (hdr >> CPTE_OBJ_HDR_CLEN_SHIFT) & ((1U << 17) - 1);
++		bool raw = (hdr >> CPTE_OBJ_HDR_RAW_SHIFT) & 1;
++		bool ok;
++
++		if (off + CPTE_OBJ_HDR_BYTES + clen > b->fill)
++			break;
++		want.fchunk = b->fc->id;
++		want.segment = b->seg;
++		want.offset = off;
++		want.clen = clen;
++		want.raw = raw;
++		if (resub)
++			ok = spill_switch_one(b, cid, &want);
++		else
++			ok = spill_reappend_one(b, cid, &want, b->mem + off + CPTE_OBJ_HDR_BYTES,
++						noroom);
++		if (!ok)
++			done = false;
++		off += CPTE_OBJ_HDR_BYTES + clen;
++	}
++	return done;
++}
++
++/*
++ * Re-appends every live object of a failed direct buffer into a buffer or zsmalloc.  An
++ * object that neither can take sets @noroom.  The caller drops the writer's reference only when
++ * this returns true, when nothing is left to re-append.
++ */
++static bool spill_reappend(struct cpte_stage *b, bool *noroom)
++{
++	return spill_walk_kept(b, false, noroom);
++}
++
++/*
++ * A completion is a drain completion iff the buffer
++ * holds at least one object that the drain's walk moved into it.  b->drain is the open's mark
++ *, and it stays set on a buffer the walk moved nothing into that the tick
++ * then sealed with direct stores only: the scan lost it before its walk (spill_scan_scope's first
++ * scan_owns), or after a walk that moved nothing (the second).  The scan cannot clear the mark on
++ * those paths: the buffer is the IO's by then, and its completion may already have read it.  So
++ * the completion tests both.  npend counts the buffer's mover copies, and in a drain-opened buffer
++ * only the drain's walk appends one (stage_put checks the open's token for an owned copy; the
++ * token-less cpte_stage_append_move is the KUnit tests').  Read by the completion before the
++ * commit clears npend; the buffer is IN_FLIGHT, so nothing appends to it any more.
++ */
++bool cpte_stage_drained(const struct cpte_stage *b)
++{
++	return b->drain && b->npend;
++}
++
++static void spill_resub_done(struct cpte_stage *b, int err);
++
++/*
++ * The completion, in process context.  A good write completes the segment: FULL,
++ * and the buffer is freed by its last reader.  A failed write marks the segment
++ * BAD and keeps the buffer IN_FLIGHT with its writer reference, so the objects in
++ * it still read from memory; re-appending them elsewhere is a separate step.  Either way
++ * the file reference is dropped.  The fields are copied first: once the buffer
++ * is complete it can be reopened, and the next write reuses fl.
++ * Not static: the KUnit case cpte_stage_done_drain runs it directly.
++ */
++void cpte_stage_done_work(struct work_struct *work)
++{
++	struct cpte_flush *fl = container_of(work, struct cpte_flush, work);
++	struct cpte_stage *b = fl->b;
++	struct cpte_file *f = fl->f;
++	struct cpte_stage_node *node = b->node;	/* read before the completion may free the buffer */
++	bool gc = b->gc;	/* read before the completion may free the buffer */
++	/* Read before the commit and the free */
++	bool drained = cpte_stage_drained(b);
++	int err = fl->err;
++
++	fl->f = NULL;
++	if (READ_ONCE(b->rs) == CPTE_RS_WRITING) {
++		/* A kept buffer's resubmit, not a segment's first write. */
++		spill_resub_done(b, err);
++		if (f)
++			cpte_file_put(f);
++		return;
++	}
++	if (!err) {
++		atomic_set(&b->fc->err_streak, 0);
++		if (gc)
++			cpte_gc_commit(b);
++		else
++			cpte_spill_commit(b);
++		cpte_stage_complete(b);
++		cpte_drain_kick(node, drained);	/* GC completions too */
++	} else {
++		spill_write_failed(b);
++		/* The failed write's retry (a drain doubles). */
++		cpte_drain_write_failed(node, drained);
++	}
++	if (gc) {
++		cpte_gc_batch_done();
++		cpte_gc_kick();
++	}
++	if (f)
++		cpte_file_put(f);
++}
++
++/*
++ * Submits the segment's write (the buffer is IN_FLIGHT, so its chunk is
++ * stable).  The file reference is taken here and dropped by the completion;
++ * cpte_file_get() fails once the chunk's detach has started, and then the write
++ * is an error like any other.  -ENOMEM from the file (its bios come from a
++ * GFP_NOWAIT pool) leaves the buffer sealed, with submit_retry for the tick.
++ */
++static int cpte_stage_submit(struct cpte_stage *b)
++{
++	struct cpte_flush *fl = &b->fl;
++	/* A resubmit writes the buffer to its own segment (wfc, wseg). */
++	bool resub = READ_ONCE(b->rs) == CPTE_RS_WRITING;
++	struct cpte_fchunk *sfc = resub ? READ_ONCE(b->wfc) : b->fc;
++	u32 sseg = resub ? b->wseg : b->seg;
++	/*
++	 * The byte class and the fill are taken before the submit.  Once the bio is
++	 * in flight its completion can run spill_resub_done() (which clears rs) before this
++	 * function returns, so a read of b->rs after the submit can see the completion's state.
++	 */
++	bool rewrite = b->gc || resub;
++	u32 fill = b->fill;
++	/*
++	 * A consolidator's GC buffer is written at best effort level 7, its
++	 * -ENOMEM resubmit too (b->cons stays set until the buffer opens again).
++	 */
++	u16 prio = b->cons ? IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 7) : 0;
++	int i, nbio;
++
++	fl->f = cpte_file_get(sfc->id);
++	if (!fl->f) {
++		fl->err = -ENODEV;
++		queue_work(cpte_spill_wq, &fl->work);
++		return 0;
++	}
++	for (i = 0; i < CPTE_FILE_SEG_PAGES; i++)
++		fl->pages[i] = virt_to_page(b->mem + i * PAGE_SIZE);
++	fl->err = 0;
++	/* One count per bio the write can make, and the submitter's: see cpte_flush. */
++	atomic_set(&fl->left, CPTE_FILE_SEG_PAGES + 1);
++	/*
++	 * The bytes past the last object are zero, so a walk of the segment's
++	 * headers stops at the first cid 0.  The buffer is sealed, so nothing appends to it now.
++	 */
++	memset(b->mem + b->fill, 0, CPTE_STAGE_BYTES - b->fill);
++	nbio = cpte_file_write_seg(fl->f, sseg, fl->pages, cpte_stage_bio_done, fl, prio);
++	/*
++	 * A resubmit rewrites objects that spill_bytes counted when they were first
++	 * written, so its bytes are rewrite bytes (the GC's class), not spill bytes.  Counting
++	 * them as spill would double the denominator of write_amp after a write error.  rs is
++	 * WRITING only for a resubmit (spill_resubmit_start), and for its -ENOMEM retry.
++	 */
++	if (nbio >= 0)
++		cpte_gc_note_write(fill, rewrite);
++	if (nbio < 0) {
++		/* Nothing was submitted, so no completion will run. */
++		cpte_file_put(fl->f);
++		fl->f = NULL;
++		if (nbio == -ENOMEM) {
++			spin_lock(&b->lock);
++			b->submit_retry = true;
++			spin_unlock(&b->lock);
++			/*
++			 * The retry is the node tick's, and nothing else arms it for a
++			 * GC buffer or for a buffer submitted by the GC's flush (the tick skips
++			 * an open GC buffer).  Queue it here, whoever submitted.
++			 */
++			queue_delayed_work(cpte_spill_wq, &b->node->tick,
++					   msecs_to_jiffies(CPTE_STAGE_FLUSH_MS));
++			return -ENOMEM;
++		}
++		fl->err = nbio;
++		queue_work(cpte_spill_wq, &fl->work);
++		return 0;
++	}
++	/* Drop the counts of the bios that were not built, and the submitter's. */
++	if (atomic_sub_and_test(CPTE_FILE_SEG_PAGES + 1 - nbio, &fl->left))
++		queue_work(cpte_spill_wq, &fl->work);
++	return 0;
++}
++
++/*
++ * OPEN -> IN_FLIGHT, then the write of its segment (16 pages, the buffer's own
++ * memory: the encrypting write bounces inside cpte_file).  -ENOMEM leaves the
++ * buffer sealed for the tick to submit again; any other error is the segment
++ * BAD, counted by the completion.
++ */
++int cpte_stage_flush(struct cpte_stage *b)
++{
++	int ret = cpte_stage_seal(b);
++
++	if (ret)
++		return ret;
++	return cpte_stage_submit(b);
++}
++
++/*
++ * A kept buffer whose live objects have no room
++ * in any buffer, and zsmalloc cannot take them, is written again, unchanged, to a fresh segment.
++ * The segment is taken as a rescue (cpte_seg_reserve): the objects must leave, so
++ * the store floor is no reason to keep them; the rescue floor still keeps one free segment for the
++ * GC.  A hold unit keeps the segment from going FREE at its completion, when no
++ * object has moved to it yet (cpte_seg_move); spill_resub_done gives it back.  The buffer keeps its
++ * own identity (fc, seg): its readers, and the objects that have not switched, read it through
++ * that.  -ENOSPC: no segment now; the tick tries again.
++ */
++static int spill_resubmit_start(struct cpte_stage *b)
++{
++	struct cpte_fchunk *fc;
++	int seg;
++
++	fc = stage_alloc_seg(&seg, -1, CPTE_SEG_ALLOC_RESCUE);
++	if (!fc)
++		return -ENOSPC;
++	if (WARN_ON_ONCE(!cpte_seg_move(fc, seg, CPTE_SEG_OPEN, CPTE_SEG_IN_FLIGHT))) {
++		/*
++		 * A no-op in practice.  cpte_seg_move checks its @from state, so
++		 * the give-back fails on the same check when the move did.  It is kept so
++		 * that a take and its give-back stay paired (nr_free, cpte_disk_free_segs).
++		 */
++		cpte_seg_move(fc, seg, CPTE_SEG_OPEN, CPTE_SEG_FREE);
++		return -EIO;
++	}
++	/*
++	 * The rest needs no store or rescue to allocate a segment: the segment is taken and
++	 * will be written.  A rescue's resubmit writes a kept buffer again without stage_put, so it
++	 * ends the rest here, as the re-append does through stage_put.  Lock-free, before b->lock.
++	 */
++	cpte_rest_note();
++	set_bit(seg, fc->resub_held);
++	cpte_seg_live_add(fc, seg, CPTE_SEG_UNIT);
++	spin_lock(&b->lock);
++	WRITE_ONCE(b->wfc, fc);
++	b->wseg = seg;
++	WRITE_ONCE(b->rs, CPTE_RS_WRITING);
++	spin_unlock(&b->lock);
++	return cpte_stage_submit(b);
++}
++
++/*
++ * The resubmit's write completed (@err 0) or failed, in the completion worker.  A
++ * good write makes the segment FULL (the hold keeps it), and the tick moves the objects to it.  A
++ * failed write first counts toward the chunk's fence like any write, so the fence is
++ * set before a tick can see the state leave WRITING.  Then, under b->lock, the segment goes BAD
++ * and the state leaves WRITING; only after that is the hold given back.  A BAD segment with live
++ * objects keeps its chunk from detaching (cpte_spill_detach).  The tick is re-armed after the
++ * flush delay, not at once: a dead disk must not be written in a loop.
++ */
++static void spill_resub_done(struct cpte_stage *b, int err)
++{
++	struct cpte_stage_node *node = b->node;
++	struct cpte_fchunk *fc = READ_ONCE(b->wfc);
++	u32 seg = b->wseg;
++
++	/*
++	 * A resubmit is not a drain write, even when the buffer was drain-opened: the
++	 * drain's copies in it were released at its first failure.  So the completion passes
++	 * drained false to the drain's kick and write-failure paths, which do not reset the
++	 * back-off or clear wfail for it.
++	 */
++	if (!err) {
++		atomic_set(&fc->err_streak, 0);
++		spin_lock(&b->lock);
++		cpte_seg_move(fc, seg, CPTE_SEG_IN_FLIGHT, CPTE_SEG_FULL);
++		WRITE_ONCE(b->rs, CPTE_RS_WRITTEN);
++		spin_unlock(&b->lock);
++		atomic_long_inc(&cpte_kept_resubmit);
++		cpte_drain_kick(node, false);
++		mod_delayed_work(cpte_spill_wq, &node->tick, 0);
++		return;
++	}
++	/*
++	 * The error is counted before the state leaves WRITING.  A tick that sees
++	 * rs NONE could otherwise resubmit to this chunk before its third error has fenced it.
++	 * fc is still pinned by the hold here.
++	 */
++	spill_chunk_err(fc);
++	atomic_long_inc(&cpte_spill_write_err);
++	atomic_long_inc(&cpte_kept_resubmit_err);
++	/*
++	 * rs and wfc are cleared under b->lock before the hold's sub, which may let
++	 * the chunk be freed.  The readout reads wfc under that lock, so it never sees a freed
++	 * chunk: b->wfc is set only while the hold is held.
++	 */
++	spin_lock(&b->lock);
++	cpte_seg_move(fc, seg, CPTE_SEG_IN_FLIGHT, CPTE_SEG_BAD);
++	WRITE_ONCE(b->rs, CPTE_RS_NONE);
++	WRITE_ONCE(b->wfc, NULL);
++	spin_unlock(&b->lock);
++	/*
++	 * The chunk is used before the hold's sub.  Once the sub has taken the BAD
++	 * segment's live to 0, a detach may free fc, so fc is not touched after it.
++	 */
++	clear_bit(seg, fc->resub_held);
++	cpte_seg_live_sub(fc, seg, CPTE_SEG_UNIT, NULL);
++	cpte_drain_write_failed(node, false);
++	queue_delayed_work(cpte_spill_wq, &node->tick, msecs_to_jiffies(CPTE_STAGE_FLUSH_MS));
++}
++
++/*
++ * One step of a kept buffer, in the node tick; true when the tick runs again.
++ * Its resubmit state picks the step.  NONE: the re-append of each object (spill_reappend); an
++ * object with no room starts a resubmit.  WRITING: the write is in flight, or its submit is retried
++ * after an -ENOMEM.  WRITTEN: the objects move to the resubmit's segment (spill_walk_kept), and
++ * once they all have, the hold is given back.  The buffer is released when every live object has
++ * left its old location: the writer's reference is dropped, and the buffer is freed at its last
++ * reader.
++ */
++static bool spill_kept_step(struct cpte_stage *b)
++{
++	bool noroom = false;
++
++	switch (READ_ONCE(b->rs)) {
++	case CPTE_RS_WRITING:
++		if (READ_ONCE(b->submit_retry)) {
++			spin_lock(&b->lock);
++			b->submit_retry = false;
++			spin_unlock(&b->lock);
++			cpte_stage_submit(b);
++		}
++		return true;
++	case CPTE_RS_WRITTEN: {
++		struct cpte_fchunk *fc;
++		u32 seg;
++
++		if (!spill_walk_kept(b, true, NULL))
++			return true;
++		/*
++		 * rs and wfc are cleared under b->lock before the hold's sub, which
++		 * may let the chunk be freed (as spill_resub_done).  The sub uses the locals.
++		 */
++		spin_lock(&b->lock);
++		fc = b->wfc;
++		seg = b->wseg;
++		WRITE_ONCE(b->rs, CPTE_RS_NONE);
++		WRITE_ONCE(b->wfc, NULL);
++		spin_unlock(&b->lock);
++		clear_bit(seg, fc->resub_held);
++		cpte_seg_live_sub(fc, seg, CPTE_SEG_UNIT, NULL);
++		break;
++	}
++	default:
++		if (!spill_reappend(b, &noroom)) {
++			if (noroom)
++				spill_resubmit_start(b);
++			return true;
++		}
++		break;
++	}
++	spin_lock(&b->lock);
++	b->kept = false;
++	spin_unlock(&b->lock);
++	if (atomic_dec_and_test(&b->readers))
++		cpte_stage_free(b);
++	return false;
++}
++
++/*
++ * The node's flush timer.  An open buffer too full for a page, or one that has waited
++ * CPTE_STAGE_FLUSH_MS since its first append, is sealed and written; a buffer
++ * whose submit hit -ENOMEM is submitted again.  The timer re-arms while a
++ * buffer is still open and young, or a retry is pending.  An open buffer with
++ * no append yet does not arm it: the first append does.
++ */
++static void cpte_stage_tick(struct work_struct *work)
++{
++	struct cpte_stage_node *n = container_of(to_delayed_work(work),
++						 struct cpte_stage_node, tick);
++	bool again = false;
++	int i;
++
++	for (i = 0; i < CPTE_STAGE_NR; i++) {
++		struct cpte_stage *b = &n->buf[i];
++		bool seal = false, resubmit = false;
++		int ret = 0;
++
++		/* A kept buffer of a failed direct write (spill_kept_step) */
++		if (READ_ONCE(b->kept)) {
++			if (spill_kept_step(b))
++				again = true;
++			continue;
++		}
++
++		/*
++		 * A chunk with no file is one the KUnit tests make: they seal and
++		 * complete their own buffers, so the tick leaves them alone.  Its
++		 * buffers would fail to write (no file), and stay bound.
++		 */
++		spin_lock(&b->lock);
++		/*
++		 * A GC buffer is sealed and written by its pass (cpte_gc.c), never by the
++		 * age or the fill of the tick; only the -ENOMEM retry below submits it here.
++		 */
++		if (b->state == CPTE_STAGE_OPEN && b->first_append && b->fc->file && !b->gc) {
++			/*
++			 * Full for a store (no room for a page), not only at the last byte:
++			 * raw objects never fill the buffer exactly.  The scan's buffer too: a scan
++			 * whose buffer the tick sealed sees -EINVAL at its next append and no
++			 * ownership after its walk (scan_owns), and treats the
++			 * buffer as a full one that is flushed (spill_scan_scope).
++			 */
++			if (cpte_buf_too_full(b)) {
++				seal = true;
++				atomic_long_inc(&cpte_spill_flush_full);
++			} else if (time_after_eq(jiffies, b->first_append +
++							msecs_to_jiffies(CPTE_STAGE_FLUSH_MS))) {
++				seal = true;
++				atomic_long_inc(&cpte_spill_flush_tick);
++			} else {
++				again = true;
++			}
++		} else if (b->state == CPTE_STAGE_IN_FLIGHT && b->submit_retry) {
++			b->submit_retry = false;
++			resubmit = true;
++		}
++		spin_unlock(&b->lock);
++
++		if (seal)
++			ret = cpte_stage_flush(b);
++		else if (resubmit)
++			ret = cpte_stage_submit(b);
++		if (ret == -ENOMEM)
++			again = true;
++	}
++	if (again)
++		queue_delayed_work(cpte_spill_wq, &n->tick,
++				   msecs_to_jiffies(CPTE_STAGE_FLUSH_MS));
++}
++
++/* The fault's failure counters, bumped by cpte.c's DISK fault. */
++void cpte_spill_note_reread(void)
++{
++	atomic_long_inc(&cpte_spill_reread);
++}
++
++void cpte_spill_note_read_err(void)
++{
++	atomic_long_inc(&cpte_spill_read_err);
++}
++
++void cpte_spill_note_err_cleared(void)
++{
++	atomic_long_inc(&cpte_spill_err_cleared);
++}
++
++/*
++ * The bytes of a DISK object, for the fault: the payload,
++ * which is the RAM object's [hdr][dlen] bytes, copied into @buf (the acomp buffer:
++ * PAGE_SIZE + CPTE_OBJ_HDR_BYTES + 2, since the in-band header is copied in with
++ * the payload and stripped after its check).  A staging buffer serves an object
++ * whose segment is still in flight (its reader reference, cpte_stage_lookup_read).
++ * Otherwise the segment is read from the device into @pg (@nr_pg pages, from the
++ * caller: allocated before the acomp context is taken, since a reclaim it could
++ * start would store through that same context), then the in-band header is checked
++ * against the cid.  Sleeps on the device read, so the caller may hold a mutex but
++ * no spinlock.  Returns the payload length, -ENOMEM (no bio), or -EIO.
++ */
++int cpte_disk_read(u32 cid, unsigned long w0, u8 *buf, struct page **pg,
++		   unsigned int nr_pg)
++{
++	struct cpte_disk_loc loc;
++
++	/* A word with the spare bits set is not ours; refuse it before any IO. */
++	if (!cpte_disk_word_ok(w0))
++		return -EIO;
++	loc = cpte_disk_decode(w0);
++	unsigned int total = CPTE_OBJ_HDR_BYTES + loc.clen;
++	unsigned int off = loc.offset & (PAGE_SIZE - 1);
++	unsigned int done, i, nr;
++	struct cpte_file *f;
++	unsigned long first;
++	int ret;
++
++	/*
++	 * No object is longer than PAGE_SIZE + 2 (a compressed page), and a raw one is a
++	 * page.  A longer clen is a corrupt word: the copy below would run past @buf
++	 * before the header check could refuse it.  Reported, never read past.
++	 */
++	if (loc.clen > PAGE_SIZE + 2 || (loc.raw && loc.clen != PAGE_SIZE)) {
++		atomic_long_inc(&cpte_spill_read_badlen);
++		pr_err_ratelimited("cpte: DISK word of cid %u has clen %u raw %d, refused\n",
++				   cid, loc.clen, loc.raw);
++		return -EIO;
++	}
++
++	ret = cpte_stage_lookup_read(cid, w0, buf);
++	if (ret != -EAGAIN) {
++		if (ret)
++			return -EIO;
++		atomic_long_inc(&cpte_spill_read_staging);
++		return loc.clen;
++	}
++
++	/*
++	 * The object lies within its segment and spans at most three pages: a raw
++	 * object is 8 + PAGE bytes, and a page-aligned start is not guaranteed.  The
++	 * clen check above keeps every accepted object within three, so here
++	 * cpte_disk_pages() is the exact span (its clamp never acts).
++	 */
++	if (loc.offset + total > CPTE_STAGE_BYTES || total > 3 * PAGE_SIZE)
++		return -EIO;
++	first = loc.offset >> PAGE_SHIFT;
++	nr = cpte_disk_pages(loc);
++	/*
++	 * The caller sized @pg by the same span.  Fewer pages is the
++	 * caller's bug: reported and refused before any IO, never read short.
++	 */
++	if (nr > nr_pg) {
++		atomic_long_inc(&cpte_spill_read_short_pg);
++		pr_err_ratelimited("cpte: DISK object of cid %u at offset %u clen %u spans %u pages, %u given\n",
++				   cid, loc.offset, loc.clen, nr, nr_pg);
++		return -EIO;
++	}
++	f = cpte_file_get(loc.fchunk);
++	if (!f)
++		return -EIO;
++	ret = cpte_file_read(f, loc.segment, first << PAGE_SHIFT, nr << PAGE_SHIFT,
++			     pg, nr);
++	if (ret) {
++		/*
++		 * -EIO from cpte_file_read() is the device's (the bio, or the
++		 * decrypt of what it read; -EINVAL is a location out of the chunk), counted
++		 * here.  No bio is no memory: -ENOMEM, which latches nothing.
++		 */
++		if (ret == -EIO)
++			atomic_long_inc(&cpte_spill_read_ioerr);
++		if (ret != -ENOMEM)
++			ret = -EIO;
++		goto out;
++	}
++	/* The object's bytes: from the first page at its in-page offset, then across. */
++	for (i = 0, done = 0; i < nr; i++) {
++		unsigned int from = i ? 0 : off;
++		unsigned int n = min_t(unsigned int, PAGE_SIZE - from, total - done);
++
++		memcpy(buf + done, page_address(pg[i]) + from, n);
++		done += n;
++	}
++	ret = cpte_obj_hdr_check(buf, cid, loc.clen, loc.raw, buf + CPTE_OBJ_HDR_BYTES);
++	if (ret) {
++		ret = -EIO;
++		goto out;
++	}
++	memmove(buf, buf + CPTE_OBJ_HDR_BYTES, loc.clen);
++	atomic_long_inc(&cpte_spill_read_disk);
++	ret = loc.clen;
++out:
++	cpte_file_put(f);
++	return ret;
++}
++
++/*
++ * Frees a DISK object: the segment's live drops by the
++ * object's bytes, and no IO is done.  The chunk is found from the word's fchunk
++ * without a reference: the entry's segment holds live until this
++ * call, so detach cannot have freed the chunk before it.  A segment that reaches
++ * live 0 while FULL becomes FREE (cpte_seg_live_sub), and from that cmpxchg on
++ * a detach may free the chunk: it stays valid through the rest of live_sub
++ * because live_sub runs in one RCU read-side section, which the detach's
++ * synchronize_rcu() waits for.  The chunk is not touched after live_sub.
++ */
++void cpte_disk_free(struct ctab_chunk_hdr *hdr, u32 cid, struct ctab_entry *e,
++		    unsigned long w0)
++{
++	struct cpte_disk_loc loc = cpte_disk_decode(w0);
++	struct cpte_fchunk *fc = cpte_fchunk_lookup(loc.fchunk);
++
++	/*
++	 * The DISK count is released even when the chunk is gone.  Returning first left
++	 * the entry counted, a permanent leak.
++	 */
++	if (WARN_ON_ONCE(!fc)) {
++		ctab_disk_del(hdr, CPTE_OBJ_HDR_BYTES + loc.clen);
++		return;
++	}
++	cpte_seg_live_sub(fc, loc.segment, CPTE_OBJ_HDR_BYTES + loc.clen, e);
++	ctab_disk_del(hdr, CPTE_OBJ_HDR_BYTES + loc.clen);
++}
++
++/*
++ * Undoes a direct append whose store aborted before its publish (the shmem
++ * store after cpte_stage_ram): the object's bytes leave the segment's live count as in
+  * cpte_disk_free(), but no DISK entry was listed, so there is no ctab_disk_del().  The
+  * chunk is found as there: the segment holds live until this call.
+  */
+@@ -1064,3 +3692,23 @@ void cpte_disk_unappend(u32 cid, struct ctab_entry *e, unsigned long w0)
+ 		return;
+ 	cpte_seg_live_sub(fc, loc.segment, CPTE_OBJ_HDR_BYTES + loc.clen, e);
+ }
++
++/*
++ * Detach, first half.  -EBUSY when a buffer is bound to the chunk,
++ * or a segment holds data (a BAD one with live objects too): only an empty chunk
++ * may go.  The decision is made with the chunk still registered, so a
++ * free of one of its objects always finds it; the chunk is unregistered last, on
++ * success only, and nothing is undone on the busy paths.  The segment check and
++ * the detaching flag are set under the chunk lock together, so no allocation can
++ * slip in between.  On 0, *@fcp is the chunk, still allocated: the caller frees it
++ * with cpte_fchunk_free() only after the IO references have drained.  cpte_file_detach
++ * calls this and erases the file under cpte_file_lock, then drops the lock before it
++ * waits for an RCU grace period (no lockless cpte_file_get() can still find the file)
++ * and for the file's drained completion, and only then frees the chunk.  The chunk is
++ * already unregistered (cpte_fchunks_lock), so the free needs no registry lock.
++ *
++ * A DISK entry pins its chunk.  Its segment is not FREE or BAD while
++ * the entry exists (it holds live), so this refuses; a holder of a DISK word may
++ * look the chunk up without a reference.  The file IO still takes
++ * cpte_file_get().
++ */
+diff --git a/mm/internal.h b/mm/internal.h
+index 3b51d410a..c7eda8404 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -335,9 +335,15 @@ enum cpte_store_result {
+ #ifdef CONFIG_CPTE
+ void cpte_attempted_mark(struct folio *folio);
+ void cpte_attempted_drop(struct folio *folio);
++bool cpte_rprime_pass(int nid);
+ #else
+ static inline void cpte_attempted_mark(struct folio *folio) { }
+ static inline void cpte_attempted_drop(struct folio *folio) { }
++
++static inline bool cpte_rprime_pass(int nid)
++{
++	return false;
++}
+ #endif
+ 
+ /*
+@@ -702,6 +708,7 @@ static inline int swap_pte_batch(pte_t *start_ptep, int max_nr, pte_t pte)
+ 
+ void __acct_reclaim_writeback(pg_data_t *pgdat, struct folio *folio,
+ 						int nr_throttled);
++bool reclaim_throttle_wake_writeback(pg_data_t *pgdat);
+ static inline void acct_reclaim_writeback(struct folio *folio)
+ {
+ 	pg_data_t *pgdat = folio_pgdat(folio);
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index fa096db86..4ace72298 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -668,6 +668,22 @@ void reclaim_throttle(pg_data_t *pgdat, enum vmscan_throttle_state reason)
+ 				reason);
+ }
+ 
++/*
++ * Wake the tasks throttled on writeback of @pgdat now, because what they
++ * wait for has ended: a cpte store buffer became free, and one free buffer
++ * ends the BUSY refusals that throttled them (throttle_tier_busy()).
++ * __acct_reclaim_writeback()'s page-count rule cannot fire for that, as a
++ * node has at most a few buffers' pages in flight.  Returns true if a task
++ * was throttled.  The check is cheap; the waitqueue lock is taken only then.
++ */
++bool reclaim_throttle_wake_writeback(pg_data_t *pgdat)
++{
++	if (!atomic_read(&pgdat->nr_writeback_throttled))
++		return false;
++	wake_up(&pgdat->reclaim_wait[VMSCAN_THROTTLE_WRITEBACK]);
++	return true;
++}
++
+ /*
+  * Account for folios written if tasks are throttled waiting on dirty
+  * folios to clean. If enough folios have been cleaned since throttling
+@@ -6698,6 +6714,93 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
+ 	} while ((memcg = mem_cgroup_iter(target_memcg, memcg, partial)));
+ }
+ 
++/* A shrink_node() pass starts with no cpte BUSY refusal and no GROWING refusal counted. */
++static void tier_busy_reset(void)
++{
++	if (current->reclaim_state) {
++		current->reclaim_state->nr_tier_busy = 0;
++		current->reclaim_state->nr_tier_busy_mover = 0;
++		current->reclaim_state->nr_tier_rprime = 0;
++	}
++}
++
++/*
++ * While the disk tier grows (disk state GROWING), a reclaimer's stores are
++ * refused at FLOOR or NOCHUNK and its marked folios are skipped until the attach; with no wait it
++ * rescans to may_oom in a few milliseconds.  So a pass whose BUSY refusals (@busy, as the BUSY
++ * throttle counts them) plus its GROWING refusals (reclaim_state->nr_tier_rprime) exceed
++ * the pages it reclaimed,
++ *
++ *   busy + nr_tier_rprime > reclaimed,
++ *
++ * sleeps as the BUSY throttle does, while the tier is still busy for the sleep and the task is not
++ * exempt (cpte_rprime_pass).  The attach wakes it (cpte_rprime_wake); otherwise HZ/10 ends it.
++ * The caller (throttle_tier_busy) has checked that current->reclaim_state is set.
++ *
++ * Bound: at most one such sleep, HZ/10, per reclaim call (sc->cpte_rprime_slept).  An
++ * allocation that makes no progress reaches may_oom after MAX_RECLAIM_RETRIES calls
++ * (should_reclaim_retry; a memcg charge after try_charge's nr_retries), and there the request, a
++ * party at the brink, marks the grow's brink (the grow hold, cpte_oom_grow_hold; for a memcg
++ * charge, the force, cpte_memcg_force).  The brink is the jiffies read by the grow's first
++ * party (the evaluation that sets the predicate's latch, mm/cpte_file.c); T_grow counts from
++ * there.  From then the throttle ends with GROWING:
++ * at the attach, or at brink + T_grow, when the state reads EXPIRED.  Before any party marks the
++ * brink, GROWING, and the throttle with it, lasts until the attach, and allocations that make
++ * progress may call reclaim again, each call with its own sleep.  Example: T_grow 90 s and the
++ * brink marked at t = 10 s: the sleeps stop by t = 100 s.  It sleeps with no cpte lock held
++ * (shrink_node() holds none here), and the count is a word of the task's own reclaim_state: no
++ * new lock, no L-rule.
++ */
++static void throttle_rprime(pg_data_t *pgdat, struct scan_control *sc, unsigned long busy,
++			    unsigned long reclaimed)
++{
++	unsigned long rprime = current->reclaim_state->nr_tier_rprime;
++
++	if (sc->cpte_rprime_slept || busy + rprime <= reclaimed)
++		return;
++	if (!(sc->gfp_mask & __GFP_IO) || !current_may_throttle() || sc->hibernation_mode)
++		return;
++	if (!cpte_rprime_pass(pgdat->node_id))
++		return;
++	sc->cpte_rprime_slept = 1;
++	reclaim_throttle(pgdat, VMSCAN_THROTTLE_WRITEBACK);
++}
++
++/*
++ * The cpte disk tier's store buffers are written by its own workers, so a
++ * reclaimer whose stores it refuses never waits on the device the way a swap
++ * bio submitter waits for a tag: it rescans and is refused again.  When this
++ * pass's BUSY refusals (no store buffer of the node FREE or OPEN with room;
++ * the mover's share capped at SWAP_CLUSTER_MAX) exceed the pages it
++ * reclaimed, and the tier is still BUSY, wait as for writeback.  A store
++ * buffer that becomes free wakes the wait (reclaim_throttle_wake_writeback());
++ * otherwise HZ/10 ends it.  kthreads other than kswapd are turned away by
++ * reclaim_throttle() itself.  A pass the BUSY rule does not throttle
++ * is throttle_rprime()'s to judge.
++ */
++static void throttle_tier_busy(pg_data_t *pgdat, struct scan_control *sc,
++			       unsigned long reclaimed)
++{
++	struct reclaim_state *rs = current->reclaim_state;
++	unsigned long busy;
++
++	if (!rs)
++		return;
++	/*
++	 * The mover's refusals count, but at most one direct reclaim pass's
++	 * target: shrink_slab() asks it once per memcg visited in a pass (MGLRU
++	 * may revisit one), each time for up to a scan batch, so uncapped they
++	 * would outweigh a pass that met its target.
++	 */
++	busy = rs->nr_tier_busy + min(rs->nr_tier_busy_mover, SWAP_CLUSTER_MAX);
++	if (busy > reclaimed && (sc->gfp_mask & __GFP_IO) && current_may_throttle() &&
++	    !sc->hibernation_mode && cpte_tier_busy_now(pgdat->node_id)) {
++		reclaim_throttle(pgdat, VMSCAN_THROTTLE_WRITEBACK);
++		return;
++	}
++	throttle_rprime(pgdat, sc, busy, reclaimed);
++}
++
+ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
+ {
+ 	unsigned long nr_reclaimed, nr_scanned, nr_node_reclaimed;
+@@ -6706,7 +6809,10 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
+ 
+ 	if ((lru_gen_enabled() || lru_gen_switching()) && root_reclaim(sc)) {
+ 		memset(&sc->nr, 0, sizeof(sc->nr));
++		tier_busy_reset();
++		nr_reclaimed = sc->nr_reclaimed;
+ 		lru_gen_shrink_node(pgdat, sc);
++		throttle_tier_busy(pgdat, sc, sc->nr_reclaimed - nr_reclaimed);
+ 
+ 		if (!lru_gen_switching())
+ 			return;
+@@ -6717,6 +6823,7 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
+ 
+ again:
+ 	memset(&sc->nr, 0, sizeof(sc->nr));
++	tier_busy_reset();
+ 
+ 	nr_reclaimed = sc->nr_reclaimed;
+ 	nr_scanned = sc->nr_scanned;
+@@ -6796,6 +6903,8 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
+ 	     test_bit(LRUVEC_NODE_CONGESTED, &target_lruvec->flags)))
+ 		reclaim_throttle(pgdat, VMSCAN_THROTTLE_CONGESTED);
+ 
++	throttle_tier_busy(pgdat, sc, nr_node_reclaimed);
++
+ 	if (should_continue_reclaim(pgdat, nr_node_reclaimed, sc))
+ 		goto again;
+ 
+-- 
+2.98.0
+

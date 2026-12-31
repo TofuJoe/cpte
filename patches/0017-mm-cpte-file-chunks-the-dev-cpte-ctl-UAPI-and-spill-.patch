@@ -1,0 +1,2843 @@
+From 51e8eca604b6508fac94dd65ec52a11a2f0bce23 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:20 +0000
+Subject: [PATCH 17/29] mm/cpte: file chunks, the /dev/cpte-ctl UAPI and spill
+ sizing
+
+Give the disk tier its backing store.  The kernel decides when the tier
+needs a chunk and when one can go; a privileged userspace provisioner
+creates, attaches, detaches and deletes the files.  This patch adds the
+file chunks, the control device the provisioner talks to, and the
+once-a-second sizing tick that asks it for chunks.
+
+A chunk is a regular file attached as a swap file is, but not entered in
+swap_info[] or /proc/swaps.  Its extents are mapped once at attach,
+through ->swap_activate or the generic bmap walk, as swapon maps a swap
+file, and S_SWAPFILE is set, so the segment IO goes straight to the
+device with no filesystem code on that path.  swapfile.c gains
+swap_extent_sector(), and destroy_swap_extents() loses its static, for
+that.  The file must be at least 1 MiB, a multiple of 64 KiB and fully
+mapped by its extents.  Swap files, fscrypt-encrypted files, files on a
+filesystem that does its own swap IO and an attach past the spill limit
+are refused.  An attach can ask for the chunk to be encrypted with
+AES-256-XTS.  There is one random key, made at the first such attach of
+the boot and kept only in the cipher for the rest of the boot.  The
+tweak is the chunk id and the page index, and chunk ids are reused after
+a detach, so a file attached later under the same id is encrypted under
+the same key and tweaks.  The write path uses a synchronous cipher and
+a bounce pool, since it runs from reclaim.  A detach fails
+with -EBUSY while the chunk holds live objects or a staging buffer is
+bound to it, and otherwise waits for an RCU grace period and the last IO
+reference before it tears the extents down, as swapoff does.  The
+kernel never detaches a chunk by itself.  No segment write or discard
+is submitted while storage is suspended; one that is gets counted and
+warned about once.  Freed segments are discarded, one request per
+segment when its sectors are contiguous, otherwise one per page.  A
+read of a segment's pages takes one bio for each run of pages that lie
+back to back on the device, up to BIO_MAX_VECS pages, and fails as a
+whole with -EIO at the first run that fails; on an encrypted chunk
+each page is decrypted on its own, under its own tweak.
+
+The new UAPI header include/uapi/linux/cpte.h defines the ioctls of
+/dev/cpte-ctl (mode 0600, every ioctl needs CAP_SYS_ADMIN):
+CPTE_PROV_HOLD registers the provisioner's file, whose release tells the
+kernel the provisioner is gone; CPTE_ATTACH_CHUNK and CPTE_DETACH_CHUNK;
+CPTE_FS_ROOM reports the filesystem's free space above the
+provisioner's floor; CPTE_FS_LOW asks for an empty chunk back at once;
+CPTE_WANT_GROW asks for a grow of the given size.  The provisioner waits
+on spill/want with poll() and answers "grow <bytes>" with an attach and
+"shrink <id>" with a detach.  The sysfs files under
+/sys/kernel/mm/cpte/spill/ show the chunks and the sizing state, and
+the RAM that the DISK objects' table entries hold (meta_used_bytes).
+spill/max_bytes sets the byte limit of the spill file.
+
+The ioctl magic 0xC7, with the numbers 1 to 6, is listed in
+Documentation/userspace-api/ioctl/ioctl-number.rst.
+
+The sizing tick asks for a grow of one 256 MiB chunk (less near the
+limit) while the free segments are below the headroom and the RAM
+tier holds any compressed data.  The headroom is at least two chunks'
+worth, more when the measured fill rate times the measured grow latency
+asks for it.  It asks for a chunk back after 600 seconds with no segment
+in use, the highest id first, if the free segments left keep the
+headroom, and at once after CPTE_FS_LOW.  A chunk is empty when each
+segment is free or is a failed segment with no live object, and a
+failed segment with live objects keeps its chunk.  A fenced chunk (three
+failed writes) is shrunk and given back like any other once it is
+empty, its bad segments included.
+
+spill/max_bytes is 0 by default, which means no limit.  It takes a
+decimal byte count with an optional suffix K, M, G, T, P or E (either
+case, powers of 1024) and an optional trailing newline: "32G", "32g",
+"32768M" and "34359738368" are the same limit.  It reads back in
+bytes.  Input that is not that form (no digit, a leading zero, hex,
+trailing junk, 32 bytes or more without the newline) fails with
+-EINVAL, and a value past 2^64 - 1 fails with -ERANGE; either leaves
+the limit unchanged.  The ceiling of the spill file is the least of
+max_bytes (when it is not 0), the attached size plus the provisioner's
+last room report while that report is fresh (15 seconds), and 16 TiB;
+spill/ceiling_bytes shows it.  A max_bytes below the attached size only
+stops growth and refuses an attach: it detaches nothing.  The setter
+and getter are cpte_size_max_set() and cpte_size_max_get().
+
+With CONFIG_CPTE=n, the changes that build are in swapfile.c:
+swap_extent_sector() has no caller, and destroy_swap_extents() is the
+same function without its static.
+
+The interface and the sizing rules are documented in
+Documentation/admin-guide/mm/cpte.rst ("Disk tier": "Chunks and the
+provisioner", "Sizing"), added later in this series.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ .../userspace-api/ioctl/ioctl-number.rst      |    1 +
+ include/uapi/linux/cpte.h                     |   51 +
+ mm/Makefile                                   |    2 +
+ mm/cpte_file.c                                | 1487 +++++++++++++++++
+ mm/cpte_file.h                                |   49 +
+ mm/cpte_internal.h                            |  120 ++
+ mm/cpte_size.c                                |  714 ++++++++
+ mm/cpte_spill.c                               |  113 ++
+ mm/internal.h                                 |    6 +
+ mm/swapfile.c                                 |   17 +-
+ 10 files changed, 2558 insertions(+), 2 deletions(-)
+ create mode 100644 include/uapi/linux/cpte.h
+ create mode 100644 mm/cpte_file.c
+ create mode 100644 mm/cpte_size.c
+
+diff --git a/Documentation/userspace-api/ioctl/ioctl-number.rst b/Documentation/userspace-api/ioctl/ioctl-number.rst
+index dbe462040..1737ed330 100644
+--- a/Documentation/userspace-api/ioctl/ioctl-number.rst
++++ b/Documentation/userspace-api/ioctl/ioctl-number.rst
+@@ -388,6 +388,7 @@ Code  Seq#    Include File                                             Comments
+ 0xBA  00-0F  uapi/linux/liveupdate.h                                   Pasha Tatashin
+                                                                        <mailto:pasha.tatashin@soleen.com>
+ 0xC0  00-0F  linux/usb/iowarrior.h
++0xC7  01-06  uapi/linux/cpte.h                                         compressed-page PTE entries (cpte): /dev/cpte-ctl
+ 0xCA  00-0F  uapi/misc/cxl.h                                           Dead since 6.15
+ 0xCA  10-2F  uapi/misc/ocxl.h
+ 0xCA  80-BF  uapi/scsi/cxlflash_ioctl.h                                Dead since 6.15
+diff --git a/include/uapi/linux/cpte.h b/include/uapi/linux/cpte.h
+new file mode 100644
+index 000000000..b21802669
+--- /dev/null
++++ b/include/uapi/linux/cpte.h
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * cpte spill tier: file chunks.  The control device is
++ * /dev/cpte-ctl; every ioctl needs CAP_SYS_ADMIN.
++ */
++#ifndef _UAPI_LINUX_CPTE_H
++#define _UAPI_LINUX_CPTE_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define CPTE_IOC_MAGIC		0xC7
++
++/* A chunk's file is attached as a swap file that is not in swap_info[]. */
++struct cpte_attach {
++	__s32 fd;		/* open regular file, O_RDWR, size a multiple of 64 KiB */
++	/* CPTE_ATTACH_ENCRYPT (bit 0): encrypt the chunk (AES-256-XTS, one random key per boot) */
++	__u32 flags;
++	__u32 id;		/* out: the file chunk id, 0..65535 */
++	__u32 pad;		/* must be 0 */
++	__u64 nr_segments;	/* out: usable 64 KiB segments (page 0 is a header page) */
++};
++
++struct cpte_detach {
++	__u32 id;
++	__u32 flags;		/* 0 */
++};
++
++#define CPTE_ATTACH_ENCRYPT	(1U << 0)
++
++#define CPTE_ATTACH_CHUNK	_IOWR(CPTE_IOC_MAGIC, 1, struct cpte_attach)
++#define CPTE_DETACH_CHUNK	_IOW(CPTE_IOC_MAGIC, 2, struct cpte_detach)
++#define CPTE_WANT_GROW		_IOW(CPTE_IOC_MAGIC, 3, __u64)	/* bytes */
++/*
++ * The provisioner: the fs is under its floor.  The kernel gives an empty chunk back
++ * at once, if there is one.
++ */
++#define CPTE_FS_LOW		_IO(CPTE_IOC_MAGIC, 4)
++/*
++ * The provisioner's room: the filesystem's free space minus the floor, in
++ * bytes, 0 if below the floor.  Sent at start, after every attach or detach, and before a refusal.
++ * It is the ceiling's filesystem term: the ceiling is min(max_bytes, attached + room, 16 TiB).
++ */
++#define CPTE_FS_ROOM		_IOW(CPTE_IOC_MAGIC, 5, __u64)	/* bytes */
++/*
++ * The provisioner registers the ctl fd it keeps open for its whole run.  A memcg charge
++ * waits for a pending grow only while that fd is open; its release says the provisioner is gone.
++ */
++#define CPTE_PROV_HOLD		_IO(CPTE_IOC_MAGIC, 6)
++
++#endif /* _UAPI_LINUX_CPTE_H */
+diff --git a/mm/Makefile b/mm/Makefile
+index 7e1e71f73..bf7023a6e 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -124,6 +124,8 @@ obj-$(CONFIG_CPTE)	+= cpte_ctab.o
+ obj-$(CONFIG_CPTE)	+= cpte.o
+ obj-$(CONFIG_CPTE)	+= cpte_spill.o
+ obj-$(CONFIG_CPTE)	+= cpte_shmem.o
++obj-$(CONFIG_CPTE_FILE)	+= cpte_file.o
++obj-$(CONFIG_CPTE_FILE)	+= cpte_size.o
+ obj-$(CONFIG_GENERIC_EARLY_IOREMAP) += early_ioremap.o
+ obj-$(CONFIG_CMA)	+= cma.o
+ obj-$(CONFIG_NUMA) += numa.o
+diff --git a/mm/cpte_file.c b/mm/cpte_file.c
+new file mode 100644
+index 000000000..a9cf42121
+--- /dev/null
++++ b/mm/cpte_file.c
+@@ -0,0 +1,1487 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * cpte spill tier: file chunks.
++ *
++ * A chunk is a regular file attached as a swap file that is not in swap_info[]:
++ * its extents are mapped once, through ->swap_activate (or the generic bmap
++ * walk when the filesystem has none), exactly as swapon maps a swap file
++ * (setup_swap_extents() in swapfile.c).  The segment IO then goes straight to
++ * the device; no filesystem code runs on that path.  Page 0 of a chunk is a
++ * header page that no segment uses.
++ *
++ * Lock order: cpte_file_lock (the registry) before inode_lock() of a chunk.
++ * Nothing takes them the other way round.
++ */
++#include <crypto/skcipher.h>
++#include <linux/bio.h>
++#include <linux/blkdev.h>
++#include <linux/capability.h>
++#include <linux/cpte.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/random.h>
++#include <linux/rcupdate.h>
++#include <linux/seq_file.h>
++#include <linux/suspend.h>
++#include <linux/dcache.h>
++#include <linux/fs.h>
++#include <linux/freezer.h>
++#include <linux/ioprio.h>
++#include <linux/kthread.h>
++#include <linux/file.h>
++#include <linux/memcontrol.h>
++#include <linux/mempool.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/scatterlist.h>
++#include <linux/sched/mm.h>
++#include <linux/mutex.h>
++#include <linux/psi.h>
++#include <linux/resume_user_mode.h>
++#include <linux/slab.h>
++#include <linux/swap.h>
++#include <linux/sysfs.h>
++#include <linux/uaccess.h>
++#include <linux/unaligned.h>
++#include <uapi/linux/cpte.h>
++#include "cpte_file.h"
++#include "cpte_internal.h"
++#include "internal.h"
++
++#define CPTE_FILE_SEG_BYTES	(CPTE_FILE_SEG_PAGES * PAGE_SIZE)
++
++/* Bios for segment IO: a private pool, so the IO path needs no other allocator. */
++static struct bio_set cpte_file_bio_set;
++
++/*
++ * The registry: the attached chunks, by id.  A chunk holds one reference while
++ * it is attached; cpte_file_get() adds one.  Detach needs the registry's only
++ * reference, so no IO can be in flight when the extents go.
++ *
++ * Only the control device, the sizing tick and the sysfs and debugfs files take
++ * cpte_file_lock.  The spill (shrinker, drain, segment IO, faults) finds a file with
++ * the lockless cpte_file_get(), so an attach may reclaim while it holds the lock, and
++ * the spill goes on during an attach.
++ */
++static DEFINE_MUTEX(cpte_file_lock);
++
++/*
++ * The registry, by file chunk id: an xarray, so it costs what is
++ * attached.  The ids are allocated here (xa_alloc, 0..65535), and the chunk's
++ * fchunk is registered under the same id (cpte_spill.c).  Attach reserves the id
++ * with XA_ZERO_ENTRY (which reads as NULL), publishes the file with xa_store()
++ * once the spill tier knows it, and detach erases it under cpte_file_lock.
++ * cpte_file_get() reads the entry under rcu_read_lock() and takes its reference
++ * with refcount_inc_not_zero(), and never takes cpte_file_lock (the fault
++ * path holds the acomp context mutex when it calls it).  A get that read the old
++ * entry either got its reference before the registry's drop or fails, and the RCU
++ * grace period in cpte_file_detach means nothing still reads the struct when it is
++ * freed (detach before free, with a grace period between unpublish and
++ * free).
++ */
++static DEFINE_XARRAY_ALLOC(cpte_files);
++
++/* The entry under cpte_file_lock; a reserved id reads as NULL (XA_ZERO_ENTRY). */
++static struct cpte_file *cpte_files_at(u32 id)
++{
++	struct cpte_file *f = xa_load(&cpte_files, id);
++
++	return xa_is_zero(f) ? NULL : f;
++}
++
++
++/*
++ * The want: bytes the kernel asks the provisioner to attach (CPTE_WANT_GROW),
++ * drawn down by each attach.  Reported as "grow N" or "idle" in
++ * /sys/kernel/mm/cpte/spill/want, which is pollable (sysfs_notify) on a change.
++ * The kernel never shrinks on its own in this step.  Guarded by cpte_file_lock; written with
++ * WRITE_ONCE for the lock-free reader cpte_file_grow_pending().
++ */
++static u64 cpte_want_pending;
++/* A shrink the tick named (-1: none), and whether pending came from the tick. */
++static int cpte_want_shrink = -1;
++static bool cpte_want_auto;
++static struct kobject *cpte_spill_kobj;
++
++/*
++ * The most a single grow may ask for: 16 TiB, the chunk-id encoding limit (65536 chunks of
++ * 256 MiB).
++ */
++#define CPTE_WANT_MAX_BYTES	CPTE_SPILL_ENC_MAX_BYTES
++
++/*
++ * Encryption: one XTS key per boot, made at the first encrypting attach
++ * and never exported or logged.  The tfm and the bounce pool are made then and
++ * live until reboot; each encrypting chunk keeps the pointers it attached with.
++ * Both are guarded by cpte_file_lock.
++ */
++#define CPTE_FILE_KEY_BYTES	64	/* AES-256 XTS: two 256-bit keys */
++#define CPTE_FILE_BOUNCE_SEGS	4	/* encrypting segment writes in flight */
++static struct crypto_sync_skcipher *cpte_file_tfm;
++static mempool_t *cpte_file_bounce;
++
++static void cpte_want_changed(void)
++{
++	if (cpte_spill_kobj)
++		sysfs_notify(cpte_spill_kobj, NULL, "want");
++}
++
++/*
++ * The state of a pending grow.  A memcg charge that had spent its retries once waited for it
++ * before the OOM kill; the return-to-user wait and the grow hold replaced that wait.
++ * grow_start is when the want went from 0 to non-zero (the grow's identity; its window runs from
++ * its brink, cpte_grow_left_key),
++ * so every party of one grow shares one deadline; prov_alive and prov_tgid are the provisioner's
++ * ctl registration (CPTE_PROV_HOLD); and attach_seq counts the attaches the return-to-user waits
++ * wait for.  The debugfs knobs are cpte/grow_wait_ms (T_grow, 30 s) and cpte/grow_wait_off (1: no
++ * grow counts as coming.  cpte_grow_base() is false, and the disk state's can_grow
++ * reads 0, so FLOOR or NOCHUNK with a room report reads AT_LIMIT, which holds no kill and makes no
++ * throttle_rprime() wait, and cap OK reads ROOM: the state and the hold agree while it is on), and
++ * cpte/grow_wait_nostore_off (1 turns off cpte_grow_nostore's
++ * swap-room-0 test).
++ */
++#define CPTE_GROW_WAIT_MS_DEFAULT	30000
++static u32 cpte_grow_wait_ms = CPTE_GROW_WAIT_MS_DEFAULT;
++static u32 cpte_grow_wait_off;
++static u32 cpte_grow_wait_nostore_off;
++static unsigned long cpte_grow_start;		/* jiffies; written under cpte_file_lock */
++static atomic_t cpte_attach_seq = ATOMIC_INIT(0);
++static atomic_t cpte_prov_alive = ATOMIC_INIT(0);
++static atomic_t cpte_prov_tgid = ATOMIC_INIT(0);
++static struct file *cpte_prov_file;		/* the registered ctl fd; under cpte_file_lock */
++
++/*
++ * The grow-latency histogram.  One count per successful attach that drew down a
++ * pending want, in the bucket of (attach time - the grow's start) (cpte_grow_lat_bucket); an
++ * attach with no pending want (a manual or the initial attach) counts in grow_lat_unasked only.
++ */
++static atomic_long_t cpte_grow_lat[CPTE_GROW_LAT_BUCKETS];
++static atomic_long_t cpte_grow_lat_unasked;
++
++/*
++ * The registered thread (cpte_prov_hold), with a task_struct reference.  Written with WRITE_ONCE
++ * under cpte_file_lock by the registration and the holder's release; cpte_gr reads it with
++ * READ_ONCE and no lock and only compares it with current: it is never dereferenced outside
++ * cpte_file_lock.  The reference (get_task_struct at the registration, put_task_struct after the
++ * release's unlock) keeps the task_struct from being freed and reused while it is recorded, so
++ * no new task can compare equal to it.  A registered thread that exits while its process keeps
++ * the fd leaves GR to no one (current never equals a dead task) until the next registration.
++ */
++static struct task_struct *cpte_gr_task;
++
++/*
++ * The want goes to @new under cpte_file_lock, and the store
++ * comes before the wake.  A want that goes to 0 (an attach that drew it down, or a refused grow)
++ * wakes the grow waiters so they stop at once, not at their deadline.  The waiters read the want
++ * without the lock (cpte_file_grow_pending), so a waiter woken before the store reads the old want
++ * and sleeps on.  A want that goes up from 0 starts a grow: its start (the latch key) is
++ * written before the want, which is stored with release so a reader that sees the want sees the
++ * start.
++ */
++static void cpte_want_set_locked(u64 new)
++{
++	u64 old = cpte_want_pending;
++	bool clear = old && !new;
++
++	lockdep_assert_held(&cpte_file_lock);
++	if (!old && new) {
++		WRITE_ONCE(cpte_grow_start, jiffies);
++		cpte_rest_note();	/* a grow is asked for */
++	}
++	/* pairs with the acquire in cpte_file_grow_pending() */
++	smp_store_release(&cpte_want_pending, new);
++	if (clear) {
++		cpte_grow_wake();
++	}
++}
++
++struct cpte_file {
++	u32 id;
++	struct file *file;		/* the attach's fget(); put at detach */
++	struct swap_info_struct *sis;	/* hidden: never in swap_info[] */
++	struct block_device *bdev;
++	u64 nr_segments;
++	bool enc;			/* pages are XTS-encrypted on the device */
++	struct crypto_sync_skcipher *tfm;	/* set only when enc */
++	mempool_t *bounce;			/* set only when enc */
++	refcount_t refs;		/* the registry's, plus one per cpte_file_get() */
++	struct completion drained;	/* the last put: detach waits for it */
++};
++
++/*
++ * Caller holds cpte_file_lock.  Process context (attach), so GFP_KERNEL is fine.
++ * The key is random, set on the tfm and wiped; nothing keeps a copy.
++ */
++static int cpte_file_crypt_init(void)
++{
++	u8 key[CPTE_FILE_KEY_BYTES];
++	struct crypto_sync_skcipher *tfm;
++	int ret;
++
++	if (cpte_file_tfm)
++		return 0;
++	/*
++	 * A sync tfm: crypto_alloc_sync_skcipher() masks out CRYPTO_ALG_ASYNC, so the
++	 * cipher completes inside the call and never returns -EINPROGRESS.  The write
++	 * path runs from reclaim, where the cipher may not sleep or wait for a
++	 * completion, so an async driver (cryptd) is not an option.
++	 */
++	tfm = crypto_alloc_sync_skcipher("xts(aes)", 0, 0);
++	if (IS_ERR(tfm))
++		return PTR_ERR(tfm);
++	get_random_bytes(key, sizeof(key));
++	ret = crypto_sync_skcipher_setkey(tfm, key, sizeof(key));
++	memzero_explicit(key, sizeof(key));
++	if (ret) {
++		crypto_free_sync_skcipher(tfm);
++		return ret;
++	}
++	cpte_file_bounce = mempool_create_page_pool(CPTE_FILE_SEG_PAGES *
++						    CPTE_FILE_BOUNCE_SEGS, 0);
++	if (!cpte_file_bounce) {
++		crypto_free_sync_skcipher(tfm);
++		return -ENOMEM;
++	}
++	cpte_file_tfm = tfm;
++	return 0;
++}
++
++/*
++ * The XTS tweak: the chunk id and the file page, so no two pages of any chunk
++ * share a tweak.  A page is one XTS data unit, so a one-page read decrypts alone.
++ */
++static u64 cpte_file_tweak(const struct cpte_file *f, unsigned long pidx)
++{
++	return ((u64)f->id << 32) | pidx;
++}
++
++/*
++ * One page through XTS.  The sync tfm completes inside the call and the request is
++ * on the stack, so this allocates nothing and never sleeps (see cpte_file_crypt_init).
++ * @src == @dst is in-place, which the cipher handles with one scatterlist.
++ */
++static int cpte_file_xts_page(struct crypto_sync_skcipher *tfm, struct page *dst,
++			      struct page *src, u64 tweak, bool enc)
++{
++	SYNC_SKCIPHER_REQUEST_ON_STACK(req, tfm);
++	struct scatterlist sg_src, sg_dst;
++	u8 iv[16] = { };
++	int ret;
++
++	put_unaligned_le64(tweak, iv);
++	sg_init_table(&sg_src, 1);
++	sg_set_page(&sg_src, src, PAGE_SIZE, 0);
++	if (dst == src) {
++		sg_dst = sg_src;
++	} else {
++		sg_init_table(&sg_dst, 1);
++		sg_set_page(&sg_dst, dst, PAGE_SIZE, 0);
++	}
++	skcipher_request_set_sync_tfm(req, tfm);
++	skcipher_request_set_callback(req, 0, NULL, NULL);
++	skcipher_request_set_crypt(req, &sg_src, &sg_dst, PAGE_SIZE, iv);
++	ret = enc ? crypto_skcipher_encrypt(req) : crypto_skcipher_decrypt(req);
++	skcipher_request_zero(req);
++	return ret;
++}
++
++/* Attach: mirror of swapon's checks and extent setup (mm/swapfile.c). */
++
++/*
++ * The spill file never passes min(max_bytes, 16 TiB) (no
++ * 2 x RAM term; the limit is spill/max_bytes, 0 = no limit).  The attached
++ * total is the segments' bytes, the measure cpte_file_snapshot() reports (the sizing tick and
++ * the want compare the same number).  The caller holds cpte_file_lock.
++ */
++static u64 cpte_file_attached_locked(void)
++{
++	struct cpte_file *f;
++	unsigned long id;
++	u64 attached = 0;
++
++	xa_for_each(&cpte_files, id, f) {
++		if (!xa_is_zero(f))
++			attached += f->nr_segments * CPTE_FILE_SEG_BYTES;
++	}
++	return attached;
++}
++
++static inline unsigned int segw_reserve_save(void)
++{
++	return memalloc_noreclaim_save();
++}
++
++static inline unsigned int attach_reserve_save(void)
++{
++	return memalloc_noreclaim_save();
++}
++
++/* The unit of an explicit want: the clamp keeps whole MiB. */
++#define CPTE_WANT_UNIT_BYTES	BIT_ULL(20)
++
++/*
++ * An explicit want is kept as the room under the ceiling, min(bytes,
++ * ceiling - attached) rounded down to 1 MiB, the ceiling with its room term.  Nothing left is
++ * -ENOSPC, and the want reads idle.  The want is cleared by the tick only when it is automatic
++ * (cpte_want_auto is false here), so the tick's "no grow" branch does not wipe it.
++ */
++static int cpte_want_explicit(u64 bytes)
++{
++	u64 kept = bytes;
++	int ret = 0;
++
++	mutex_lock(&cpte_file_lock);
++	{
++		u64 attached = cpte_file_attached_locked();
++		u64 ceiling = cpte_size_ceiling_now(attached, true);
++
++		kept = attached < ceiling ? min(bytes, ceiling - attached) : 0;
++		kept = round_down(kept, CPTE_WANT_UNIT_BYTES);
++		if (!kept)
++			ret = -ENOSPC;
++	}
++	cpte_want_set_locked(kept);
++	cpte_want_auto = false;
++	mutex_unlock(&cpte_file_lock);
++	cpte_want_changed();
++	return ret;
++}
++
++static int cpte_file_attach(struct cpte_attach *a)
++{
++	struct address_space *mapping;
++	struct swap_info_struct *sis = NULL;
++	struct cpte_file *f = NULL;
++	struct inode *inode;
++	struct file *file;
++	sector_t span = 0;
++	unsigned int noreclaim;
++	loff_t size;
++	int ret, id;
++	bool enc = a->flags & CPTE_ATTACH_ENCRYPT;
++
++	if (a->pad)
++		return -EINVAL;
++	if (a->flags & ~CPTE_ATTACH_ENCRYPT)
++		return -EINVAL;
++
++	file = fget(a->fd);
++	if (!file)
++		return -EBADF;
++	inode = file_inode(file);
++	mapping = file->f_mapping;
++	if (!S_ISREG(inode->i_mode)) {
++		ret = -EINVAL;
++		goto out_fput;
++	}
++	if (!(file->f_mode & FMODE_READ) || !(file->f_mode & FMODE_WRITE)) {
++		ret = -EBADF;
++		goto out_fput;
++	}
++	size = i_size_read(inode);
++	if (size < (loff_t)CPTE_FILE_MIN_BYTES || (size & (CPTE_FILE_SEG_BYTES - 1))) {
++		ret = -EINVAL;
++		goto out_fput;
++	}
++	/*
++	 * A chunk holds CPTE_SEG_NR segments after its header page.
++	 * cpte_fchunk_new() refuses more, but only after the file is activated as swap.
++	 */
++	if (((size >> PAGE_SHIFT) - 1) / CPTE_FILE_SEG_PAGES > CPTE_SEG_NR) {
++		ret = -EFBIG;
++		goto out_fput;
++	}
++
++	/*
++	 * At the floor every task that charges memory
++	 * waits for this attach, so the attach's own allocations come from the reserves
++	 * (PF_MEMALLOC: no watermark).  If the reserves fail too, the allocation returns NULL and
++	 * the attach -ENOMEM: under PF_MEMALLOC the slowpath goes to nopage and never to the OOM
++	 * killer, and the provisioner keeps its spare and retries.  Reserves and not a hold on the
++	 * kill: the reserves end the wait, a hold only puts it off.  The take is bounded: two
++	 * objects here, then the id, the registry slot and the chunk's tables (fixed geometry)
++	 * in the second scope below.
++	 *
++	 * Not covered: ->swap_activate / generic_swapfile_activate, where filesystem code may ask
++	 * for __GFP_NOFAIL, which warns under PF_MEMALLOC when the reserves fail; and the first
++	 * encrypting attach's crypto setup (cpte_file_crypt_init), which runs once, not at each
++	 * grow at the floor.
++	 */
++	noreclaim = attach_reserve_save();
++	sis = kzalloc_obj(*sis);
++	f = kzalloc_obj(*f);
++	memalloc_noreclaim_restore(noreclaim);
++	if (!sis || !f) {
++		ret = -ENOMEM;
++		goto out_free;
++	}
++	/* Preset as swapon does: iomap skips every extent when max is 0. */
++	sis->max = size >> PAGE_SHIFT;
++	sis->pages = sis->max - 1;
++	/*
++	 * As swapon does (claim_swapfile): s_bdev, which is NULL on a btrfs
++	 * superblock.  swap_activate sets the device (btrfs: sis->bdev = the
++	 * device of the extent), and it is checked after activation below.
++	 */
++	sis->bdev = inode->i_sb->s_bdev;
++
++	mutex_lock(&cpte_file_lock);
++	{
++		struct cpte_file *o;
++		unsigned long oid;
++
++		xa_for_each(&cpte_files, oid, o) {
++			if (!xa_is_zero(o) && file_inode(o->file) == inode) {
++				ret = -EBUSY;
++				goto out_unlock;
++			}
++		}
++	}
++	/*
++	 * The spill file's total never passes min(spill/max_bytes or 16 TiB;
++	 * max_bytes 0 = no limit), so a chunk that would take it past is refused.  The room term
++	 * is not applied here (see cpte_size_ceiling_now).  The check is under cpte_file_lock,
++	 * with the total read there, and before the activation, so a refusal has nothing to undo.
++	 */
++	{
++		u64 seg_bytes = (u64)(((size >> PAGE_SHIFT) - 1) / CPTE_FILE_SEG_PAGES) *
++				CPTE_FILE_SEG_BYTES;
++		u64 attached = cpte_file_attached_locked();
++
++		if (attached + seg_bytes > cpte_size_ceiling_now(attached, false)) {
++			ret = -ENOSPC;
++			goto out_unlock;
++		}
++	}
++
++	if (enc) {
++		ret = cpte_file_crypt_init();
++		if (ret)
++			goto out_unlock;
++	}
++
++	/* swapon's order: inode_lock across activation, S_SWAPFILE, drain. */
++	inode_lock(inode);
++	if (d_unlinked(file->f_path.dentry)) {
++		ret = -ENOENT;
++		goto out_unlock_inode;
++	}
++	if (IS_SWAPFILE(inode)) {
++		ret = -EBUSY;
++		goto out_unlock_inode;
++	}
++	if (IS_ENCRYPTED(inode)) {
++		ret = -EINVAL;
++		goto out_unlock_inode;
++	}
++	if (mapping_min_folio_order(mapping) > 0) {
++		ret = -EINVAL;
++		goto out_unlock_inode;
++	}
++	if (!mapping->a_ops->read_folio) {
++		ret = -EINVAL;
++		goto out_unlock_inode;
++	}
++	if (mapping->a_ops->swap_activate) {
++		ret = mapping->a_ops->swap_activate(sis, file, &span);
++		if (ret < 0)
++			goto out_unlock_inode;
++		sis->flags |= SWP_ACTIVATED;
++	} else {
++		ret = generic_swapfile_activate(sis, file, &span);
++		if (ret < 0)
++			goto out_unlock_inode;
++	}
++
++	/*
++	 * A filesystem that routes swap IO through its own ops
++	 * (swap_fs_activate: NFS, CIFS) is not a chunk: the chunk's IO goes to sis->bdev.
++	 * Refused here, before the chunk's objects can be written through it.
++	 */
++	if (sis->ops) {
++		ret = -EOPNOTSUPP;
++		goto out_unlock_inode;
++	}
++	/*
++	 * The extents must map every page of the chunk.  iomap trims a
++	 * partial page at each end of a physical extent, so on a
++	 * filesystem with blocks smaller than a page the mapping comes
++	 * up short, and a page without a sector cannot be written.
++	 */
++	if (sis->max != size >> PAGE_SHIFT) {
++		ret = -EINVAL;
++		goto out_unlock_inode;
++	}
++	/* The device the chunk's sectors are on: set by swap_activate, see above. */
++	if (!sis->bdev) {
++		ret = -EINVAL;
++		goto out_unlock_inode;
++	}
++	inode->i_flags |= S_SWAPFILE;
++	ret = inode_drain_writes(inode);
++	if (ret) {
++		inode->i_flags &= ~S_SWAPFILE;
++		goto out_unlock_inode;
++	}
++
++	f->file = file;		/* the reference from fget() now belongs to the chunk */
++	f->sis = sis;
++	f->bdev = sis->bdev;
++	f->enc = enc;
++	f->tfm = enc ? cpte_file_tfm : NULL;
++	f->bounce = enc ? cpte_file_bounce : NULL;
++	/* Page 0 is the header page: segments are the 16-page runs after it. */
++	f->nr_segments = (sis->max - 1) / CPTE_FILE_SEG_PAGES;
++	refcount_set(&f->refs, 1);
++	init_completion(&f->drained);
++	/*
++	 * The second reserve scope, from the id to the chunk's tables (see the first,
++	 * above).  Each exit below restores it before its unwind.
++	 */
++	noreclaim = attach_reserve_save();
++	/* The id: the lowest free one, reserved until the file is published. */
++	ret = xa_alloc(&cpte_files, &id, XA_ZERO_ENTRY,
++		       XA_LIMIT(0, CW0_D_NR_FCHUNKS - 1), GFP_KERNEL);
++	if (ret) {
++		memalloc_noreclaim_restore(noreclaim);
++		ret = ret == -EBUSY ? -ENOSPC : ret;
++		inode->i_flags &= ~S_SWAPFILE;
++		goto out_unlock_inode;
++	}
++	f->id = id;
++	/*
++	 * The file is published before the spill tier learns the
++	 * chunk.  A flush finds the file by its id from the moment the chunk is registered
++	 * (cpte_file_get), so the registry must hold it by then.
++	 */
++	ret = xa_err(xa_store(&cpte_files, id, f, GFP_KERNEL));
++	if (ret) {
++		memalloc_noreclaim_restore(noreclaim);
++		xa_erase(&cpte_files, id);
++		inode->i_flags &= ~S_SWAPFILE;
++		goto out_unlock_inode;
++	}
++	ret = cpte_spill_attach(f, id, f->nr_segments);
++	memalloc_noreclaim_restore(noreclaim);
++	if (ret) {
++		/*
++		 * Unpublish.  A reader that found f before the erase holds a reference until its
++		 * put: wait for it, as the detach does, so f is not freed under it.
++		 */
++		xa_erase(&cpte_files, id);
++		synchronize_rcu();
++		cpte_file_put(f);
++		wait_for_completion(&f->drained);
++		inode->i_flags &= ~S_SWAPFILE;
++		goto out_unlock_inode;
++	}
++	if (cpte_want_pending) {
++		/*
++		 * Release, after cpte_spill_attach() published the chunk; the
++		 * acquire is in cpte_file_grow_pending(), read before the chunks by
++		 * cpte_disk_state() (its cpte_grow_base() precedes the capacity read).
++		 */
++		smp_store_release(&cpte_want_pending,
++				  cpte_want_pending > size ? cpte_want_pending - size : 0);
++		/*
++		 * The sample is the grow this attach answers, from its start to
++		 * now.  It is taken here, under the lock and before the restart below overwrites
++		 * the start.  Jiffies is the budget's own clock (cpte_grow_start), and a tick is
++		 * far finer than the buckets, which are seconds.  An attach that leaves a
++		 * want restarts the grow, so each chunk of a multi-chunk want is one sample,
++		 * measured from its own start.
++		 */
++		atomic_long_inc(&cpte_grow_lat[cpte_grow_lat_bucket(jiffies - cpte_grow_start)]);
++		/*
++		 * A want this attach leaves is a new grow, with its own
++		 * deadline: one retry budget per attached chunk.  Under the lock.
++		 * The attach already moves the latch key (attach_seq), so the new grow's
++		 * window runs from its own brink, its first party after this attach.
++		 */
++		if (cpte_want_pending)
++			WRITE_ONCE(cpte_grow_start, jiffies);
++		cpte_want_changed();
++	} else {
++		atomic_long_inc(&cpte_grow_lat_unasked);
++	}
++	/*
++	 * The chunk is published and the want is drawn down; a waiter re-checks
++	 * on this, and a wait that sees it is progress (the return-to-user wait, cpte_uwait_sleep).
++	 * The barrier orders those stores before the increment.  Its pair is the
++	 * atomic_read_acquire() of the count in cpte_gr() (seq0), read before cpte_disk_state():
++	 * a GR test that sees the new count reads the new state (the GR rule's ordering).
++	 */
++	smp_mb__before_atomic();
++	atomic_inc(&cpte_attach_seq);
++	cpte_q_cancel();
++	cpte_rest_note();	/* a grow is answered */
++	cpte_grow_wake();
++	inode_unlock(inode);
++	mutex_unlock(&cpte_file_lock);
++	cpte_size_kick();
++	/* After both unlocks: the wake takes only the waitqueues' locks. */
++	cpte_rprime_wake();
++
++	a->id = id;
++	a->nr_segments = f->nr_segments;
++	return 0;
++
++out_unlock_inode:
++	/* Undo the extents, whatever part of the activation got done. */
++	destroy_swap_extents(sis, file);
++	inode_unlock(inode);
++out_unlock:
++	mutex_unlock(&cpte_file_lock);
++out_free:
++	kfree(f);
++	kfree(sis);
++out_fput:
++	fput(file);
++	return ret;
++}
++
++/*
++ * Detach.  -EBUSY while the spill tier holds data or a buffer is
++ * bound to the chunk (cpte_spill_detach).  Then the registry lets go: the slot is
++ * cleared, and after an RCU grace period no reader holds the
++ * old pointer, so the registry's reference is dropped and cpte_file_get() can only
++ * fail.  The IO holders still have theirs, so the wait is for them (the last put
++ * completes drained), and only then do the extents go.  Teardown mirrors swapoff: the
++ * extents and ->swap_deactivate, then S_SWAPFILE is cleared.
++ */
++static int cpte_file_detach(u32 id)
++{
++	struct cpte_file *f;
++	struct cpte_fchunk *fc;
++	struct inode *inode;
++	bool cleared = false;
++	int ret;
++
++	if (id >= CW0_D_NR_FCHUNKS)
++		return -EINVAL;
++	mutex_lock(&cpte_file_lock);
++	f = cpte_files_at(id);
++	if (!f) {
++		mutex_unlock(&cpte_file_lock);
++		return -ENOENT;
++	}
++	ret = cpte_spill_detach(id, &fc);
++	if (ret) {
++		mutex_unlock(&cpte_file_lock);
++		return ret;
++	}
++	xa_erase(&cpte_files, id);
++	cpte_size_forget(id);
++	/*
++	 * A shrink want that names this chunk has been answered.  Left in place it reads
++	 * "shrink <id>" until the next tick, and the provisioner, reading it again, asks for a
++	 * chunk it no longer has.  The tick is kicked so a want that is now stale for another
++	 * reason is decided at once.  The want is guarded by cpte_file_lock, as everywhere; L1-L7
++	 * (the entry rules) are unchanged.
++	 */
++	if (cpte_want_shrink == id) {
++		cpte_want_shrink = -1;
++		cleared = true;
++	}
++	mutex_unlock(&cpte_file_lock);
++	if (cleared)
++		cpte_want_changed();
++	cpte_size_kick();
++	/* No cpte_file_get() can take a reference from here on; see the registry comment. */
++	synchronize_rcu();
++
++	cpte_file_put(f);
++	wait_for_completion(&f->drained);
++	/* Only now: a holder of the file's reference may still reach the chunk. */
++	cpte_fchunk_free(fc);
++
++	inode = file_inode(f->file);
++	inode_lock(inode);
++	destroy_swap_extents(f->sis, f->file);
++	inode->i_flags &= ~S_SWAPFILE;
++	inode_unlock(inode);
++
++	fput(f->file);
++	kfree(f->sis);
++	kfree(f);
++	return 0;
++}
++
++/*
++ * A grow is asked for.  Read without cpte_file_lock: reclaim asks
++ * (cpte_disk_state and the offer's counter via cpte_size_grow_coming) and must not sleep on
++ * the registry lock.
++ */
++bool cpte_file_grow_pending(void)
++{
++	/* Pairs with the release in cpte_file_attach(). */
++	return smp_load_acquire(&cpte_want_pending) != 0;
++}
++
++static ssize_t want_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	u64 pending;
++	int shrink;
++
++	mutex_lock(&cpte_file_lock);
++	pending = cpte_want_pending;
++	shrink = cpte_want_shrink;
++	mutex_unlock(&cpte_file_lock);
++	/* A shrink first: the provisioner gives a chunk back before it grows. */
++	if (shrink >= 0)
++		return sysfs_emit(buf, "shrink %d\n", shrink);
++	if (pending)
++		return sysfs_emit(buf, "grow %llu\n", pending);
++	return sysfs_emit(buf, "idle\n");
++}
++
++/*
++ * The sizing tick's decision (cpte_size.c).  A grow is automatic: it is not
++ * set over an explicit CPTE_WANT_GROW that is still pending, and it is cleared
++ * when the tick stops asking for it.  The want is notified only on a change.
++ * The tick's once-a-second look at the force clock comes first, with no lock
++ * held (cpte_force_clock_tick).
++ */
++void cpte_file_want(int shrink, u64 grow)
++{
++	int old_shrink;
++	u64 old_pending;
++	bool changed;
++
++	cpte_force_clock_tick();
++	mutex_lock(&cpte_file_lock);
++	old_shrink = cpte_want_shrink;
++	old_pending = cpte_want_pending;
++	cpte_want_shrink = shrink;
++	if (grow) {
++		if (!cpte_want_pending) {
++			cpte_want_set_locked(grow);
++			cpte_want_auto = true;
++		} else if (cpte_want_auto && cpte_want_pending > grow) {
++			/*
++			 * An auto want set under an earlier ceiling (before spill/max_bytes, or
++			 * before the attach that took the room) is clamped to what the tick
++			 * allows now: a stale auto want must not outlive the grow that set it.
++			 */
++			cpte_want_set_locked(grow);
++		}
++	} else if (cpte_want_auto) {
++		cpte_want_set_locked(0);
++		cpte_want_auto = false;
++	}
++	changed = old_shrink != cpte_want_shrink || old_pending != cpte_want_pending;
++	mutex_unlock(&cpte_file_lock);
++	if (changed)
++		cpte_want_changed();
++}
++
++/*
++ * The chunks attached, under the registry lock (see cpte_file.h).  The fchunk is
++ * read under the same lock that detach takes to remove the registry entry, so
++ * it cannot be freed while it is read.
++ */
++int cpte_file_snapshot(struct cpte_file_view *v, int max, u64 *attached)
++{
++	struct cpte_file *f;
++	unsigned long id;
++	int n = 0, total = 0;
++
++	*attached = 0;
++	mutex_lock(&cpte_file_lock);
++	xa_for_each(&cpte_files, id, f) {
++		struct cpte_fchunk *fc;
++
++		if (xa_is_zero(f))
++			continue;
++		total++;
++		*attached += f->nr_segments * CPTE_FILE_SEG_BYTES;
++		fc = cpte_fchunk_lookup(id);
++		if (!fc || n >= max)
++			continue;
++		v[n].id = id;
++		/*
++		 * bad_dead before nr_free: a stale-low dead and a stale-low nr_free can only
++		 * make the view's size_empty() false, never true.
++		 */
++		v[n].bad_dead = cpte_fchunk_bad_dead(fc);	/* BAD segments with live 0 */
++		v[n].nr_free = atomic_read(&fc->nr_free);
++		v[n].nr_segs = fc->nr_segs;
++		v[n].drained = READ_ONCE(fc->drain_done);	/* set under fc->lock */
++		v[n].bad_live = atomic_read(&fc->nr_bad_live);	/* BAD segments with live > 0 */
++		n++;
++	}
++	mutex_unlock(&cpte_file_lock);
++	return total;
++}
++
++static struct kobj_attribute want_attr = __ATTR_RO(want);
++
++/* "<id> <major>:<minor> <inode> <nr_segments> <enc>" per attached chunk (enc: 1 if encrypted). */
++static ssize_t chunks_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	ssize_t len = 0;
++	struct cpte_file *f;
++	unsigned long id;
++
++	mutex_lock(&cpte_file_lock);
++	xa_for_each(&cpte_files, id, f) {
++		if (xa_is_zero(f))
++			continue;
++		if (len + 80 > PAGE_SIZE)	/* sysfs shows one page */
++			break;
++		len += sysfs_emit_at(buf, len, "%u %u:%u %llu %llu %d\n", f->id,
++				     MAJOR(f->bdev->bd_dev), MINOR(f->bdev->bd_dev),
++				     (unsigned long long)file_inode(f->file)->i_ino,
++				     (unsigned long long)f->nr_segments, f->enc);
++	}
++	mutex_unlock(&cpte_file_lock);
++	return len;
++}
++
++static struct kobj_attribute chunks_attr = __ATTR_RO(chunks);
++
++/*
++ * One line per attached chunk, "id N nr_free F used U live_bytes L eligible E" (see
++ * cpte_spill_chunk_table).  A separate file: the tools parse the chunks format above.
++ */
++static ssize_t chunk_table_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return cpte_spill_chunk_table(buf);
++}
++
++static struct kobj_attribute chunk_table_attr = __ATTR_RO(chunk_table);
++
++static struct kobj_attribute rest_attr = __ATTR_RO(rest);
++
++static struct kobj_attribute consolidator_attr = __ATTR_RO(consolidator);
++
++static struct kobj_attribute consolidator_off_attr =
++	__ATTR(consolidator_off, 0644, consolidator_off_show, consolidator_off_store);
++
++/* The sizing state, read-only.  The free and attached values are the
++ * last tick's (a second old at most).
++ */
++#define CPTE_SIZE_ATTR(name, which)						\
++static ssize_t name##_show(struct kobject *kobj, struct kobj_attribute *attr,	\
++			   char *buf)						\
++{										\
++	return sysfs_emit(buf, "%llu\n", (unsigned long long)cpte_size_get(which));	\
++}										\
++static struct kobj_attribute name##_attr = __ATTR_RO(name)
++
++CPTE_SIZE_ATTR(grow_free_segs, CPTE_SIZE_GROW_FREE);
++CPTE_SIZE_ATTR(grow_cold_bytes, CPTE_SIZE_GROW_COLD);
++CPTE_SIZE_ATTR(ceiling_bytes, CPTE_SIZE_CEILING_BYTES);
++CPTE_SIZE_ATTR(shrink_idle_secs, CPTE_SIZE_IDLE_SECS_STAT);
++CPTE_SIZE_ATTR(attached_bytes, CPTE_SIZE_ATTACHED_BYTES);
++CPTE_SIZE_ATTR(free_segs, CPTE_SIZE_FREE_SEGS);
++CPTE_SIZE_ATTR(fs_low_unmet, CPTE_SIZE_FS_LOW_UNMET);
++CPTE_SIZE_ATTR(fs_room, CPTE_SIZE_FS_ROOM);
++CPTE_SIZE_ATTR(cold_bytes, CPTE_SIZE_COLD_BYTES);
++/* The disk tier's metadata: the DISK objects' ctab entries, in bytes (cpte_meta_used_bytes). */
++CPTE_SIZE_ATTR(meta_used_bytes, CPTE_SIZE_META_USED_BYTES);
++
++/*
++ * The form spill/max_bytes takes: decimal digits, then nothing or one suffix K, M, G, T, P or E
++ * (either case, powers of 1024, as memparse), and one optional trailing newline.  memparse()
++ * alone is too loose for a limit: its base 0 reads "0x1000" as hex and "010" as octal, it stops
++ * at the first junk byte ("12abc" is 12), and simple_strtoull() saturates a digit overflow to
++ * ULLONG_MAX unflagged, so "99999999999999999999" would mean no limit.  So the form is checked
++ * first, the digits alone go through kstrtoull() for their overflow, and a suffix whose shift
++ * overflows (memparse saturates it to ULLONG_MAX, which a shifted value cannot be) is refused too.
++ * -ERANGE for an overflow, -EINVAL for any other form.
++ */
++static int cpte_spill_parse_bytes(const char *buf, size_t count, u64 *out)
++{
++	char tmp[32];
++	size_t dlen;
++	char *end;
++	u64 v;
++	int ret;
++	char c;
++
++	if (count && buf[count - 1] == '\n')
++		count--;
++	if (!count || count >= sizeof(tmp))
++		return -EINVAL;
++	memcpy(tmp, buf, count);
++	tmp[count] = '\0';
++
++	dlen = strspn(tmp, "0123456789");
++	/* No digit (a sign, a space), or a leading zero, which memparse would read as octal. */
++	if (!dlen || (tmp[0] == '0' && dlen > 1))
++		return -EINVAL;
++	/* After the digits: nothing, or one suffix and nothing (an embedded NUL is junk too). */
++	if (dlen != count &&
++	    (dlen + 1 != count || !tmp[dlen] || !strchr("KkMmGgTtPpEe", tmp[dlen])))
++		return -EINVAL;
++
++	c = tmp[dlen];
++	tmp[dlen] = '\0';
++	ret = kstrtoull(tmp, 10, &v);
++	tmp[dlen] = c;
++	if (ret)
++		return ret;
++
++	v = memparse(tmp, &end);
++	if (*end)
++		return -EINVAL;
++	if (end == tmp + dlen + 1 && v == ULLONG_MAX)
++		return -ERANGE;
++	*out = v;
++	return 0;
++}
++
++/*
++ * spill/max_bytes, the spill file's byte limit (writable; 0 = no limit, the default).
++ * Clamped to 16 TiB by the ceiling.  It reads back as written, in bytes; ceiling_bytes shows
++ * the effective limit.  A refused write leaves the value unchanged.
++ */
++static ssize_t max_bytes_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%llu\n", (unsigned long long)cpte_size_max_get());
++}
++
++static ssize_t max_bytes_store(struct kobject *kobj, struct kobj_attribute *attr,
++			       const char *buf, size_t count)
++{
++	u64 bytes;
++	int ret = cpte_spill_parse_bytes(buf, count, &bytes);
++
++	if (ret)
++		return ret;
++	cpte_size_max_set(bytes);
++	return count;
++}
++
++static struct kobj_attribute max_bytes_attr =
++	__ATTR(max_bytes, 0644, max_bytes_show, max_bytes_store);
++
++/*
++ * Segment IO.  Pages of a segment are file pages 1 + 16*seg
++ * onward (page 0 is the header).  The sector of each page comes from the chunk's
++ * extents, so a segment that the extents split is written as several bios.
++ */
++/*
++ * An encrypting write's bounce pages and their owner.  Each bio holds one
++ * reference, and the submitter holds one until every bio is built and submitted.
++ * The last reference frees the bounce pages.  This is a refcount rule of its own;
++ * the nearest of L1-L7 is L3 (a single freer, the last reference).
++ */
++struct cpte_file_wseg {
++	refcount_t refs;
++	mempool_t *pool;
++	bio_end_io_t *done;
++	void *priv;
++	struct page *bounce[CPTE_FILE_SEG_PAGES];
++};
++
++/* Frees the bounce pages back to the pool.  Mempool free and kfree are IRQ-safe. */
++static void cpte_file_wseg_free(struct cpte_file_wseg *ws)
++{
++	int i;
++
++	for (i = 0; i < CPTE_FILE_SEG_PAGES; i++)
++		if (ws->bounce[i])
++			mempool_free(ws->bounce[i], ws->pool);
++	kfree(ws);
++}
++
++/*
++ * A bio of an encrypting write completes here, in IRQ context.  The caller's
++ * done() gets its own priv and the bio, and frees the bio; this only drops the
++ * bio's reference on the bounce.
++ */
++static void cpte_file_wseg_end(struct bio *bio)
++{
++	struct cpte_file_wseg *ws = bio->bi_private;
++	bio_end_io_t *done = ws->done;
++
++	bio->bi_private = ws->priv;
++	done(bio);
++	if (refcount_dec_and_test(&ws->refs))
++		cpte_file_wseg_free(ws);
++}
++
++/*
++ * Encrypt the segment's pages into bounce pages, never in place: the caller's
++ * staging pages stay plaintext, because a faulter may be reading them.  The bounce
++ * comes from the mempool with GFP_NOWAIT, so an empty pool is -ENOMEM, not a sleep.
++ */
++static int cpte_file_bounce_seg(struct cpte_file *f, unsigned long base,
++				struct page **pages, struct cpte_file_wseg **out)
++{
++	struct cpte_file_wseg *ws;
++	int i, ret;
++
++	ws = kzalloc_obj(*ws, GFP_NOWAIT | __GFP_NOWARN);
++	if (!ws)
++		return -ENOMEM;
++	refcount_set(&ws->refs, 1);
++	ws->pool = f->bounce;
++	for (i = 0; i < CPTE_FILE_SEG_PAGES; i++) {
++		ws->bounce[i] = mempool_alloc(f->bounce, GFP_NOWAIT | __GFP_NOWARN);
++		if (!ws->bounce[i]) {
++			ret = -ENOMEM;
++			goto out_free;
++		}
++		ret = cpte_file_xts_page(f->tfm, ws->bounce[i], pages[i],
++					 cpte_file_tweak(f, base + i), true);
++		if (ret)
++			goto out_free;
++	}
++	*out = ws;
++	return 0;
++
++out_free:
++	cpte_file_wseg_free(ws);
++	return ret;
++}
++
++/*
++ * No cpte write or discard is submitted while storage is suspended
++ * (pm_restrict_gfp_mask() has closed __GFP_IO).  The spill workqueue is frozen over that window,
++ * so a count here means a submitter outside the freeze.  The counter counts every such
++ * submission; the warning reports the first.
++ */
++static void cpte_pm_io_storage_check(const char *what)
++{
++	if (!pm_suspended_storage())
++		return;
++	cpte_count(CPTE_ST_PM_IO_STORAGE_OFF, 1);
++	pr_warn_once("cpte: %s submitted while storage is suspended\n", what);
++}
++
++int cpte_file_write_seg(struct cpte_file *f, u32 seg, struct page **pages,
++			bio_end_io_t *done, void *priv, u16 prio)
++{
++	struct bio *bios[CPTE_FILE_SEG_PAGES];
++	struct cpte_file_wseg *ws = NULL;
++	sector_t sect[CPTE_FILE_SEG_PAGES];
++	struct page **src = pages;
++	bio_end_io_t *end = done;
++	void *endpriv = priv;
++	unsigned int noreclaim;
++	unsigned long base;
++	int nbio = 0, i, ret = 0;
++
++	if (seg >= f->nr_segments)
++		return -EINVAL;
++	base = 1UL + (unsigned long)seg * CPTE_FILE_SEG_PAGES;
++	for (i = 0; i < CPTE_FILE_SEG_PAGES; i++) {
++		if (!pages[i])
++			return -EINVAL;
++		sect[i] = swap_extent_sector(f->sis, base + i);
++	}
++	/*
++	 * The write of a sealed buffer is what frees memory (the tier is
++	 * BUSY until a store buffer's write completes, and only the write makes one FREE), so
++	 * its allocations may use the reserves, as reclaim's own writeout does under
++	 * PF_MEMALLOC.  Without them the wseg and the bios (a non-blocking bio_alloc_bioset()
++	 * never falls back to the bioset's mempool) fail for as long as free memory is under
++	 * the min watermark, and nothing but this write could lift it there: every buffer
++	 * stays sealed, reclaim is refused BUSY, and no kill comes.  The
++	 * reserve taken is bounded: one wseg and at most one bio per page of a segment, for
++	 * at most the five buffers of a node.
++	 */
++	noreclaim = segw_reserve_save();
++	if (f->enc) {
++		ret = cpte_file_bounce_seg(f, base, pages, &ws);
++		if (ret) {
++			memalloc_noreclaim_restore(noreclaim);
++			return ret;
++		}
++		ws->done = done;
++		ws->priv = priv;
++		src = ws->bounce;
++		end = cpte_file_wseg_end;
++		endpriv = ws;
++	}
++
++	/* Build every bio before submitting any: a failure then needs no undo. */
++	for (i = 0; i < CPTE_FILE_SEG_PAGES; ) {
++		int j = i + 1, k;
++		struct bio *bio;
++
++		while (j < CPTE_FILE_SEG_PAGES &&
++		       sect[j] == sect[j - 1] + (PAGE_SIZE >> SECTOR_SHIFT))
++			j++;
++		/* GFP_NOWAIT: the caller may be in reclaim; a failure is -ENOMEM. */
++		bio = bio_alloc_bioset(f->bdev, j - i, REQ_OP_WRITE | REQ_SWAP,
++				       GFP_NOWAIT | __GFP_NOWARN, &cpte_file_bio_set);
++		if (!bio) {
++			ret = -ENOMEM;
++			goto out_put;
++		}
++		bio->bi_iter.bi_sector = sect[i];
++		bio->bi_end_io = end;
++		bio->bi_private = endpriv;
++		bio->bi_ioprio = prio;
++		for (k = i; k < j; k++) {
++			if (bio_add_page(bio, src[k], PAGE_SIZE, 0) != PAGE_SIZE) {
++				bio_put(bio);
++				ret = -EIO;
++				goto out_put;
++			}
++		}
++		bios[nbio++] = bio;
++		i = j;
++	}
++	memalloc_noreclaim_restore(noreclaim);
++	/* Each bio's completion drops one reference; the submitter drops its own below. */
++	if (ws)
++		refcount_set(&ws->refs, nbio + 1);
++	if (nbio)
++		cpte_pm_io_storage_check("segment write");
++	for (i = 0; i < nbio; i++) {
++		/*
++		 * A consolidator's bio, counted as built (gc_cons_lowprio_bios); only
++		 * a write whose bios were all built gets here, so a failed build counts none.
++		 */
++		if (bios[i]->bi_ioprio == IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 7))
++			cpte_gc_note_cons_lowprio_bio();
++		submit_bio(bios[i]);
++	}
++	if (ws && refcount_dec_and_test(&ws->refs))
++		cpte_file_wseg_free(ws);
++	return nbio;
++
++out_put:
++	memalloc_noreclaim_restore(noreclaim);
++	for (i = 0; i < nbio; i++)
++		bio_put(bios[i]);
++	if (ws)
++		cpte_file_wseg_free(ws);
++	return ret;
++}
++
++/*
++ * Discard one segment on the device.  The chunk is a hidden swap
++ * file, which fallocate refuses (ETXTBSY), so the sectors come from the swap extents, as the
++ * chunk's own IO maps them.  Nothing is discarded when the device does not support it
++ * (bdev_max_discard_sectors() == 0).  The caller holds a reference and has marked the segment
++ * busy, so nothing writes it.
++ */
++/* The device sector of the first page of segment @seg (its swap extent: the chunk's own IO). */
++sector_t cpte_file_seg_sector(struct cpte_file *f, u32 seg)
++{
++	return swap_extent_sector(f->sis, 1 + (u64)seg * CPTE_FILE_SEG_PAGES);
++}
++
++/*
++ * The requests a discard of segment @seg makes, into @sect and @nsect (at most
++ * CPTE_FILE_SEG_PAGES):
++ * one for the whole segment when every page's sector follows the one before, else one per page.
++ * Every page is checked: the sectors of pages in between may come from another extent.
++ */
++int cpte_file_discard(struct cpte_file *f, u32 seg, sector_t *sect, u32 *nsect, u32 *nreq)
++{
++	u64 base = 1 + (u64)seg * CPTE_FILE_SEG_PAGES;
++	sector_t first = swap_extent_sector(f->sis, base);
++	bool contig = true;
++	u32 i, n = 0;
++	int ret = 0;
++
++	*nreq = 0;
++	if (seg >= f->nr_segments)
++		return -EINVAL;
++	if (!bdev_max_discard_sectors(f->bdev))
++		return -EOPNOTSUPP;
++	for (i = 1; i < CPTE_FILE_SEG_PAGES; i++)
++		if (swap_extent_sector(f->sis, base + i) != first + i * (PAGE_SIZE >> SECTOR_SHIFT))
++			contig = false;
++	if (contig) {
++		sect[0] = first;
++		nsect[0] = CPTE_FILE_SEG_PAGES * (PAGE_SIZE >> SECTOR_SHIFT);
++		n = 1;
++	} else {
++		for (i = 0; i < CPTE_FILE_SEG_PAGES; i++) {
++			sect[i] = swap_extent_sector(f->sis, base + i);
++			nsect[i] = PAGE_SIZE >> SECTOR_SHIFT;
++		}
++		n = CPTE_FILE_SEG_PAGES;
++	}
++	if (n)
++		cpte_pm_io_storage_check("discard");
++	for (i = 0; i < n && !ret; i++) {
++		ret = blkdev_issue_discard(f->bdev, sect[i], nsect[i], GFP_NOIO);
++		*nreq = i + 1;
++	}
++	return ret;
++}
++
++int cpte_file_read(struct cpte_file *f, u32 seg, u32 offset, u32 len,
++		   struct page **dst, int nr_dst)
++{
++	sector_t sect[CPTE_FILE_SEG_PAGES];
++	unsigned long first, last, base, i, j, k, gaps = 0;
++
++	if (seg >= f->nr_segments || !len || offset >= CPTE_FILE_SEG_BYTES ||
++	    len > CPTE_FILE_SEG_BYTES - offset)
++		return -EINVAL;
++	first = offset >> PAGE_SHIFT;
++	last = (offset + len - 1) >> PAGE_SHIFT;
++	if (nr_dst != (int)(last - first + 1))
++		return -EINVAL;
++	base = 1UL + (unsigned long)seg * CPTE_FILE_SEG_PAGES + first;
++	for (k = 0; k < nr_dst; k++) {
++		if (!dst[k])
++			return -EINVAL;
++		sect[k] = swap_extent_sector(f->sis, base + k);
++		/* Counted apart from the runs, so bios == calls + gaps checks the runs. */
++		if (k && sect[k] != sect[k - 1] + (PAGE_SIZE >> SECTOR_SHIFT))
++			gaps++;
++	}
++	cpte_count(CPTE_ST_FILE_READ_CALLS, 1);
++	cpte_count(CPTE_ST_FILE_READ_GAPS, gaps);
++
++	/*
++	 * Synchronous: the fault path may sleep, so GFP_NOIO is allowed.  One bio per run of
++	 * pages back to back on the device; the run ends where an extent of the chunk ends.
++	 */
++	for (i = 0; i < nr_dst; i = j) {
++		struct bio *bio;
++		int err;
++
++		j = cpte_file_run_end(sect, i, nr_dst, BIO_MAX_VECS);
++		bio = bio_alloc_bioset(f->bdev, j - i, REQ_OP_READ | REQ_SWAP, GFP_NOIO,
++				       &cpte_file_bio_set);
++		if (!bio)
++			return -ENOMEM;
++		bio->bi_iter.bi_sector = sect[i];
++		for (k = i; k < j; k++) {
++			if (bio_add_page(bio, dst[k], PAGE_SIZE, 0) != PAGE_SIZE) {
++				bio_put(bio);
++				return -EIO;
++			}
++		}
++		cpte_count(CPTE_ST_FILE_READ_BIOS, 1);
++		err = submit_bio_wait(bio);
++		bio_put(bio);
++		/*
++		 * The call fails as a whole: a caller that reads one object then fails that object
++		 * only, and a segment reader fails its operation.
++		 */
++		if (err)
++			return -EIO;
++		if (!f->enc)
++			continue;
++		/* Each page is one data unit with its own tweak, so it decrypts on its own. */
++		for (k = i; k < j; k++) {
++			if (cpte_file_xts_page(f->tfm, dst[k], dst[k], cpte_file_tweak(f, base + k),
++					       false))
++				return -EIO;
++		}
++	}
++	return 0;
++}
++
++/*
++ * Lockless (see the registry comment).  A refused reference means the
++ * detach has started: the registry's reference is gone and the count is zero.
++ */
++struct cpte_file *cpte_file_get(u32 id)
++{
++	struct cpte_file *f;
++
++	if (id >= CW0_D_NR_FCHUNKS)
++		return NULL;
++	rcu_read_lock();
++	f = xa_load(&cpte_files, id);
++	if (xa_is_zero(f))
++		f = NULL;
++	if (f && !refcount_inc_not_zero(&f->refs))
++		f = NULL;
++	rcu_read_unlock();
++	return f;
++}
++
++void cpte_file_put(struct cpte_file *f)
++{
++	/* IRQ-safe: a bio completion may drop the last reference (cpte_stage_flush). */
++	if (refcount_dec_and_test(&f->refs))
++		complete(&f->drained);
++}
++
++/* The control device: every ioctl needs CAP_SYS_ADMIN. */
++
++/*
++ * The holder's release: the provisioner is gone (exit, or killed).  Its room is no longer known,
++ * so the tier closes (cpte_size_grow_coming is false), and the waiters stop at once.
++ * The recorded thread (GR's) is cleared under cpte_file_lock and its reference dropped after
++ * the unlock.
++ */
++static int cpte_ctl_release(struct inode *inode, struct file *file)
++{
++	struct task_struct *gr = NULL;
++	bool held = false;
++
++	mutex_lock(&cpte_file_lock);
++	if (file == cpte_prov_file) {
++		cpte_prov_file = NULL;
++		atomic_set(&cpte_prov_tgid, 0);
++		atomic_set(&cpte_prov_alive, 0);
++		gr = cpte_gr_task;
++		WRITE_ONCE(cpte_gr_task, NULL);
++		held = true;
++	}
++	mutex_unlock(&cpte_file_lock);
++	if (gr)
++		put_task_struct(gr);
++	if (held) {
++		cpte_size_room_forget();
++		cpte_grow_wake();
++	}
++	return 0;
++}
++
++static long cpte_ctl_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	void __user *uarg = (void __user *)arg;
++	struct cpte_attach a;
++	struct cpte_detach d;
++	u64 bytes;
++	int ret;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	switch (cmd) {
++	case CPTE_ATTACH_CHUNK:
++		if (copy_from_user(&a, uarg, sizeof(a)))
++			return -EFAULT;
++		ret = cpte_file_attach(&a);
++		if (ret)
++			return ret;
++		if (copy_to_user(uarg, &a, sizeof(a))) {
++			/*
++			 * The caller has no id.  The undo is refused when the chunk
++			 * has data (a flush in the window), and the chunk then stays attached: its
++			 * id goes to the kernel log, the one place it can be read from.
++			 */
++			ret = cpte_file_detach(a.id);
++			if (ret)
++				pr_warn("cpte: attach of chunk %u: the result could not be copied to the caller; the chunk stays attached (undo: %d)\n",
++					a.id, ret);
++			return -EFAULT;
++		}
++		return 0;
++	case CPTE_DETACH_CHUNK:
++		if (copy_from_user(&d, uarg, sizeof(d)))
++			return -EFAULT;
++		if (d.flags)
++			return -EINVAL;
++		ret = cpte_file_detach(d.id);
++		if (ret == -EBUSY)
++			cpte_size_note_busy(d.id);
++		return ret;
++	case CPTE_FS_LOW:
++		/* The provisioner: the fs is under its floor; the next tick gives a chunk back. */
++		cpte_size_fs_low_request();
++		return 0;
++	case CPTE_FS_ROOM:
++		if (copy_from_user(&bytes, uarg, sizeof(bytes)))
++			return -EFAULT;
++		cpte_size_room_report(bytes);
++		cpte_grow_wake();
++		return 0;
++	case CPTE_PROV_HOLD:
++		return cpte_prov_hold(file);
++	case CPTE_WANT_GROW:
++		if (copy_from_user(&bytes, uarg, sizeof(bytes)))
++			return -EFAULT;
++		if (bytes > CPTE_WANT_MAX_BYTES)
++			return -EINVAL;
++		/*
++		 * An explicit request is the provisioner's, not the tick's.
++		 * It is kept as the room under the ceiling; -ENOSPC when there is none, and
++		 * the caller reads the want for what was kept.
++		 */
++		return cpte_want_explicit(bytes);
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations cpte_ctl_fops = {
++	.owner		= THIS_MODULE,
++	.unlocked_ioctl	= cpte_ctl_ioctl,
++	.release	= cpte_ctl_release,
++	.llseek		= noop_llseek,
++};
++
++static struct miscdevice cpte_ctl_misc = {
++	.minor	= MISC_DYNAMIC_MINOR,
++	.name	= "cpte-ctl",
++	.fops	= &cpte_ctl_fops,
++	.mode	= 0600,
++};
++
++static int __init cpte_file_init(void)
++{
++	struct kobject *spill;
++	int ret;
++
++	if (!cpte_ctab_enabled())
++		return 0;
++	ret = bioset_init(&cpte_file_bio_set, 64, 0, BIOSET_NEED_BVECS);
++	if (ret)
++		return ret;
++	ret = misc_register(&cpte_ctl_misc);
++	if (ret) {
++		bioset_exit(&cpte_file_bio_set);
++		return ret;
++	}
++	{
++		struct dentry *dir = debugfs_lookup("cpte", NULL);
++
++		if (dir) {
++			debugfs_create_u32("grow_wait_ms", 0644, dir, &cpte_grow_wait_ms);
++			debugfs_create_u32("grow_wait_off", 0644, dir, &cpte_grow_wait_off);
++			debugfs_create_u32("grow_wait_nostore_off", 0644, dir,
++					   &cpte_grow_wait_nostore_off);
++		}
++	}
++	cpte_size_init();
++	if (!cpte_kobj)
++		return 0;
++	spill = kobject_create_and_add("spill", cpte_kobj);
++	if (!spill)
++		return -ENOMEM;
++	cpte_spill_kobj = spill;
++	ret = sysfs_create_file(spill, &want_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &chunks_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &chunk_table_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &rest_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &consolidator_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &grow_free_segs_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &grow_cold_bytes_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &ceiling_bytes_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &shrink_idle_secs_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &attached_bytes_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &free_segs_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &fs_low_unmet_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &cold_bytes_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &fs_room_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &meta_used_bytes_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &max_bytes_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &consolidator_off_attr.attr);
++	return ret;
++}
++late_initcall_sync(cpte_file_init);
+diff --git a/mm/cpte_file.h b/mm/cpte_file.h
+index 13780af07..a99b347b1 100644
+--- a/mm/cpte_file.h
++++ b/mm/cpte_file.h
+@@ -22,6 +22,23 @@ struct page;
+  */
+ #define CPTE_FILE_SEG_PAGES	16
+ 
++/*
++ * The end of the run of @sect that starts at @i, for cpte_file_read(): the least
++ * j > i with j == @n, j - i == @max_vecs, or sect[j] not the sector after page j - 1's (an
++ * extent of the chunk ends there).  The pages i..j-1 lie back to back on the device, so one
++ * bio reads them.  @sect holds the sectors of the @n pages read.
++ */
++static inline unsigned int cpte_file_run_end(const sector_t *sect, unsigned int i,
++					     unsigned int n, unsigned int max_vecs)
++{
++	unsigned int j = i + 1;
++
++	while (j < n && j - i < max_vecs &&
++	       sect[j] == sect[j - 1] + (PAGE_SIZE >> SECTOR_SHIFT))
++		j++;
++	return j;
++}
++
+ #if !IS_ENABLED(CONFIG_CPTE_FILE)
+ /*
+  * No file tier (CPTE_FILE=n): no chunk is ever attached, so no id names one.  The
+@@ -125,4 +142,36 @@ int cpte_file_snapshot(struct cpte_file_view *v, int max, u64 *attached);
+  */
+ void cpte_file_want(int shrink, u64 grow);
+ 
++/* The sysfs readers of the sizing state (cpte_file.c owns the attributes). */
++enum cpte_size_stat {
++	CPTE_SIZE_FREE_SEGS,
++	CPTE_SIZE_COLD_BYTES,
++	CPTE_SIZE_ATTACHED_BYTES,
++	CPTE_SIZE_CEILING_BYTES,
++	CPTE_SIZE_GROW_FREE,
++	CPTE_SIZE_GROW_COLD,
++	CPTE_SIZE_IDLE_SECS_STAT,
++	CPTE_SIZE_FS_LOW_UNMET,
++	CPTE_SIZE_FS_ROOM,
++	CPTE_SIZE_META_USED_BYTES,
++};
++
++/* The smallest file a chunk can be: attach refuses less.  It is also the smallest grow. */
++#define CPTE_FILE_MIN_BYTES	(1ULL << 20)
++void cpte_size_room_report(u64 bytes);
++void cpte_size_room_forget(void);
++bool cpte_size_room_is_known(void);
++long cpte_size_room_age(unsigned long now);
++u64 cpte_size_ceiling_now(u64 attached, bool with_room);
++
++u64 cpte_size_get(enum cpte_size_stat s);
++void cpte_size_max_set(u64 bytes);
++u64 cpte_size_max_get(void);
++void cpte_size_fs_low_request(void);
++void cpte_size_kick(void);
++unsigned long cpte_grow_lat_p99_s(void);
++void cpte_size_note_busy(u32 id);
++void cpte_size_forget(u32 id);
++void cpte_size_init(void);
++
+ #endif /* _MM_CPTE_FILE_H */
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+index 477155c50..bec629385 100644
+--- a/mm/cpte_internal.h
++++ b/mm/cpte_internal.h
+@@ -100,6 +100,12 @@ struct shrinker;
+ #define CW0_D_SEG_BYTES		(64UL << 10)
+ #define CW0_D_CHUNK_SEGS	(1UL << CW0_D_SEG_BITS)
+ #define CW0_D_NR_FCHUNKS	(1UL << CW0_D_FCHUNK_BITS)
++/*
++ * The spill file's size limit: one number, the encoding's: 65536
++ * chunks of 256 MiB.  The sizing ceiling is min(spill/max_bytes, this) (no 2 x RAM
++ * term).  The provisioner's grow request is capped by it too.
++ */
++#define CPTE_SPILL_ENC_MAX_BYTES	((u64)CW0_D_NR_FCHUNKS * CW0_D_CHUNK_SEGS * CW0_D_SEG_BYTES)
+ 
+ struct cpte_disk_loc {
+ 	u32 fchunk;
+@@ -425,6 +431,7 @@ void cpte_spill_note_reread(void);
+ void cpte_spill_note_read_err(void);
+ void cpte_spill_note_err_cleared(void);
+ int cpte_ram_copy(struct ctab_chunk_hdr *hdr, struct ctab_entry *e, u8 *buf);
++extern struct kobject *cpte_kobj;
+ /* cpte.c: each store runs in a read section of this; disabling waits for them. */
+ extern struct srcu_struct cpte_gate_srcu;
+ unsigned long cpte_ctab_chunks_allocated(void);
+@@ -686,6 +693,7 @@ int cpte_fchunk_bad_dead(struct cpte_fchunk *fc);
+  * sequence in *seq: read together.  The GC compares both.
+  */
+ int cpte_seg_full_id(u32 fchunk, u32 seg, u32 *seq);
++sector_t cpte_file_seg_sector(struct cpte_file *f, u32 seg);
+ void cpte_fchunk_free(struct cpte_fchunk *fc);
+ unsigned long cpte_disk_fenced_free(void);
+ unsigned long cpte_disk_fenced_segs(void);
+@@ -718,6 +726,7 @@ struct cpte_disk_totals {
+ };
+ void cpte_spill_totals(struct cpte_disk_totals *t);
+ ssize_t cpte_spill_chunk_table(char *buf);
++void cpte_rest_note(void);
+ void cpte_spill_queue_work(struct work_struct *w);
+ bool cpte_spill_queue_delayed(struct delayed_work *dw, unsigned long delay);
+ void cpte_gc_note_free(void);
+@@ -727,10 +736,16 @@ void cpte_gc_batch_done(void);
+ void cpte_gc_kick(void);
+ int cpte_gc_init(void);
+ int cpte_file_discard(struct cpte_file *f, u32 seg, sector_t *sect, u32 *nsect, u32 *nreq);
++bool cpte_drain_release(u32 id, unsigned long stamp);
++void cpte_gc_note_cons_lowprio_bio(void);
+ void cpte_gc_note_discard(void);
+ void cpte_gc_note_drain_fallback(void);
++void cpte_gc_note_drain_released(void);
++void cpte_gc_note_cons_detach(u32 seq);
+ void cpte_gc_note_write(unsigned int bytes, bool gc);
+ void cpte_gc_spill_show(struct seq_file *m);
++int cpte_spill_attach(struct cpte_file *f, u32 id, u32 nr_segs);
++int cpte_spill_detach(u32 id, struct cpte_fchunk **fcp);
+ int cpte_fchunk_register(struct cpte_fchunk *fc);
+ struct cpte_fchunk *cpte_fchunk_unregister(u32 id);
+ struct cpte_fchunk *cpte_fchunk_lookup(u32 id);
+@@ -1057,6 +1072,7 @@ enum cpte_room cpte_spill_room_cause(int nid);
+ enum cpte_room cpte_spill_cap_read(int nid, long *room, long *floor);
+ bool cpte_spill_offer_now(int nid);
+ void cpte_spill_note_noroom(int nid, enum cpte_room cause);
++unsigned long cpte_noroom_grow_refusals(void);
+ void cpte_spill_note_mover_noroom(enum cpte_room cause, unsigned long nr);
+ 
+ int cpte_spill_scan(int nid, struct mem_cgroup *memcg, unsigned long nr);
+@@ -1075,6 +1091,72 @@ void cpte_spill_note_shrink_scan(long moved);
+  */
+ void cpte_drain_arm(int nid, struct mem_cgroup *memcg);
+ #endif
++/*
++ * The grow-latency histogram's bucket for a grow that took @lat jiffies from its
++ * want to its attach, in whole seconds on a log2 scale: bucket 0 is [0,1) s, bucket b is
++ * [2^(b-1), 2^b) s for 1 <= b <= 8, and bucket 9 is [256, inf) s.  Pure, with no boot state, so
++ * KUnit calls it on any cpte build: it is not under CONFIG_CPTE_FILE.
++ */
++#define CPTE_GROW_LAT_BUCKETS	10
++static inline int cpte_grow_lat_bucket(unsigned long lat)
++{
++	unsigned long s = lat / HZ;
++
++	if (!s)
++		return 0;
++	return min(ilog2(s) + 1, CPTE_GROW_LAT_BUCKETS - 1);
++}
++
++/*
++ * The grow threshold and the fill-rate headroom: the free-room target the
++ * sizing tick keeps, in segments.  Pure, with no boot state, so KUnit calls them (the shrink check
++ * is here too, so one test holds both sides of the rule).
++ *
++ *   H = max(G2, min(rate_peak * lat_p99 + C, cap))
++ *
++ * C is one chunk's segments (CPTE_SEG_NR), G2 = two chunks' usable segments, 2 * (C - 1), is the
++ * constant floor (the grow asked while a whole chunk still lies above FLOOR), rate_peak is the
++ * largest fill rate seen lately (segments a second), lat_p99 the 99th percentile of the grow
++ * latency (seconds), cap what can still be attached: a target beyond that is a grow that cannot
++ * come.  With no grow measured (@lat_p99_s 0) the rate term is absent and H is G2.
++ */
++#define CPTE_SIZE_RATE_TICKS	60	/* the window of the peak: sampling ticks */
++
++/*
++ * G2, the floor of the headroom: two chunks' worth, not one, as the grow attaches them.  The grow
++ * is asked while the free room still holds a whole chunk above the FLOOR, so the provisioner has
++ * time to attach a chunk before a burst reaches FLOOR.  The shrink uses the same
++ * headroom as hysteresis.  A grow's file is CPTE_SEG_NR segments' bytes and the attach counts
++ * (sis->max - 1) / CPTE_FILE_SEG_PAGES segments (page 0 is the header page), so a grown chunk
++ * holds CPTE_SEG_NR - 1 = 4095.  With 2 * CPTE_SEG_NR an idle tier rested at three empty chunks:
++ * two (8190) < 8192 asked a third, and three (12285) < 4095 + 8192 kept it.
++ */
++#define CPTE_SIZE_GROW_FREE_SEGS	(2 * (CPTE_SEG_NR - 1))
++
++static inline u64 cpte_size_headroom(u64 rate_peak, u64 lat_p99_s, u64 cap_segs)
++{
++	u64 g2 = CPTE_SIZE_GROW_FREE_SEGS;
++
++	if (!lat_p99_s)
++		return g2;
++	return max(g2, min(rate_peak * lat_p99_s + CPTE_SEG_NR, cap_segs));
++}
++
++/*
++ * The idle shrink gives a chunk back only if the grow rule does not fire on what it leaves: the
++ * free segments after it, @free_segs - @chunk_segs, are at least H.  H is taken for the state
++ * after the detach, where the room to attach has grown by the chunk (@cap_segs + @chunk_segs):
++ * the same rule as the grow, so the two cannot alternate.  A chunk with dead BAD segments
++ * brings only nr_segs - dead segments into @free_segs, so the check (and the consolidator's
++ * drain test, cons_c1() in cpte_size.c, which uses the same rule) asks for dead more free
++ * segments than needed; the two still agree, and the shrink and the grow still cannot alternate.
++ */
++static inline bool cpte_size_shrink_ok(u64 free_segs, u32 chunk_segs, u64 rate_peak,
++				       u64 lat_p99_s, u64 cap_segs)
++{
++	return free_segs >= (u64)chunk_segs +
++	       cpte_size_headroom(rate_peak, lat_p99_s, cap_segs + chunk_segs);
++}
+ 
+ /*
+  * A chunk is empty when every segment below @nr_segs is FREE (@nr_free) or BAD with no live
+@@ -1088,6 +1170,38 @@ static inline bool cpte_chunk_empty(int nr_free, int bad_dead, u32 nr_segs)
+ 	return nr_free >= 0 && bad_dead >= 0 && (u32)nr_free + (u32)bad_dead == nr_segs;
+ }
+ 
++/*
++ * The fill rate between two samples @dt jiffies apart: the drop of the free count, in segments a
++ * second.  A rise (a free, a GC) is no drop: it counts 0, so it cannot offset a fill.
++ */
++static inline unsigned long cpte_size_drop_rate(long prev_free, long cur_free, unsigned long dt)
++{
++	if (cur_free >= prev_free || !dt)
++		return 0;
++	return div64_u64((u64)(prev_free - cur_free) * HZ, dt);
++}
++
++/*
++ * T_room, how long the provisioner's room report counts.
++ * 15 s: more than the provisioner's 10 s floor clock,
++ * which resends the room while a want is raised, plus 5 s for its loop.
++ */
++#define CPTE_SIZE_ROOM_AGE_MS	15000
++
++/*
++ * Is a room report made at @at (jiffies; @known: one was made) still fresh at @now?
++ * A stale report is not "no provisioner" (room_known 0 is NONE): it only drops the room term
++ * from the ceiling, as before the first report, so the state reads GROWING and the tick raises
++ * the want, which the provisioner answers with an attach or with a refusal that carries a fresh
++ * report.  A @now before @at (a reader that read jiffies before the report) is fresh.  Pure, so
++ * KUnit tests it (cpte_spill_kunit.c), the jiffies wrap included.
++ */
++static inline bool cpte_room_fresh_at(bool known, unsigned long at, unsigned long now,
++				      unsigned long t_room)
++{
++	return known && time_before(now, at + t_room);
++}
++
+ /*
+  * The disk tier's state.  One function answers both questions
+  * ("offer now?" and "ever storable before the limit?"), so each reader
+@@ -1253,10 +1367,16 @@ static inline enum cpte_ds cpte_disk_state(int nid, struct cpte_ds_in *in)
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_CPTE_FILE)
++bool cpte_file_grow_pending(void);
+ bool cpte_size_grow_coming(void);
+ void cpte_size_floor_kick(void);
+ void cpte_grow_stats_show(struct seq_file *m);
+ #else
++/* No file tier, so no grow is ever pending (the drain's pressure test). */
++static inline bool cpte_file_grow_pending(void)
++{
++	return false;
++}
+ 
+ /* No file tier, so no provisioner: no grow can come. */
+ static inline bool cpte_size_grow_coming(void)
+diff --git a/mm/cpte_size.c b/mm/cpte_size.c
+new file mode 100644
+index 000000000..399b2d6f0
+--- /dev/null
++++ b/mm/cpte_size.c
+@@ -0,0 +1,714 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * cpte spill sizing: the kernel decides when the spill tier
++ * needs a file chunk and when one can go; the provisioner acts on the want
++ * (cpte_file.c writes it, the provisioner reads /sys/kernel/mm/cpte/spill/want).
++ * Once a second:
++ *
++ *   grow    the free segments of the attached chunks are below the headroom H (at
++ *           least two chunks' worth, 8190 segments, two 256 MiB chunks less their header
++ *           pages; more when the disk fills fast and a grow is slow, cpte_size_headroom)
++ *           and the shrinker has
++ *           candidates (the RAM tier holds any compressed data the spill could move):
++ *           ask for one chunk (256 MiB), or less at the ceiling.
++ *   shrink  a chunk has had no segment in use for shrink_idle_secs (600 s): ask
++ *           for it back, the highest id first.  CPTE_FS_LOW (the provisioner: the
++ *           fs is under its floor) asks at once, ignoring the idle time; with no
++ *           empty chunk it counts fs_low_unmet instead.  A chunk a drain
++ *           emptied (done) is asked for at once, once it is empty, for
++ *           CPTE_SIZE_DRAINED_HOLD_SECS; then its drain mark is released.
++ *
++ * Not here, and why:
++ *  - "under 10% live and GC-able" chunks are not shrunk: that needs GC.
++ *  - The busy check (a staging buffer bound, a segment in use) is cpte_spill_
++ *    detach()'s, which refuses with -EBUSY.  Of a chunk this file reads
++ *    nr_free, bad_dead and bad_live from the chunk view, nr_segs, and the
++ *    drain state (and a consolidator candidate's live bytes).
++ *  - cold_bytes is cpte_meminfo()'s ram_bytes (the Cpte line of /proc/meminfo):
++ *    the compressed bytes the RAM tier holds, not split into cold and warm.
++ *
++ * The tick runs once a second for as long as cpte is enabled.  It could run
++ * only while a chunk is attached or the RAM tier holds data, but the event that
++ * starts a grow with no chunk attached is a store, and the store path (cpte.c)
++ * has no hook here without editing the spill code.  An idle
++ * tick is one wakeup a second.  Such a hook would let the tick stop.
++ *
++ * The shrink target is sticky: the chunk named stays named until it is detached
++ * or stops being empty, so a provisioner that acts a tick late still finds it.
++ */
++#include <linux/cpte.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/init.h>
++#include <linux/jiffies.h>
++#include <linux/mm.h>
++#include <linux/power_supply.h>
++#include <linux/sched/mm.h>
++#include <linux/seq_file.h>
++#include <linux/workqueue.h>
++#include "cpte_file.h"
++#include "cpte_internal.h"
++#include "internal.h"
++
++/*
++ * A grow is due when the shrinker has candidates.  Any compressed RAM
++ * data is a candidate (the spill can move it), so the threshold is one byte.  A threshold of 64 MiB
++ * would leave a 38 MiB RAM tier with free segments short and no grow asked.
++ */
++#define CPTE_SIZE_GROW_COLD_BYTES	1ULL
++/* One chunk: CPTE_SEG_NR segments of 64 KiB, 256 MiB. */
++#define CPTE_SIZE_CHUNK_BYTES		((u64)CPTE_SEG_NR * CPTE_SIZE_SEG_BYTES)
++#define CPTE_SIZE_SEG_BYTES		((u64)CPTE_FILE_SEG_PAGES * PAGE_SIZE)	/* 64 KiB */
++/*
++ * The smallest grow: the attach's minimum file (cpte_file.h CPTE_FILE_MIN_BYTES).  This
++ * was two segments (128 KiB), which attach refuses (EINVAL).  A remainder below it is no grow.
++ */
++#define CPTE_SIZE_MIN_GROW		CPTE_FILE_MIN_BYTES
++#define CPTE_SIZE_IDLE_SECS		600UL
++
++static unsigned long cpte_size_idle_secs = CPTE_SIZE_IDLE_SECS;
++/*
++ * Per-chunk state: an entry per chunk the tick has seen attached and
++ * per chunk the provisioner was refused on, keyed by id, so the state costs what is
++ * attached (no static array sized by the id limit).  cpte_size_chunks_lock is a leaf:
++ * the snapshot (cpte_file_lock) is taken before it, and note_busy runs after the
++ * detach has returned.
++ */
++struct cpte_size_chunk {
++	unsigned long empty_since;	/* jiffies; 0: not empty */
++	unsigned long busy_until;	/* jiffies */
++	/*
++	 * Jiffies | 1 until which the consolidator does not pick the
++	 * chunk (0: none).  Apart from busy_until, which also keeps the shrink from naming it.
++	 */
++	unsigned long cons_skip_until;
++	bool seen;			/* tick only: attached at this tick */
++};
++
++static DEFINE_XARRAY(cpte_size_chunks);
++static DEFINE_MUTEX(cpte_size_chunks_lock);
++
++/* Caller holds cpte_size_chunks_lock.  NULL only when out of memory: the chunk is not named. */
++static struct cpte_size_chunk *size_chunk(u32 id)
++{
++	struct cpte_size_chunk *c = xa_load(&cpte_size_chunks, id);
++
++	if (c)
++		return c;
++	c = kzalloc_obj(*c);
++	if (!c)
++		return NULL;
++	if (xa_err(xa_store(&cpte_size_chunks, id, c, GFP_KERNEL))) {
++		kfree(c);
++		return NULL;
++	}
++	return c;
++}
++
++/* Caller holds cpte_size_chunks_lock. */
++static unsigned long chunk_empty_since(u32 id)
++{
++	struct cpte_size_chunk *c = xa_load(&cpte_size_chunks, id);
++
++	return c ? c->empty_since : 0;
++}
++
++static unsigned long chunk_busy_until(u32 id)
++{
++	struct cpte_size_chunk *c = xa_load(&cpte_size_chunks, id);
++
++	return c ? c->busy_until : 0;
++}
++static int cpte_size_target = -1;	/* the shrink named, sticky; tick only */
++static bool cpte_size_target_fs;	/* ... named for CPTE_FS_LOW (not for its idle time) */
++/*
++ * A detach the provisioner was refused with -EBUSY (a staging buffer is bound, or
++ * a segment has data the tick cannot see): the chunk is not named again for a while.
++ */
++#define CPTE_SIZE_BUSY_SECS	30UL
++static atomic_t cpte_size_fs_low = ATOMIC_INIT(0);
++static atomic_long_t cpte_size_fs_low_unmet = ATOMIC_LONG_INIT(0);
++static struct delayed_work cpte_size_work;
++
++/* The tick's last view, for the sysfs readers (read without the lock). */
++static atomic64_t cpte_size_free_segs = ATOMIC64_INIT(0);
++static atomic64_t cpte_size_cold_bytes = ATOMIC64_INIT(0);
++static atomic64_t cpte_size_attached_bytes = ATOMIC64_INIT(0);
++
++/*
++ * The fill-rate headroom: the headroom H the tick last used (sysfs
++ * grow_free_segs, debugfs size_headroom_segs), the inputs it was made from, and the count of grows
++ * the rate term alone asked for (free at or above CPTE_SIZE_GROW_FREE_SEGS but under H: the
++ * constant floor alone would not have).
++ * The sampling state below is the tick's alone, and the work item runs one at a time: no lock.
++ */
++static unsigned long size_head = CPTE_SIZE_GROW_FREE_SEGS;
++static unsigned long size_dbg_rate_peak;
++static unsigned long size_dbg_lat_p99;
++static atomic_t size_rate_asks = ATOMIC_INIT(0);
++/* The FLOOR kick (cpte_size_floor_kick): pending flag, kicks queued, the last run's start. */
++static atomic_t size_kick_pending = ATOMIC_INIT(0);
++static atomic_t size_floor_kicks = ATOMIC_INIT(0);
++static unsigned long size_last_run;
++static bool size_inited;
++static u32 size_rate_ring[CPTE_SIZE_RATE_TICKS];
++static unsigned int size_rate_pos;
++static long size_rate_prev_free;
++static u64 size_rate_prev_attached;
++static unsigned long size_rate_prev_at;
++static bool size_rate_have_prev;
++static bool size_rate_asking;
++
++/*
++ * The provisioner's room is the filesystem term.  Until it has
++ * reported (CPTE_FS_ROOM), the term is absent; after that the ceiling is attached + room.  Both
++ * are atomics: the report and the tick need no common lock.
++ *
++ * The report also keeps its jiffies (cpte_size_room_at),
++ * and the term counts only while the report is younger than T_room (cpte_size_room_fresh).  A
++ * plain word next to the atomics, written before room_known, no lock: a reader that sees
++ * room_known with an older time, or the new time with the old bytes, makes one evaluation with
++ * the older view, and every reader (the disk state, the tick) recomputes at its next read.
++ */
++static atomic64_t cpte_size_room = ATOMIC64_INIT(0);
++static atomic_t cpte_size_room_known = ATOMIC_INIT(0);
++static unsigned long cpte_size_room_at;
++
++void cpte_size_room_report(u64 bytes)
++{
++	atomic64_set(&cpte_size_room, bytes);
++	WRITE_ONCE(cpte_size_room_at, jiffies);
++	atomic_set(&cpte_size_room_known, 1);
++	cpte_size_kick();
++}
++
++/*
++ * The room term counts: a report was made and is younger than T_room.  A stale report
++ * from a live provisioner drops the term (the state reads GROWING and the tick raises the want);
++ * it is not NONE, which is room_known 0 (no provisioner).
++ */
++static bool cpte_size_room_fresh(void)
++{
++	return cpte_room_fresh_at(atomic_read(&cpte_size_room_known),
++				  READ_ONCE(cpte_size_room_at), jiffies,
++				  msecs_to_jiffies(CPTE_SIZE_ROOM_AGE_MS));
++}
++
++/*
++ * The jiffies since the last room report at @now, -1 with none: cpte/disk_state's
++ * room_age_ms, a readout, not a state input.  A report made after @now reads 0.
++ */
++long cpte_size_room_age(unsigned long now)
++{
++	unsigned long at;
++
++	if (!atomic_read(&cpte_size_room_known))
++		return -1;
++	at = READ_ONCE(cpte_size_room_at);
++	return time_before(now, at) ? 0 : (long)(now - at);
++}
++
++/*
++ * The provisioner that reported the room has released its holder fd (cpte_ctl_release):
++ * nothing can attach, so the room is unknown again and the tier is closed (no grow is coming).
++ */
++void cpte_size_room_forget(void)
++{
++	atomic_set(&cpte_size_room_known, 0);
++	cpte_size_kick();
++}
++
++/* Has a live provisioner reported its room (the disk state's room_known)? */
++bool cpte_size_room_is_known(void)
++{
++	return atomic_read(&cpte_size_room_known);
++}
++
++/*
++ * A chunk is about to attach: the provisioner has reported its room, so
++ * one is running, and the want asks for a grow.  Never reported means no
++ * provisioner has run, and a want with none to answer it attaches nothing.  Lock-free: reclaim
++ * reads it (cpte_disk_state's base), and a stale answer lasts until the next tick or attach.
++ */
++bool cpte_size_grow_coming(void)
++{
++	return atomic_read(&cpte_size_room_known) && cpte_file_grow_pending();
++}
++
++/* The byte limit spill/max_bytes (cpte_size_max_set); 0 is no limit. */
++static atomic64_t cpte_size_max = ATOMIC64_INIT(0);
++
++/*
++ * The default spill size has no byte figure of its own: the computed byte term is the
++ * encoding's 16 TiB, and the default size is bounded by the fs floor (the room term below),
++ * spill/max_bytes and the 16 TiB (no metadata budget caps it).  With the
++ * room term, min(., attached + room) once the provisioner has reported the room.  The explicit
++ * want (cpte_want_explicit in cpte_file.c) and the tick use it with the room.  The attach uses
++ * it without it (with_room false): the room is the provisioner's report, which can be
++ * stale between its reports, and the provisioner keeps its own floor.
++ *
++ * With the room, the term counts only while the report is fresh: AT_LIMIT by the fs
++ * floor needs a report younger than T_room (the kill rule's "fs floor reached").
++ * An older report leaves the term absent, as before the first report, so the explicit want and
++ * the tick may ask a grow, and the provisioner answers with an attach or a fresh report.
++ */
++u64 cpte_size_ceiling_now(u64 attached, bool with_room)
++{
++	u64 c = CPTE_SPILL_ENC_MAX_BYTES;
++	u64 o = atomic64_read(&cpte_size_max);
++
++	if (o)
++		c = min(c, o);
++	if (with_room && cpte_size_room_fresh())
++		c = min(c, attached + atomic64_read(&cpte_size_room));
++	return c;
++}
++
++/*
++ * The limit (sysfs, spill/max_bytes; 0 = no limit).  Below what is attached it
++ * does not detach anything: the shrink does not read the ceiling, and the ceiling only stops growth
++ * (the grow needs attached < ceiling) and refuses an attach past it.
++ */
++void cpte_size_max_set(u64 bytes)
++{
++	atomic64_set(&cpte_size_max, bytes);
++	cpte_size_kick();
++}
++
++u64 cpte_size_max_get(void)
++{
++	return atomic64_read(&cpte_size_max);
++}
++
++u64 cpte_size_get(enum cpte_size_stat s)
++{
++	switch (s) {
++	case CPTE_SIZE_FREE_SEGS:
++		return atomic64_read(&cpte_size_free_segs);
++	case CPTE_SIZE_COLD_BYTES:
++		return atomic64_read(&cpte_size_cold_bytes);
++	case CPTE_SIZE_ATTACHED_BYTES:
++		return atomic64_read(&cpte_size_attached_bytes);
++	case CPTE_SIZE_CEILING_BYTES:
++		return cpte_size_ceiling_now(atomic64_read(&cpte_size_attached_bytes), true);
++	case CPTE_SIZE_FS_ROOM:
++		return atomic64_read(&cpte_size_room);
++	case CPTE_SIZE_META_USED_BYTES:
++		return cpte_meta_used_bytes();
++	case CPTE_SIZE_GROW_FREE:
++		return READ_ONCE(size_head);
++	case CPTE_SIZE_GROW_COLD:
++		return CPTE_SIZE_GROW_COLD_BYTES;
++	case CPTE_SIZE_IDLE_SECS_STAT:
++		return cpte_size_idle_secs;
++	case CPTE_SIZE_FS_LOW_UNMET:
++		return atomic_long_read(&cpte_size_fs_low_unmet);
++	}
++	return 0;
++}
++
++/* CPTE_FS_LOW (the provisioner): the next tick looks for an empty chunk to give back. */
++void cpte_size_fs_low_request(void)
++{
++	atomic_set(&cpte_size_fs_low, 1);
++	mod_delayed_work(system_dfl_wq, &cpte_size_work, 0);
++}
++
++/* The provisioner's detach of @id was refused (-EBUSY): do not name it for a while. */
++void cpte_size_note_busy(u32 id)
++{
++	struct cpte_size_chunk *c;
++
++	mutex_lock(&cpte_size_chunks_lock);
++	c = size_chunk(id);
++	if (c)
++		c->busy_until = jiffies + CPTE_SIZE_BUSY_SECS * HZ;
++	mutex_unlock(&cpte_size_chunks_lock);
++}
++
++/*
++ * A detached chunk's sizing state goes with it.  Its id may be reused by
++ * the next attach, which must start with no empty time and no busy mark of its own.  Under the
++ * tick's lock, so the tick never holds the entry when it is freed.
++ */
++void cpte_size_forget(u32 id)
++{
++	struct cpte_size_chunk *c;
++
++	mutex_lock(&cpte_size_chunks_lock);
++	c = xa_erase(&cpte_size_chunks, id);
++	mutex_unlock(&cpte_size_chunks_lock);
++	kfree(c);
++}
++
++/* A chunk was attached: the free segments changed, so decide again now. */
++void cpte_size_kick(void)
++{
++	mod_delayed_work(system_dfl_wq, &cpte_size_work, 0);
++}
++
++/*
++ * A store was refused at the FLOOR (cpte_spill_note_noroom, and
++ * cpte_seg_reserve when two stores race for the last segment).  The tick reads that
++ * refusal (noroom rose) and asks the grow; wait for the periodic tick and a burst spends up to a
++ * second more of the room that is already gone.  Queue it now, with at most one kick pending (the
++ * tick clears the flag when it starts, so a refusal that comes during a run kicks the next) and at
++ * most CPTE_SIZE_KICK_MIN_MS between two runs, so a storm of refusals cannot spin the worker.
++ * The refusal can come before cpte_size_init(): the work is not set up then.
++ */
++#define CPTE_SIZE_KICK_MIN_MS	100
++void cpte_size_floor_kick(void)
++{
++	unsigned long now = jiffies, at;
++
++	/* Pairs with the release in cpte_size_init(): the work is set up once the flag is true. */
++	if (!smp_load_acquire(&size_inited))
++		return;
++	/* Read first: a refusal storm must not bounce the line.  One winner queues the work. */
++	if (atomic_read(&size_kick_pending) || atomic_cmpxchg(&size_kick_pending, 0, 1))
++		return;
++	atomic_inc(&size_floor_kicks);
++	at = READ_ONCE(size_last_run) + msecs_to_jiffies(CPTE_SIZE_KICK_MIN_MS);
++	mod_delayed_work(system_dfl_wq, &cpte_size_work, time_before(now, at) ? at - now : 0);
++}
++
++/* The snapshot's entry of the attached chunk @id, or NULL when it is not attached. */
++static const struct cpte_file_view *size_view(const struct cpte_file_view *v, int n, int id)
++{
++	int i;
++
++	for (i = 0; i < n; i++)
++		if (v[i].id == id)
++			return &v[i];
++	return NULL;
++}
++
++/*
++ * Every segment of the chunk is FREE or BAD with no live object: it holds nothing, and the
++ * detach's walk takes it (cpte_spill_detach).  A BAD segment with live keeps the chunk.
++ */
++static bool size_empty(const struct cpte_file_view *cv)
++{
++	return cpte_chunk_empty(cv->nr_free, cv->bad_dead, cv->nr_segs);
++}
++
++/*
++ * A drain that ended done emptied its
++ * chunk for the shrink, so the chunk is a candidate at once, without the idle time, for
++ * CPTE_SIZE_DRAINED_HOLD_SECS after the end (drained, the stamp cpte_drain_note_done set).  Only
++ * once it is empty: done may come while the last emptied segment's punch still runs (off nr_free).
++ * The provisioner's detach of it would succeed and wait for the punch (the file's
++ * reference, wait_for_completion(&f->drained) in cpte_file.c); the gate keeps the provisioner
++ * from blocking on a long punch, and is not needed for safety.  Past the hold the
++ * tick releases the drain's mark (cpte_drain_release): the chunk is a store's again, and only the
++ * idle time names it.
++ */
++#define CPTE_SIZE_DRAINED_HOLD_SECS	60UL
++
++static bool size_drained(const struct cpte_file_view *cv, unsigned long now)
++{
++	if (!cv->drained || !time_before(now, cv->drained + CPTE_SIZE_DRAINED_HOLD_SECS * HZ))
++		return false;
++	return size_empty(cv);
++}
++
++/* Empty for the idle time now.  Caller holds cpte_size_chunks_lock. */
++static bool size_idle(u32 id, unsigned long now, unsigned long idle)
++{
++	unsigned long since = chunk_empty_since(id);
++
++	return since && time_after_eq(now, since + idle);
++}
++
++/*
++ * An idle shrink gives back an empty chunk only if the free segments left after it are at least
++ * the headroom H (the grow threshold: CPTE_SIZE_GROW_FREE_SEGS or more, as the fill rate asks).
++ * Below that the next tick sees a grow due (free under H) and the shrink and the
++ * grow would alternate, so the check is the grow rule's, cpte_size_shrink_ok(), on the same
++ * inputs.  The fs-low shrink does not ask this: it shrinks whatever is left.
++ */
++static bool size_keeps_room(u64 free_segs, u32 chunk_segs, unsigned long rate_peak,
++			    unsigned long lat_p99, u64 cap)
++{
++	return cpte_size_shrink_ok(free_segs, chunk_segs, rate_peak, lat_p99, cap);
++}
++
++/* The snapshot into an array sized to the attached count (it may grow between calls). */
++static int size_snapshot(struct cpte_file_view **vp, int *np, u64 *attached)
++{
++	int max = 64, n;
++	struct cpte_file_view *v = kvmalloc_array(max, sizeof(*v), GFP_KERNEL);
++
++	if (!v)
++		return -ENOMEM;
++	for (;;) {
++		n = cpte_file_snapshot(v, max, attached);
++		if (n <= max)
++			break;
++		kvfree(v);
++		max = n + 16;
++		v = kvmalloc_array(max, sizeof(*v), GFP_KERNEL);
++		if (!v)
++			return -ENOMEM;
++	}
++	*vp = v;
++	*np = n;
++	return 0;
++}
++
++/*
++ * The FLOOR and NOCHUNK refusals at the last tick (cpte_noroom_grow_refusals).  Only
++ * the tick reads and writes it, so no lock.
++ */
++static unsigned long cpte_size_noroom_prev;
++
++/*
++ * The largest fill rate (segments a second) over the last CPTE_SIZE_RATE_TICKS samples of the
++ * free count.  One sample a second: a tick a kick brings forward is no sample, so
++ * the rate is always over about a second.  The free count also moves when a chunk attaches or
++ * detaches, which is neither a fill nor a free: a sample over a change of the attached bytes
++ * counts 0.
++ */
++static unsigned long size_rate_peak(u64 attached)
++{
++	unsigned long now = jiffies, peak = 0, rate = 0;
++	long cur = atomic_long_read(&cpte_disk_free_segs);
++	int i;
++
++	if (!size_rate_have_prev || !time_before(now, size_rate_prev_at + HZ)) {
++		if (size_rate_have_prev && attached == size_rate_prev_attached)
++			rate = cpte_size_drop_rate(size_rate_prev_free, cur,
++						   now - size_rate_prev_at);
++		size_rate_ring[size_rate_pos] = min_t(unsigned long, rate, U32_MAX);
++		size_rate_pos = (size_rate_pos + 1) % CPTE_SIZE_RATE_TICKS;
++		size_rate_prev_free = cur;
++		size_rate_prev_at = now;
++		size_rate_prev_attached = attached;
++		size_rate_have_prev = true;
++	}
++	for (i = 0; i < CPTE_SIZE_RATE_TICKS; i++)
++		peak = max_t(unsigned long, peak, size_rate_ring[i]);
++	return peak;
++}
++
++/*
++ * The inputs of this tick's room check, so that C1 is the shrink's own check (size_keeps_room)
++ * with the fill rate the shrink applies.  Written by the tick before size_cons(), read by the
++ * consolidator in that tick: no lock, as cons.
++ */
++static struct {
++	unsigned long rate_peak, lat_p99;
++	u64 cap;
++} size_tick_room;
++
++static void __cpte_size_tick(void)
++{
++	const struct cpte_file_view *tv;
++	struct cpte_file_view *v;
++	struct cpte_size_chunk *c;
++	unsigned long now = jiffies | 1, idle = cpte_size_idle_secs * HZ;
++	unsigned long ram_bytes = 0, pages = 0, meta = 0, id, noroom;
++	bool fs_low = atomic_xchg(&cpte_size_fs_low, 0), noroom_rose, named_drained;
++	unsigned long rate_peak, lat_p99;
++	u64 attached = 0, free_segs = 0, ceiling, cap, head, grow = 0;
++	int i, n, target = -1;
++
++	if (size_snapshot(&v, &n, &attached))
++		return;
++	cpte_meminfo(&ram_bytes, &pages, &meta, NULL, NULL);
++
++	/*
++	 * H = max(CPTE_SIZE_GROW_FREE_SEGS, min(rate_peak * lat_p99 + C, cap)), cap the segments
++	 * still to attach under the ceiling (which holds the provisioner's fs room term).
++	 */
++	ceiling = cpte_size_ceiling_now(attached, true);
++	rate_peak = size_rate_peak(attached);
++	lat_p99 = cpte_grow_lat_p99_s();
++	cap = ceiling > attached ? div64_u64(ceiling - attached, CPTE_SIZE_SEG_BYTES) : 0;
++	head = cpte_size_headroom(rate_peak, lat_p99, cap);
++	size_tick_room.rate_peak = rate_peak;
++	size_tick_room.lat_p99 = lat_p99;
++	size_tick_room.cap = cap;
++	WRITE_ONCE(size_head, head);
++	WRITE_ONCE(size_dbg_rate_peak, rate_peak);
++	WRITE_ONCE(size_dbg_lat_p99, lat_p99);
++
++	mutex_lock(&cpte_size_chunks_lock);
++	for (i = 0; i < n; i++) {
++		u32 vid = v[i].id;
++
++		c = size_chunk(vid);
++		if (!c)
++			continue;
++		c->seen = true;
++		free_segs += v[i].nr_free;
++		if (!size_empty(&v[i]))
++			c->empty_since = 0;
++		else if (!c->empty_since)
++			c->empty_since = now;
++	}
++
++	/*
++	 * Shrink: the sticky target stays while it still qualifies: still empty, and
++	 * either named for CPTE_FS_LOW or drained or idle for shrink_idle_secs now, with
++	 * the room kept.  The idle time is a setting, so a target named under an older
++	 * setting is dropped here.
++	 */
++	tv = cpte_size_target >= 0 ? size_view(v, n, cpte_size_target) : NULL;
++	if (tv && size_empty(tv) && !time_before(jiffies, chunk_busy_until(tv->id)) &&
++	    (cpte_size_target_fs ||
++	     ((size_drained(tv, now) || size_idle(tv->id, now, idle)) &&
++	      size_keeps_room(free_segs, tv->nr_segs, rate_peak, lat_p99, cap)))) {
++		target = cpte_size_target;
++		/*
++		 * The sticky target is empty, so it qualifies for CPTE_FS_LOW too.
++		 * Without this the request the xchg above took is neither answered (a target
++		 * named only for its drain is dropped at its release) nor counted unmet.
++		 */
++		cpte_size_target_fs |= fs_low;
++	}
++	if (target < 0) {
++		int best = -1;
++
++		for (i = 0; i < n; i++) {
++			u32 vid = v[i].id;
++			bool ripe;
++
++			if (time_before(jiffies, chunk_busy_until(vid)))
++				continue;
++			/*
++			 * Idle is empty (dead BAD segments too): the loop above clears
++			 * empty_since when it is not.
++			 */
++			ripe = (fs_low && size_empty(&v[i])) ||
++			       ((size_drained(&v[i], now) || size_idle(vid, now, idle)) &&
++				size_keeps_room(free_segs, v[i].nr_segs, rate_peak, lat_p99, cap));
++			if (ripe && (int)vid > best)
++				best = vid;
++		}
++		if (best < 0 && fs_low)
++			atomic_long_inc(&cpte_size_fs_low_unmet);
++		target = best;
++		cpte_size_target_fs = fs_low;
++	}
++	cpte_size_target = target;
++	/*
++	 * The target is named only for its drain: not for CPTE_FS_LOW (that request was
++	 * taken by the xchg above, and is not counted unmet), and not by its idle time.  Only such
++	 * a target is dropped when its mark is released below.
++	 */
++	named_drained = target >= 0 && !cpte_size_target_fs && !size_idle(target, now, idle);
++
++	/* An entry for a chunk no longer attached has no empty time: its id may be reused. */
++	xa_for_each(&cpte_size_chunks, id, c) {
++		if (!c->seen) {
++			xa_erase(&cpte_size_chunks, id);
++			kfree(c);
++		} else {
++			c->seen = false;
++		}
++	}
++	mutex_unlock(&cpte_size_chunks_lock);
++
++	/*
++	 * A drained chunk's mark is released CPTE_SIZE_DRAINED_HOLD_SECS after its end,
++	 * named or not: stores have skipped it for the shrink, and a shrink that did not come by
++	 * then gives the chunk back to them.  fc->lock is taken here with no lock held.  A
++	 * released chunk named only for its drain is not this tick's target: it is a store's
++	 * chunk again.  One named for CPTE_FS_LOW or by its idle time stays the target
++	 * (named_drained false).
++	 */
++	for (i = 0; i < n; i++) {
++		if (!v[i].drained ||
++		    time_before(now, v[i].drained + CPTE_SIZE_DRAINED_HOLD_SECS * HZ))
++			continue;
++		if (!cpte_drain_release(v[i].id, v[i].drained))
++			continue;
++		cpte_gc_note_drain_released();
++		if ((int)v[i].id == target && named_drained) {
++			target = -1;
++			cpte_size_target = -1;
++		}
++	}
++
++	/*
++	 * Grow: below the headroom H free, under the ceiling, and either RAM-tier data to
++	 * shrink or refusals since the last tick.  With an empty RAM tier (an
++	 * incompressible burst) the disk's own refusals (FLOOR, NOCHUNK) are the demand.  An idle
++	 * disk tier has none and does not grow.
++	 */
++	noroom = cpte_noroom_grow_refusals();
++	noroom_rose = noroom > cpte_size_noroom_prev;
++	cpte_size_noroom_prev = noroom;
++	if (free_segs < head &&
++	    (ram_bytes >= CPTE_SIZE_GROW_COLD_BYTES || noroom_rose) &&
++	    attached < ceiling) {
++		/* A chunk is a whole number of 64 KiB segments: a grow is too. */
++		grow = min_t(u64, CPTE_SIZE_CHUNK_BYTES, ceiling - attached);
++		grow = round_down(grow, CPTE_SIZE_SEG_BYTES);
++		/* Less than the smallest chunk left under the ceiling: no grow. */
++		if (grow < CPTE_SIZE_MIN_GROW)
++			grow = 0;
++	}
++	/*
++	 * A grow asked above CPTE_SIZE_GROW_FREE_SEGS is the rate term's: say so once per run of
++	 * such ticks.
++	 */
++	if (grow && free_segs >= CPTE_SIZE_GROW_FREE_SEGS) {
++		if (!size_rate_asking) {
++			atomic_inc(&size_rate_asks);
++			pr_info_ratelimited("cpte: size: grow asked by the fill rate: free %llu H %llu rate_peak %lu lat_p99_s %lu\n",
++					    free_segs, head, rate_peak, lat_p99);
++		}
++		size_rate_asking = true;
++	} else {
++		size_rate_asking = false;
++	}
++
++	atomic64_set(&cpte_size_free_segs, free_segs);
++	atomic64_set(&cpte_size_cold_bytes, ram_bytes);
++	atomic64_set(&cpte_size_attached_bytes, attached);
++
++	size_cons(v, n, free_segs, target, grow, now);
++	kvfree(v);
++	cpte_file_want(target, grow);
++}
++
++/*
++ * The tick runs with PF_MEMALLOC.  It is the disk tier's sizing, and asks for the grow
++ * exactly when memory is short, so its allocations (the snapshot array, a chunk's state) may
++ * use the reserves and must not reclaim or reach the OOM killer: with GFP_KERNEL the worker
++ * could take oom_lock and run the kill-site verify pass under it (cpte_size_work ->
++ * out_of_memory() -> cpte_verify_marked()), and an allocation in a kworker would
++ * only kill some other task for a monitor that can retry in a second.  The take is bounded: an
++ * array of one entry per attached chunk, freed in the same tick, and one small state per new
++ * chunk.  A failed snapshot skips the tick; a failed chunk state skips that chunk.
++ */
++static void cpte_size_tick(struct work_struct *w)
++{
++	unsigned int noreclaim = memalloc_noreclaim_save();
++
++	atomic_set(&size_kick_pending, 0);
++	WRITE_ONCE(size_last_run, jiffies);
++	__cpte_size_tick();
++	memalloc_noreclaim_restore(noreclaim);
++	queue_delayed_work(system_dfl_wq, &cpte_size_work, msecs_to_jiffies(1000));
++}
++
++void cpte_size_init(void)
++{
++	struct dentry *dir = debugfs_lookup("cpte", NULL);
++
++	INIT_DELAYED_WORK(&cpte_size_work, cpte_size_tick);
++	if (dir) {
++		debugfs_create_ulong("size_headroom_segs", 0400, dir, &size_head);
++		debugfs_create_ulong("size_rate_peak", 0400, dir, &size_dbg_rate_peak);
++		debugfs_create_ulong("size_lat_p99_s", 0400, dir, &size_dbg_lat_p99);
++		debugfs_create_atomic_t("size_rate_asks", 0400, dir, &size_rate_asks);
++		debugfs_create_atomic_t("size_floor_kicks", 0400, dir, &size_floor_kicks);
++		dput(dir);
++	}
++	queue_delayed_work(system_dfl_wq, &cpte_size_work, msecs_to_jiffies(1000));
++	/* Pairs with the acquire in cpte_size_floor_kick(). */
++	smp_store_release(&size_inited, true);
++}
+diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
+index 891b4afa2..c1c9a2a08 100644
+--- a/mm/cpte_spill.c
++++ b/mm/cpte_spill.c
+@@ -3693,6 +3693,60 @@ void cpte_disk_unappend(u32 cid, struct ctab_entry *e, unsigned long w0)
+ 	cpte_seg_live_sub(fc, loc.segment, CPTE_OBJ_HDR_BYTES + loc.clen, e);
+ }
+ 
++/*
++ * Attach: the chunk is registered under its file's id.  The caller (attach in
++ * cpte_file.c) holds cpte_file_lock, so no other registration of @id runs.
++ */
++int cpte_spill_attach(struct cpte_file *f, u32 id, u32 nr_segs)
++{
++	struct cpte_fchunk *fc = cpte_fchunk_new(id, nr_segs);
++	int ret;
++
++	if (!fc)
++		return -ENOMEM;
++	fc->file = f;
++	ret = cpte_fchunk_register(fc);
++	if (ret)
++		cpte_fchunk_free(fc);
++	return ret;
++}
++
++/*
++ * True when a staging buffer is bound to @fc: a buffer is bound from its open
++ * until its last reader drops, so any state but FREE counts.
++ *
++ * Called by cpte_spill_detach() after its decision, with @fc still registered and
++ * detaching set.  A stage_open() that gets a segment of @fc had it reserved under
++ * fc->lock before the decision, so the segment word shows it (OPEN or later) and
++ * the decision refused.  One after the decision gets no segment (cpte_seg_alloc()
++ * refuses while detaching).  What this walk finds is a buffer whose segment has
++ * gone FREE while its readers still hold it (the walk takes each node lock, so an
++ * open in progress finishes first).
++ */
++static bool spill_chunk_bound(struct cpte_fchunk *fc)
++{
++	int nid, i;
++	bool bound = false;
++
++	for (nid = 0; nid < MAX_NUMNODES; nid++) {
++		struct cpte_stage_node *n = READ_ONCE(cpte_stage_tab[nid]);
++
++		if (!n)
++			continue;
++		spin_lock(&n->lock);
++		for (i = 0; i < CPTE_STAGE_NR; i++) {
++			struct cpte_stage *b = &n->buf[i];
++
++			spin_lock(&b->lock);
++			if (b->state != CPTE_STAGE_FREE && b->fc == fc)
++				bound = true;
++			spin_unlock(&b->lock);
++		}
++		spin_unlock(&n->lock);
++	}
++	return bound;
++}
++
+ /*
+  * Detach, first half.  -EBUSY when a buffer is bound to the chunk,
+  * or a segment holds data (a BAD one with live objects too): only an empty chunk
+@@ -3712,3 +3766,62 @@ void cpte_disk_unappend(u32 cid, struct ctab_entry *e, unsigned long w0)
+  * look the chunk up without a reference.  The file IO still takes
+  * cpte_file_get().
+  */
++
++int cpte_spill_detach(u32 id, struct cpte_fchunk **fcp)
++{
++	struct cpte_fchunk *fc = cpte_fchunk_lookup(id);
++	bool busy = false;
++	u32 seg, dseq = 0;
++
++	if (!fc)
++		return -ENOENT;
++	/*
++	 * The decision is made with the chunk still registered, so a free of one
++	 * of its objects always finds it (cpte_disk_free must not see NULL).  A BAD segment
++	 * with live objects refuses too: its objects are still named by DISK entries.
++	 */
++	spin_lock(&fc->lock);
++	if (fc->detaching) {
++		busy = true;	/* another detach holds this chunk */
++	} else {
++		for (seg = 0; seg < CPTE_SEG_NR && !busy; seg++) {
++			u32 w = READ_ONCE(fc->segtab[seg]);
++			enum cpte_seg_state s = seg_flags(w);
++
++			if (s != CPTE_SEG_FREE && s != CPTE_SEG_BAD)
++				busy = true;
++			else if (s == CPTE_SEG_BAD && seg_live(w))
++				busy = true;
++		}
++		/*
++		 * No allocation can start after this: cpte_seg_alloc() refuses while detaching.
++		 * The done mark the chunk carries at the decision (its drain's
++		 * sequence, 0 for none), for chunks_freed once the detach succeeds.  Under the lock
++		 * the mark is written under.
++		 */
++		if (!busy) {
++			fc->detaching = true;
++			dseq = READ_ONCE(fc->drain_done) ? fc->draining : 0;
++		}
++	}
++	spin_unlock(&fc->lock);
++	if (busy)
++		return -EBUSY;
++	/*
++	 * A buffer bound to the chunk (its readers still hold it after a FREE) is found by
++	 * the walk.  The node locks are taken after the decision: an open that is already
++	 * past its lookup is seen here.
++	 */
++	if (spill_chunk_bound(fc)) {
++		spin_lock(&fc->lock);
++		fc->detaching = false;
++		spin_unlock(&fc->lock);
++		return -EBUSY;
++	}
++	/* Success: unpublish last, so every free that could name the chunk saw it registered. */
++	WARN_ON_ONCE(cpte_fchunk_unregister(id) != fc);
++	/* After fc->lock is dropped: it never nests with cpte_gc_lock (the note takes none). */
++	cpte_gc_note_cons_detach(dseq);
++	*fcp = fc;
++	return 0;
++}
+diff --git a/mm/internal.h b/mm/internal.h
+index c7eda8404..63f5c5dac 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -1854,4 +1854,10 @@ static inline bool can_spin_trylock(void)
+ bool file_is_dev_zero(const struct file *file);
+ 
+ 
++/* Swap-file extents for CPTE_FILE chunks (mm/swapfile.c). */
++struct swap_info_struct;
++struct file;
++sector_t swap_extent_sector(struct swap_info_struct *sis, pgoff_t offset);
++void destroy_swap_extents(struct swap_info_struct *sis, struct file *swap_file);
++
+ #endif	/* __MM_INTERNAL_H */
+diff --git a/mm/swapfile.c b/mm/swapfile.c
+index c2af13eb1..3269cfbf1 100644
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -328,6 +328,19 @@ offset_to_swap_extent(struct swap_info_struct *sis, unsigned long offset)
+ 	BUG();
+ }
+ 
++/*
++ * The sector (512-byte units, as swap_folio_sector()) of swap page @offset of a
++ * swap file that is not in swap_info[] (a CPTE_FILE chunk).  The caller checks
++ * the range against sis->max: offset_to_swap_extent() is defined only for
++ * offsets the extents map.
++ */
++sector_t swap_extent_sector(struct swap_info_struct *sis, pgoff_t offset)
++{
++	struct swap_extent *se = offset_to_swap_extent(sis, offset);
++
++	return (se->start_block + (offset - se->start_page)) << (PAGE_SHIFT - 9);
++}
++
+ sector_t swap_folio_sector(struct folio *folio)
+ {
+ 	struct swap_info_struct *sis = __swap_entry_to_info(folio->swap);
+@@ -2965,8 +2978,8 @@ static void drain_mmlist(void)
+ /*
+  * Free all of a swapdev's extent information
+  */
+-static void destroy_swap_extents(struct swap_info_struct *sis,
+-				 struct file *swap_file)
++void destroy_swap_extents(struct swap_info_struct *sis,
++			  struct file *swap_file)
+ {
+ 	while (!RB_EMPTY_ROOT(&sis->swap_extent_root)) {
+ 		struct rb_node *rb = sis->swap_extent_root.rb_node;
+-- 
+2.98.0
+

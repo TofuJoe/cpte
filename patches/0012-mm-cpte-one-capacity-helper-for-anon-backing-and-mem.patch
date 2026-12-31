@@ -1,0 +1,971 @@
+From 18383707f39047e65eeb01925913046584b5c144 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:06 +0000
+Subject: [PATCH 12/29] mm/cpte: one capacity helper for anon backing, and
+ memcg accounting
+
+Reclaim, the OOM killer and memcg ask "is there somewhere to put anon,
+and how much?" by looking at swap space: get_nr_swap_pages(),
+total_swap_pages and mem_cgroup_get_nr_swap_pages().  With cpte, the
+compressed RAM tier is a second answer, so those checks would stop
+scanning anon (or size the OOM badness) as if nothing could take it.
+
+Add <linux/anon_backing.h> with the two questions in one place:
+
+- liveness: anon_backing_present(), mem_cgroup_anon_backing_present()
+  and lruvec_anon_backing_present() say whether anon can go anywhere:
+  free swap, or the cpte store on.  A memcg also needs margin under
+  memory.swap.max; with that limit at 0 cpte is off for the memcg.
+- size: nr_anon_backing_pages() and nr_anon_backing_total() add the
+  disk tier's free room and the RAM tier's share, at the measured
+  compression ratio, to the swap space (cpte_avail_pages(), which is 0
+  with the store off).  Only their magnitude matters.
+
+cpte_anon_store_on() and cpte_avail_pages() are exported for the modular
+GPU shrinkers.
+
+Three reclaim checks read the liveness question when the store is on:
+
+- can_reclaim_anon_pages() asks anon_backing_present() without a memcg
+  and mem_cgroup_anon_backing_present() with one;
+- can_age_anon_pages() asks lruvec_anon_backing_present();
+- get_swappiness() asks mem_cgroup_anon_backing_present() whether the
+  memcg has room before it returns 0 for lack of swap.
+
+Each keeps its swap-only test while the store is off: free swap
+(get_nr_swap_pages() > 0 without a memcg, mem_cgroup_get_nr_swap_pages()
+> 0 with one), total_swap_pages > 0, and mem_cgroup_get_nr_swap_pages()
+>= MIN_LRU_BATCH.  With CONFIG_CPTE=n cpte_anon_store_on() is a stub
+that returns false, so each check is the test it was before.
+
+The OOM killer's totalpages (constrained_alloc()), the totalpages of
+/proc/PID/oom_score and memcg's swap-including limit
+(mem_cgroup_get_max()) use nr_anon_backing_total() instead of
+total_swap_pages; with CONFIG_CPTE=n it is total_swap_pages.  SwapTotal,
+SwapFree, total_swap_pages and CommitLimit do not change: stored pages
+never appear as swap there.  mem_cgroup_get_nr_swap_pages() stays as it
+is.  cpte's own swap room, the least room on the chain of memory.swap
+counters up the tree, is mem_cgroup_cpte_swap_room().
+
+Charge stored pages to their memory cgroup:
+
+- each stored page is one page of memory.swap, so memory.swap.max
+  limits what a cgroup can store (not with cgroup v1's memsw
+  accounting);
+- the compressed bytes in RAM are charged as kernel memory;
+- memory.stat gains cpte (compressed bytes in RAM), cpted (pages
+  stored) and cpte_spill (bytes in the disk tier), and memory.stat and
+  /proc/vmstat the cpte_disk_refault event;
+- a fault charges its folio to the entry's memcg, so a page comes back
+  to the cgroup that stored it.
+
+/proc/meminfo gains Cpte, Cpted, CpteSpill, CpteSpillFile and CpteMeta.
+They are documented in Documentation/admin-guide/mm/cpte.rst
+("Overview", "/proc/meminfo"), added later in this series.
+
+The three memcg stat items MEMCG_CPTE_B, MEMCG_CPTED and
+MEMCG_CPTE_SPILL exist in every config, as MEMCG_ZSWAP_B,
+MEMCG_ZSWAPPED and MEMCG_ZSWAP_INCOMP do; only their memory.stat lines
+depend on CONFIG_CPTE (with CONFIG_CPTE=n they stay 0 and are not
+shown).  The meminfo lines and the charge helpers are compiled only
+with CONFIG_CPTE.  With CONFIG_CPTE=n the reclaim checks, the OOM
+totals and the memcg limit give the values they gave before.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ fs/proc/base.c                |   3 +-
+ fs/proc/meminfo.c             |  16 +++
+ include/linux/anon_backing.h  |  93 +++++++++++++++
+ include/linux/cpte.h          |  30 +++++
+ include/linux/memcontrol.h    |  66 +++++++++++
+ include/linux/vm_event_item.h |   3 +
+ mm/cpte.c                     |  86 ++++++++++++++
+ mm/cpte_internal.h            |  49 ++++++++
+ mm/memcontrol.c               | 205 +++++++++++++++++++++++++++++++++-
+ mm/oom_kill.c                 |   8 +-
+ mm/vmscan.c                   |  34 ++++--
+ mm/vmstat.c                   |   3 +
+ 12 files changed, 580 insertions(+), 16 deletions(-)
+ create mode 100644 include/linux/anon_backing.h
+
+diff --git a/fs/proc/base.c b/fs/proc/base.c
+index 7685660c3..a8619653d 100644
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -49,6 +49,7 @@
+  */
+ 
+ #include <linux/uaccess.h>
++#include <linux/anon_backing.h>
+ 
+ #include <linux/errno.h>
+ #include <linux/time.h>
+@@ -582,7 +583,7 @@ static const struct file_operations proc_lstats_operations = {
+ static int proc_oom_score(struct seq_file *m, struct pid_namespace *ns,
+ 			  struct pid *pid, struct task_struct *task)
+ {
+-	unsigned long totalpages = totalram_pages() + total_swap_pages;
++	unsigned long totalpages = totalram_pages() + nr_anon_backing_total();
+ 	unsigned long points = 0;
+ 	long badness;
+ 
+diff --git a/fs/proc/meminfo.c b/fs/proc/meminfo.c
+index b2813ff13..87ca1867b 100644
+--- a/fs/proc/meminfo.c
++++ b/fs/proc/meminfo.c
+@@ -18,6 +18,7 @@
+ #include <linux/cma.h>
+ #endif
+ #include <linux/zswap.h>
++#include <linux/cpte.h>
+ #include <asm/page.h>
+ #include "internal.h"
+ 
+@@ -88,6 +89,21 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
+ 
+ 	show_val_kb(m, "SwapTotal:      ", i.totalswap);
+ 	show_val_kb(m, "SwapFree:       ", i.freeswap);
++#ifdef CONFIG_CPTE
++	{
++		unsigned long ram_bytes, pages, meta_bytes;
++		u64 spill_bytes, spill_file_bytes;
++
++		cpte_meminfo(&ram_bytes, &pages, &meta_bytes, &spill_bytes,
++			     &spill_file_bytes);
++		/* Already in kB: show_val_kb() would take pages. */
++		seq_printf(m, "Cpte:           %8lu kB\n", ram_bytes >> 10);
++		seq_printf(m, "Cpted:          %8lu kB\n", pages << (PAGE_SHIFT - 10));
++		seq_printf(m, "CpteSpill:      %8llu kB\n", spill_bytes >> 10);
++		seq_printf(m, "CpteSpillFile:  %8llu kB\n", spill_file_bytes >> 10);
++		seq_printf(m, "CpteMeta:       %8lu kB\n", meta_bytes >> 10);
++	}
++#endif
+ #ifdef CONFIG_ZSWAP
+ 	show_val_kb(m, "Zswap:          ", zswap_total_pages());
+ 	seq_printf(m,  "Zswapped:       %8lu kB\n",
+diff --git a/include/linux/anon_backing.h b/include/linux/anon_backing.h
+new file mode 100644
+index 000000000..1ab18d273
+--- /dev/null
++++ b/include/linux/anon_backing.h
+@@ -0,0 +1,93 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_ANON_BACKING_H
++#define _LINUX_ANON_BACKING_H
++
++#include <linux/cpte.h>
++#include <linux/memcontrol.h>
++#include <linux/mm.h>
++#include <linux/swap.h>
++#include <linux/vmstat.h>
++
++/*
++ * "Is there somewhere to put anon?"  Swap space was the only
++ * answer.  With cpte the compressed RAM tier is another.  Two questions use these:
++ *
++ *  - liveness (anon_backing_present, lruvec_anon_backing_present): can anon go anywhere at
++ *    all?  With cpte on, yes, whatever the room; a memcg answers with its memory.swap.max
++ *    margin.
++ *  - size (nr_anon_backing_pages, nr_anon_backing_total):
++ *    how much could be pushed out?  The disk's room plus the RAM tier's share, at the
++ *    measured ratio (cpte_avail_pages).  Only its magnitude matters.
++ *
++ * Deliberately NOT changed by cpte: SwapTotal, SwapFree, total_swap_pages (as a
++ * global), CommitLimit.  cpte pages never appear as swap there; a synthetic
++ * swap total in SwapTotal was a real bug elsewhere.
++ */
++
++/*
++ * Pages of anon that could go somewhere right now (size): swap space plus the cpte
++ * term.  Only its sign matters to the GPU shrinkers; it is not an exact count.
++ */
++static inline unsigned long nr_anon_backing_pages(void)
++{
++	unsigned long anon = global_node_page_state(NR_ACTIVE_ANON) +
++			     global_node_page_state(NR_INACTIVE_ANON);
++
++	return get_nr_swap_pages() + cpte_avail_pages(anon);
++}
++
++/*
++ * The same answer as a total, for the OOM scale: how much anon could be pushed
++ * out, not how much is free.  cpte's term is 0 when cpte is off.
++ */
++static inline unsigned long nr_anon_backing_total(void)
++{
++	return total_swap_pages + cpte_avail_pages(totalram_pages());
++}
++
++/*
++ * Liveness, global: anon can go to swap or to the cpte store.  Free swap is read as
++ * can_reclaim_anon_pages() read it before cpte (get_nr_swap_pages()).
++ */
++static inline bool anon_backing_present(void)
++{
++	return get_nr_swap_pages() > 0 || cpte_anon_store_on();
++}
++
++#if defined(CONFIG_MEMCG) && defined(CONFIG_SWAP)
++/*
++ * The memcg liveness: anon can go to swap or to cpte, and memory.swap.max leaves margin.
++ * Defined in memcontrol.c, with the swap charge code (CONFIG_SWAP).  A NULL memcg gives the
++ * global answer.  Without swap the global answer below is false: no swap pages, and cpte
++ * needs swap.
++ */
++bool mem_cgroup_anon_backing_present(struct mem_cgroup *memcg);
++#else
++static inline bool mem_cgroup_anon_backing_present(struct mem_cgroup *memcg)
++{
++	return anon_backing_present();
++}
++#endif
++
++/*
++ * Is there somewhere for this lruvec's anon to go, for the aging decision?
++ * A memcg answers for itself: its memory.swap.max margin and
++ * its own cpte term.  The root and no memcg keep the global answer.
++ */
++#ifdef CONFIG_MEMCG
++static inline bool lruvec_anon_backing_present(struct lruvec *lruvec)
++{
++	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
++
++	if (!memcg || mem_cgroup_is_root(memcg))
++		return anon_backing_present();
++	return mem_cgroup_anon_backing_present(memcg);
++}
++#else
++static inline bool lruvec_anon_backing_present(struct lruvec *lruvec)
++{
++	return anon_backing_present();
++}
++#endif
++
++#endif /* _LINUX_ANON_BACKING_H */
+diff --git a/include/linux/cpte.h b/include/linux/cpte.h
+index 9376e1156..4cd83401a 100644
+--- a/include/linux/cpte.h
++++ b/include/linux/cpte.h
+@@ -73,11 +73,41 @@ unsigned long cpte_swap_count(softleaf_t entry);
+  * mm/.
+  */
+ void cpte_zap_entry(softleaf_t entry);
++/*
++ * Liveness: is the cpte store on (ctab enabled and the store mode set)?  Anon can then go to it,
++ * whatever the store's room; reclaim asks this, bounded by memory.swap.max in a memcg
++ * (anon_backing.h).
++ */
++bool cpte_anon_store_on(void);
++/*
++ * Pages of anon (@nr_anon_lru pages on the anon LRUs) that could be pushed out: the disk's free room
++ * plus the anon the RAM tier would hold, at the measured compression ratio.  0 when cpte is off.  Only
++ * its magnitude matters (TTM, OOM scaling); use it through anon_backing.h, not directly.
++ */
++unsigned long cpte_avail_pages(unsigned long nr_anon_lru);
++/*
++ * /proc/meminfo: compressed bytes in RAM, pages represented in RAM or FILL, the
++ * ctab's own metadata bytes, and (if @spill_bytes is not NULL) the disk tier's
++ * live object bytes and the bytes of its attached chunk files.
++ */
++void cpte_meminfo(unsigned long *ram_bytes, unsigned long *pages,
++		  unsigned long *meta_bytes, u64 *spill_bytes,
++		  u64 *spill_file_bytes);
+ #else
+ static inline unsigned long cpte_swap_count(softleaf_t entry)
+ {
+ 	return 1;
+ }
++
++static inline bool cpte_anon_store_on(void)
++{
++	return false;
++}
++
++static inline unsigned long cpte_avail_pages(unsigned long nr_anon_lru)
++{
++	return 0;
++}
+ #endif
+ 
+ #endif /* _LINUX_CPTE_H */
+diff --git a/include/linux/memcontrol.h b/include/linux/memcontrol.h
+index 69e1bcc67..4cb2a291f 100644
+--- a/include/linux/memcontrol.h
++++ b/include/linux/memcontrol.h
+@@ -41,6 +41,9 @@ enum memcg_stat_item {
+ 	MEMCG_ZSWAP_B,
+ 	MEMCG_ZSWAPPED,
+ 	MEMCG_ZSWAP_INCOMP,
++	MEMCG_CPTE_B,		/* cpte: compressed bytes held in RAM */
++	MEMCG_CPTED,		/* cpte: pages represented (RAM, FILL, in flight) */
++	MEMCG_CPTE_SPILL,	/* cpte: bytes of published DISK objects (header + clen) */
+ 	MEMCG_NR_STAT,
+ };
+ 
+@@ -1968,6 +1971,69 @@ static inline bool mem_cgroup_zswap_writeback_enabled(const struct mem_cgroup *m
+ }
+ #endif
+ 
++/*
++ * cpte memcg charges.  The swap page is charged at store prepare and refused
++ * when memory.swap.max would be exceeded; the RAM bytes are charged forced at
++ * commit, as zswap's are.  All take the chunk's objcg, which is NULL for the
++ * root cgroup and is never charged.
++ */
++#if defined(CONFIG_MEMCG) && defined(CONFIG_CPTE)
++int obj_cgroup_charge_cpte_swap(struct obj_cgroup *objcg);
++void obj_cgroup_uncharge_cpte_swap(struct obj_cgroup *objcg);
++unsigned long mem_cgroup_cpte_swap_room(struct mem_cgroup *memcg);
++void obj_cgroup_charge_cpte_ram(struct obj_cgroup *objcg, size_t size);
++void obj_cgroup_uncharge_cpte_ram(struct obj_cgroup *objcg, size_t size);
++void obj_cgroup_cpte_spill(struct obj_cgroup *objcg, long bytes);
++unsigned long mem_cgroup_cpte_margin(struct mem_cgroup *memcg);
++int mem_cgroup_cpte_charge_folio(struct folio *folio,
++				 struct obj_cgroup *objcg,
++				 struct mm_struct *mm, gfp_t gfp);
++#else
++static inline int obj_cgroup_charge_cpte_swap(struct obj_cgroup *objcg)
++{
++	return 0;
++}
++
++static inline void obj_cgroup_uncharge_cpte_swap(struct obj_cgroup *objcg)
++{
++}
++
++/*
++ * No memcg, so no charge to bound: callers pass NULL, which cpte_grow_nostore() never asks
++ * about.
++ */
++static inline unsigned long mem_cgroup_cpte_swap_room(struct mem_cgroup *memcg)
++{
++	return ULONG_MAX;
++}
++
++static inline void obj_cgroup_charge_cpte_ram(struct obj_cgroup *objcg,
++					      size_t size)
++{
++}
++
++static inline void obj_cgroup_uncharge_cpte_ram(struct obj_cgroup *objcg,
++						size_t size)
++{
++}
++
++static inline void obj_cgroup_cpte_spill(struct obj_cgroup *objcg, long bytes)
++{
++}
++
++static inline unsigned long mem_cgroup_cpte_margin(struct mem_cgroup *memcg)
++{
++	return 0;
++}
++
++static inline int mem_cgroup_cpte_charge_folio(struct folio *folio,
++					       struct obj_cgroup *objcg,
++					       struct mm_struct *mm, gfp_t gfp)
++{
++	return mem_cgroup_charge(folio, mm, gfp);
++}
++#endif
++
+ 
+ /* Cgroup v1-related declarations */
+ 
+diff --git a/include/linux/vm_event_item.h b/include/linux/vm_event_item.h
+index 2628ccda0..0422a9978 100644
+--- a/include/linux/vm_event_item.h
++++ b/include/linux/vm_event_item.h
+@@ -179,6 +179,9 @@ enum vm_event_item { PGPGIN, PGPGOUT, PSWPIN, PSWPOUT,
+ 		NRSWPIN,
+ 		NRSWPOUT,
+ #endif /* CONFIG_SWAP */
++#ifdef CONFIG_CPTE
++		CPTE_DISK_REFAULT,	/* a DISK object loaded into a folio (cpte_disk_refault) */
++#endif
+ 		NR_VM_EVENT_ITEMS
+ };
+ 
+diff --git a/mm/cpte.c b/mm/cpte.c
+index 968b70ad6..4eed0363b 100644
+--- a/mm/cpte.c
++++ b/mm/cpte.c
+@@ -83,6 +83,7 @@
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
+ #include <linux/swap.h>
++#include <linux/anon_backing.h>
+ #include <linux/scatterlist.h>
+ #include <linux/seq_file.h>
+ #include <linux/shrinker.h>
+@@ -2123,3 +2124,88 @@ vm_fault_t do_cpte_page(struct vm_fault *vmf)
+ 	}
+ 	return cpte_fault_install(vmf, cid, e, folio, &ref);
+ }
++
++
++/*
++ * The disk term of the anon backing: the free segments of the
++ * attached chunks, each 16 pages of raw objects.  Without it an incompressible
++ * anon, which the estimate refuses, is not reclaimable at all, and the disk tier
++ * could never take a direct object.  It is global, not per memcg: a memcg's share
++ * of the disk is not tracked yet.
++ */
++static unsigned long cpte_disk_avail(void)
++{
++	/*
++	 * A fenced chunk's FREE segments take no object (cpte_disk_fenced_free).
++	 * The GC's reserve is not room either (cpte_disk_room_segs).
++	 */
++	return (unsigned long)cpte_disk_room_segs() * CPTE_FILE_SEG_PAGES;
++}
++
++
++/*
++ * Liveness (the reclaim questions, anon_backing.h): anon can go to the cpte store whenever cpte is
++ * on.  There is no closed answer; the
++ * store refuses what it cannot hold (a no-room POOR), and a refusal is a compression, not a verdict.
++ */
++bool cpte_anon_store_on(void)
++{
++	return cpte_ctab_enabled() && READ_ONCE(cpte_store_mode);
++}
++EXPORT_SYMBOL_GPL(cpte_anon_store_on);	/* the modular GEM shrinkers ask it */
++
++/*
++ * The size answers: what anon could be pushed out, not what is free.  The
++ * disk's free room, plus the anon LRU pages that the RAM tier would hold: nr * (1 - 1/ratio) with the
++ * global ratio.  Plain reads, no locks.  The memcg answer is bounded by memory.swap.max (memcontrol.c).
++ */
++static unsigned long cpte_ram_part(unsigned long nr_anon_lru)
++{
++	unsigned long ratio = max_t(unsigned long, atomic_long_read(&cpte_ratio), CPTE_RATIO_ONE);
++
++	return nr_anon_lru - nr_anon_lru * CPTE_RATIO_ONE / ratio;
++}
++
++/* Exported: modular GPU shrinkers (i915, ttm) reach it through nr_anon_backing_pages(). */
++unsigned long cpte_avail_pages(unsigned long nr_anon_lru)
++{
++	if (!cpte_anon_store_on())
++		return 0;
++	return cpte_disk_avail() + cpte_ram_part(nr_anon_lru);
++}
++EXPORT_SYMBOL_GPL(cpte_avail_pages);
++
++/*
++ * /proc/meminfo: RAM-tier bytes, pages represented, ctab
++ * metadata bytes, and the disk tier.  @spill_bytes is the live object bytes of
++ * every segment that is not FREE (debugfs cpte/spill spill_live_bytes), not the
++ * GC's gc_live_bytes, which leaves out the OPEN, IN_FLIGHT, BAD, quarantined and
++ * resubmit-held segments.  An object a store appends to an open
++ * staging buffer counts from its append, before its write: its entry is DISK and
++ * names the segment.  An object the spill move or the GC writes counts from its
++ * commit, after the write, when its entry switches to the segment; until then it
++ * counts where it was (RAM tier, or its old segment).
++ * cpte_spill_totals() sums the segment table's live counts under RCU, with no
++ * lock, so a /proc reader never waits on the spill, the GC or a detach; its cost
++ * is one word per attached segment (4096 per chunk).  @spill_file_bytes is the
++ * attached segments' bytes (cpte_disk_attached_segs, an atomic), the measure the
++ * sizing code compares (spill/attached_bytes): a chunk file holds that plus its
++ * header page and a tail shorter than a segment.  The sizing tick passes NULL:
++ * it reads only the RAM-tier values, every second.
++ */
++void cpte_meminfo(unsigned long *ram_bytes, unsigned long *pages,
++		  unsigned long *meta_bytes, u64 *spill_bytes,
++		  u64 *spill_file_bytes)
++{
++	struct cpte_disk_totals t;
++
++	*ram_bytes = atomic_long_read(&cpte_ram_live);
++	*pages = atomic_long_read(&cpte_pages_live);
++	*meta_bytes = cpte_ctab_meta_bytes();
++	if (!spill_bytes)
++		return;
++	cpte_spill_totals(&t);
++	*spill_bytes = t.spill_live_bytes;
++	*spill_file_bytes = (u64)atomic_long_read(&cpte_disk_attached_segs) *
++			    CPTE_STAGE_BYTES;
++}
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+index f943bb321..8e57cd79a 100644
+--- a/mm/cpte_internal.h
++++ b/mm/cpte_internal.h
+@@ -518,8 +518,56 @@ struct cpte_fchunk {
+ 	 */
+ 	atomic_t nr_bad_live;
+ };
++long cpte_disk_room_segs(void);
++
++/* The disk tier over the attached chunks, for the GC trigger and cpte/spill. */
++struct cpte_disk_totals {
++	unsigned long attached_segs;	/* segments of all the attached chunks (nr_segs) */
++	unsigned long free_segs;	/* FREE segments of all of them (nr_free) */
++	unsigned long full_segs;	/* FULL segments of all of them */
++	unsigned long long full_bytes;	/* full_segs x 64 KiB: the used bytes of the FULL segments */
++	unsigned long long live_bytes;	/* the live bytes of those segments (16 B units) */
++	/*
++	 * The live object bytes of every segment that is not FREE (OPEN, IN_FLIGHT,
++	 * FULL, BAD; quarantined and resubmit-held ones included): the disk tier's size,
++	 * /proc/meminfo CpteSpill.  Not the GC's measure: live_bytes above
++	 * counts only the segments the GC can take, and leaves out exactly the ones a disk
++	 * error makes.
++	 */
++	unsigned long long spill_live_bytes;
++	/*
++	 * The usable chunks only (attached, not fenced, not detaching).  No pass can
++	 * use a fenced or a detaching chunk's segments, so the trigger, the stop and the watermark
++	 * count these.  The fields above stay for the readout.
++	 */
++	unsigned long u_attached_segs;
++	unsigned long u_free_segs;
++	unsigned long long u_full_bytes;
++	unsigned long long u_live_bytes;
++};
++void cpte_spill_totals(struct cpte_disk_totals *t);
+ struct ctab_entry;
+ 
++/*
++ * Staging buffers.  Per NUMA node,
++ * four 64 KiB buffers (and the GC's own), allocated at cpte init as order-4 pages
++ * (physically contiguous, so no vmap; lowmem on 64-bit, so page_address() works).  A buffer
++ * holds objects for one open segment:
++ *   FREE -> OPEN (stage_open) -> IN_FLIGHT (stage_seal) -> FREE (stage_complete
++ *   and the last reader).
++ * readers is 0 while FREE, and 1 from stage_open (the writer's own reference,
++ * dropped by stage_complete), and +1 per reader in flight.  A reader can only
++ * take a reference when it is nonzero: a FREE buffer never hands out data.
++ * The reference is taken at open, not seal, because direct-to-disk
++ * points an entry at the buffer while it is still OPEN: then
++ * -EAGAIN means the write has completed.
++ *
++ * Locks: the node lock (open and seal) is outside the buffer lock (append,
++ * state), which is outside the chunk's lock (seg_alloc).  Nothing is copied
++ * under a lock that a fault could take: the sources are kernel memory.
++ */
++#define CPTE_STAGE_BYTES	(64UL << 10)
++
+ enum cpte_stage_state {
+ 	CPTE_STAGE_FREE,
+ 	CPTE_STAGE_OPEN,
+@@ -679,6 +727,7 @@ enum cpte_room {
+ 
+ enum cpte_room cpte_spill_room_cause(int nid);
+ void cpte_spill_note_noroom(int nid, enum cpte_room cause);
++extern atomic_long_t cpte_disk_attached_segs;
+ 
+ #if IS_ENABLED(CONFIG_CPTE_FILE)
+ /* The hint at the store's room read and Q's state (cpte_file.c). */
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index 9762959b2..c1fcec88e 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -58,6 +58,7 @@
+ #include <linux/oom.h>
+ #include <linux/lockdep.h>
+ #include <linux/resume_user_mode.h>
++#include <linux/anon_backing.h>
+ #include <linux/psi.h>
+ #include <linux/seq_buf.h>
+ #include <linux/sched/isolation.h>
+@@ -459,6 +460,9 @@ static const unsigned int memcg_stat_items[] = {
+ 	MEMCG_ZSWAP_B,
+ 	MEMCG_ZSWAPPED,
+ 	MEMCG_ZSWAP_INCOMP,
++	MEMCG_CPTE_B,
++	MEMCG_CPTED,
++	MEMCG_CPTE_SPILL,
+ };
+ 
+ #define NR_MEMCG_NODE_STAT_ITEMS ARRAY_SIZE(memcg_node_stat_items)
+@@ -643,6 +647,9 @@ static const unsigned int memcg_vm_event_stat[] = {
+ 	NUMA_PTE_UPDATES,
+ 	NUMA_HINT_FAULTS,
+ #endif
++#ifdef CONFIG_CPTE
++	CPTE_DISK_REFAULT,
++#endif
+ };
+ 
+ #define NR_MEMCG_EVENTS ARRAY_SIZE(memcg_vm_event_stat)
+@@ -1622,6 +1629,11 @@ static const struct memory_stat memory_stats[] = {
+ 	{ "zswap",			MEMCG_ZSWAP_B			},
+ 	{ "zswapped",			MEMCG_ZSWAPPED			},
+ 	{ "zswap_incomp",		MEMCG_ZSWAP_INCOMP		},
++#endif
++#ifdef CONFIG_CPTE
++	{ "cpte",			MEMCG_CPTE_B			},
++	{ "cpted",			MEMCG_CPTED			},
++	{ "cpte_spill",			MEMCG_CPTE_SPILL		},
+ #endif
+ 	{ "file_mapped",		NR_FILE_MAPPED			},
+ 	{ "file_dirty",			NR_FILE_DIRTY			},
+@@ -1678,6 +1690,8 @@ static int memcg_page_state_unit(int item)
+ 	switch (item) {
+ 	case MEMCG_PERCPU_B:
+ 	case MEMCG_ZSWAP_B:
++	case MEMCG_CPTE_B:
++	case MEMCG_CPTE_SPILL:
+ 	case NR_SLAB_RECLAIMABLE_B:
+ 	case NR_SLAB_UNRECLAIMABLE_B:
+ 		return 1;
+@@ -1906,12 +1920,12 @@ unsigned long mem_cgroup_get_max(const struct mem_cgroup *memcg)
+ 			/* Calculate swap excess capacity from memsw limit */
+ 			unsigned long swap = READ_ONCE(memcg->memsw.max) - max;
+ 
+-			max += min(swap, (unsigned long)total_swap_pages);
++			max += min(swap, nr_anon_backing_total());
+ 		}
+ 	} else {
+ 		if (mem_cgroup_swappiness(memcg))
+ 			max += min(READ_ONCE(memcg->swap.max),
+-				   (unsigned long)total_swap_pages);
++				   nr_anon_backing_total());
+ 	}
+ 	return max;
+ }
+@@ -5472,6 +5486,43 @@ int mem_cgroup_swapin_charge_folio(struct folio *folio, unsigned short id,
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_CPTE
++/**
++ * mem_cgroup_cpte_charge_folio - charge a folio faulted in from a cpte entry
++ * @folio: the folio to charge
++ * @objcg: the entry's chunk objcg (NULL for the root cgroup)
++ * @mm: mm context of the faulting task
++ * @gfp: reclaim mode
++ *
++ * The entry's memcg pays for the folio it brings back, not the faulting mm:
++ * the compressed bytes were charged there.  Mirrors mem_cgroup_swapin_charge_folio();
++ * falls back to the mm's memcg if the entry's is offline or gone.
++ *
++ * Returns 0 on success. Otherwise, an error code is returned.
++ */
++int mem_cgroup_cpte_charge_folio(struct folio *folio, struct obj_cgroup *objcg,
++				 struct mm_struct *mm, gfp_t gfp)
++{
++	struct mem_cgroup *memcg = NULL;
++	int ret;
++
++	if (mem_cgroup_disabled())
++		return 0;
++
++	rcu_read_lock();
++	/* A NULL objcg is a root-cgroup chunk: its folio is root's. */
++	memcg = objcg ? obj_cgroup_memcg(objcg) : root_mem_cgroup;
++	if (!memcg || !css_tryget_online(&memcg->css))
++		memcg = get_mem_cgroup_from_mm(mm);
++	rcu_read_unlock();
++
++	ret = charge_memcg(folio, memcg, gfp);
++
++	css_put(&memcg->css);
++	return ret;
++}
++#endif
++
+ struct uncharge_gather {
+ 	struct obj_cgroup *objcg;
+ 	unsigned long nr_memory;
+@@ -6087,6 +6138,26 @@ long mem_cgroup_get_nr_swap_pages(const struct mem_cgroup *memcg)
+ 	return nr_swap_pages;
+ }
+ 
++/*
++ * Liveness: anon can go somewhere when swap has room or cpte is on.  Unlike the size,
++ * this reads no ratio and no room: the store refuses what it cannot hold, and that refusal is the
++ * store's, not a reason for reclaim to stop offering anon.  memory.swap.max leaves its margin: cpte
++ * charges memory.swap too, and memory.swap.max=0 turns cpte off for the memcg.
++ */
++bool mem_cgroup_anon_backing_present(struct mem_cgroup *memcg)
++{
++	if (!memcg)
++		return anon_backing_present();
++
++	if (!get_nr_swap_pages() && !cpte_anon_store_on())
++		return false;
++
++	if (!mem_cgroup_disabled() && !do_memsw_account())
++		return page_counter_margin(&memcg->swap) > 0;
++
++	return true;
++}
++
+ /**
+  * mem_cgroup_get_folio_swap_margin - get a folio's memcg swap margin
+  * @folio: folio whose memcg margin is queried
+@@ -6378,6 +6449,136 @@ void obj_cgroup_uncharge_zswap(struct obj_cgroup *objcg, size_t size)
+ 	rcu_read_unlock();
+ }
+ 
++#ifdef CONFIG_CPTE
++/*
++ * cpte memory.swap: one page per cpte page, RAM or FILL.  The
++ * charge is taken at store prepare, before anything is unmapped, and a refusal
++ * (memory.swap.max) makes the store SKIP at no cost.  It is released when the
++ * entry is freed, whether or not the store committed: an aborted entry is freed
++ * as soon as its restore walk ends, or when its last pin drops.  The swap
++ * counter is v2 only, as the swap charge is (do_memsw_account() is v1 memsw).
++ */
++int obj_cgroup_charge_cpte_swap(struct obj_cgroup *objcg)
++{
++	struct mem_cgroup *memcg;
++	struct page_counter *counter;
++
++	if (!objcg || obj_cgroup_is_root(objcg) || do_memsw_account())
++		return 0;
++
++	scoped_guard(rcu) {
++		memcg = obj_cgroup_memcg(objcg);
++		if (!page_counter_try_charge(&memcg->swap, 1, &counter)) {
++			memcg_memory_event(memcg, MEMCG_SWAP_MAX);
++			memcg_memory_event(memcg, MEMCG_SWAP_FAIL);
++			return -ENOMEM;
++		}
++		mod_memcg_state(memcg, MEMCG_SWAP, 1);
++		mod_memcg_state(memcg, MEMCG_CPTED, 1);
++	}
++	return 0;
++}
++
++void obj_cgroup_uncharge_cpte_swap(struct obj_cgroup *objcg)
++{
++	struct mem_cgroup *memcg;
++
++	if (!objcg || obj_cgroup_is_root(objcg) || do_memsw_account())
++		return;
++
++	rcu_read_lock();
++	memcg = obj_cgroup_memcg(objcg);
++	page_counter_uncharge(&memcg->swap, 1);
++	mod_memcg_state(memcg, MEMCG_SWAP, -1);
++	mod_memcg_state(memcg, MEMCG_CPTED, -1);
++	rcu_read_unlock();
++}
++
++/*
++ * The cpte swap room of @memcg, in pages.  It is the least room on the
++ * chain of memory.swap counters that obj_cgroup_charge_cpte_swap walks by page_counter_try_charge
++ * (the ancestors' limits count too), so 0 means a cpte store charged to @memcg is refused now and
++ * no grow can serve its charge.  With memsw accounting the cpte charge is not taken at all.
++ */
++unsigned long mem_cgroup_cpte_swap_room(struct mem_cgroup *memcg)
++{
++	unsigned long room = ULONG_MAX;
++	struct page_counter *c;
++
++	if (do_memsw_account())
++		return room;
++	for (c = &memcg->swap; c; c = c->parent) {
++		unsigned long usage = page_counter_read(c);
++		unsigned long max = READ_ONCE(c->max);
++
++		room = min(room, max > usage ? max - usage : 0UL);
++	}
++	return room;
++}
++
++/*
++ * cpte RAM bytes, charged at commit.  The store runs in reclaim, which must not
++ * recurse into reclaim for its own bookkeeping, and the folio it compressed is
++ * still charged: so the object is charged forced, as zswap's is.  Setting
++ * PF_MEMALLOC here does that for every reclaim entry point; the classic and
++ * MGLRU paths do not set it themselves.
++ */
++void obj_cgroup_charge_cpte_ram(struct obj_cgroup *objcg, size_t size)
++{
++	struct mem_cgroup *memcg;
++	unsigned int flags;
++
++	if (!objcg || obj_cgroup_is_root(objcg))
++		return;
++
++	flags = memalloc_noreclaim_save();
++	if (obj_cgroup_charge(objcg, GFP_KERNEL, size))
++		VM_WARN_ON_ONCE(1);
++	memalloc_noreclaim_restore(flags);
++
++	rcu_read_lock();
++	memcg = obj_cgroup_memcg(objcg);
++	mod_memcg_state(memcg, MEMCG_CPTE_B, size);
++	rcu_read_unlock();
++}
++
++void obj_cgroup_uncharge_cpte_ram(struct obj_cgroup *objcg, size_t size)
++{
++	struct mem_cgroup *memcg;
++
++	if (!objcg || obj_cgroup_is_root(objcg))
++		return;
++
++	obj_cgroup_uncharge(objcg, size);
++
++	rcu_read_lock();
++	memcg = obj_cgroup_memcg(objcg);
++	mod_memcg_state(memcg, MEMCG_CPTE_B, -size);
++	rcu_read_unlock();
++}
++
++/*
++ * cpte_spill: @bytes of a published DISK object (its header and clen) joins or leaves the
++ * owner's count.  The owner is the chunk's objcg, as for the RAM charge, so after a reparent
++ * the parent's count takes the change.  Unlike the RAM charge this does not touch the
++ * objcg's charge: the bytes are on disk, not in the memory the cgroup is charged for.
++ * Called from ctab_disk_add/ctab_disk_del, which hold no lock that mod_memcg_state cannot
++ * take (it does not sleep).  Root is skipped, as the RAM helpers skip it.
++ */
++void obj_cgroup_cpte_spill(struct obj_cgroup *objcg, long bytes)
++{
++	struct mem_cgroup *memcg;
++
++	if (!objcg || obj_cgroup_is_root(objcg))
++		return;
++
++	rcu_read_lock();
++	memcg = obj_cgroup_memcg(objcg);
++	mod_memcg_state(memcg, MEMCG_CPTE_SPILL, bytes);
++	rcu_read_unlock();
++}
++#endif
++
+ bool mem_cgroup_zswap_writeback_enabled(const struct mem_cgroup *memcg)
+ {
+ 	/* if zswap is disabled, do not block pages going to the swapping device */
+diff --git a/mm/oom_kill.c b/mm/oom_kill.c
+index 5d48bd862..2b9bbc84b 100644
+--- a/mm/oom_kill.c
++++ b/mm/oom_kill.c
+@@ -45,6 +45,8 @@
+ #include <linux/mmu_notifier.h>
+ #include <linux/cred.h>
+ #include <linux/nmi.h>
++#include <linux/anon_backing.h>
++#include <linux/cpte.h>
+ 
+ #include <asm/tlb.h>
+ #include "internal.h"
+@@ -260,7 +262,7 @@ static enum oom_constraint constrained_alloc(struct oom_control *oc)
+ 	}
+ 
+ 	/* Default to all available memory */
+-	oc->totalpages = totalram_pages() + total_swap_pages;
++	oc->totalpages = totalram_pages() + nr_anon_backing_total();
+ 
+ 	if (!IS_ENABLED(CONFIG_NUMA))
+ 		return CONSTRAINT_NONE;
+@@ -275,7 +277,7 @@ static enum oom_constraint constrained_alloc(struct oom_control *oc)
+ 	 */
+ 	if (oc->nodemask &&
+ 	    !nodes_subset(node_states[N_MEMORY], *oc->nodemask)) {
+-		oc->totalpages = total_swap_pages;
++		oc->totalpages = nr_anon_backing_total();
+ 		for_each_node_mask(nid, *oc->nodemask)
+ 			oc->totalpages += node_present_pages(nid);
+ 		return CONSTRAINT_MEMORY_POLICY;
+@@ -288,7 +290,7 @@ static enum oom_constraint constrained_alloc(struct oom_control *oc)
+ 			cpuset_limited = true;
+ 
+ 	if (cpuset_limited) {
+-		oc->totalpages = total_swap_pages;
++		oc->totalpages = nr_anon_backing_total();
+ 		for_each_node_mask(nid, cpuset_current_mems_allowed)
+ 			oc->totalpages += node_present_pages(nid);
+ 		return CONSTRAINT_CPUSET;
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 951eac354..57c632828 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -65,6 +65,7 @@
+ #include <asm/div64.h>
+ 
+ #include <linux/swapops.h>
++#include <linux/anon_backing.h>
+ #include <linux/sched/sysctl.h>
+ 
+ #include <linux/cpte.h>
+@@ -427,19 +428,24 @@ static inline bool can_reclaim_anon_pages(struct mem_cgroup *memcg,
+ {
+ 	if (memcg == NULL) {
+ 		/*
+-		 * For non-memcg reclaim, is there space in any swap device?
+-		 * And under GFP_NOIO, is there enough swapcached anon to make
+-		 * scanning anon worthwhile?
++		 * For non-memcg reclaim, is there space for anon (swap or the
++		 * cpte RAM tier)?  And under GFP_NOIO, is there enough swapcached
++		 * anon to make scanning anon worthwhile?
+ 		 */
+-		if (get_nr_swap_pages() > 0 &&
++		if (anon_backing_present() &&
+ 		    !reclaimable_anon_is_low(memcg, nid, sc))
+ 			return true;
+ 	} else {
++		bool cpte_on = cpte_anon_store_on();
++
+ 		/*
+-		 * Is the memcg below its swap limit, and under GFP_NOIO does
+-		 * it have enough swapcached anon to make scanning worthwhile?
++		 * Does the memcg have room for anon under its swap limit (swap
++		 * or, with the cpte store on, the cpte RAM tier), and under
++		 * GFP_NOIO does it have enough swapcached anon to make scanning
++		 * worthwhile?  With the store off this is the swap-only test.
+ 		 */
+-		if (mem_cgroup_get_nr_swap_pages(memcg) > 0 &&
++		if ((cpte_on ? mem_cgroup_anon_backing_present(memcg) :
++			       mem_cgroup_get_nr_swap_pages(memcg) > 0) &&
+ 		    !reclaimable_anon_is_low(memcg, nid, sc))
+ 			return true;
+ 	}
+@@ -2921,8 +2927,13 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
+ static bool can_age_anon_pages(struct lruvec *lruvec,
+ 			       struct scan_control *sc)
+ {
+-	/* Aging the anon LRU is valuable if swap is present: */
+-	if (total_swap_pages > 0)
++	bool cpte_on = cpte_anon_store_on();
++
++	/*
++	 * Aging the anon LRU is valuable if swap is present, or, with the cpte
++	 * store on, if anon has somewhere to go:
++	 */
++	if (cpte_on ? lruvec_anon_backing_present(lruvec) : total_swap_pages > 0)
+ 		return true;
+ 
+ 	/* Also valuable if anon pages can be demoted: */
+@@ -3007,6 +3018,7 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
+ 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+ 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+ 	int swappiness = sc_swappiness(sc, memcg);
++	bool cpte_on = cpte_anon_store_on();
+ 
+ 	if (swappiness == SWAPPINESS_ANON_ONLY)
+ 		return swappiness;
+@@ -3014,8 +3026,10 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
+ 	if (!sc->may_swap)
+ 		return 0;
+ 
++	/* With the cpte store off, the swap-only test. */
+ 	if (!can_demote(pgdat->node_id, sc, memcg) &&
+-	    mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH)
++	    (cpte_on ? !mem_cgroup_anon_backing_present(memcg) :
++		       mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH))
+ 		return 0;
+ 
+ 	return swappiness;
+diff --git a/mm/vmstat.c b/mm/vmstat.c
+index c6beac6be..567ecadc7 100644
+--- a/mm/vmstat.c
++++ b/mm/vmstat.c
+@@ -1354,6 +1354,9 @@ const char * const vmstat_text[] = {
+ #ifdef CONFIG_NUMA
+ 	[I(PGSCAN_ZONE_RECLAIM_SUCCESS)]	= "zone_reclaim_success",
+ 	[I(PGSCAN_ZONE_RECLAIM_FAILED)]		= "zone_reclaim_failed",
++#endif
++#ifdef CONFIG_CPTE
++	[I(CPTE_DISK_REFAULT)]			= "cpte_disk_refault",
+ #endif
+ 	[I(PGINODESTEAL)]			= "pginodesteal",
+ 	[I(SLABS_SCANNED)]			= "slabs_scanned",
+-- 
+2.98.0
+

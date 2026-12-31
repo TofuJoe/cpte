@@ -1,0 +1,2670 @@
+From 840bd20fdca2425fd5a5fb3548932fa0ce79f19b Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:36 +0000
+Subject: [PATCH 23/29] mm/cpte: the attempted mark and the kill-time verify
+ walk
+
+When the store refuses a folio (it compresses poorly, or the tiers have
+no room), reclaim would try the same folio again on every pass, paying
+the compression each time, and the zone would keep counting it as
+reclaimable anon.  When memory then runs out, a stale refusal may hide
+memory that could now be stored.  The page flag PG_cpte_attempted,
+added earlier in this series, remembers the refusal.  Make reclaim and
+the allocator act on it, and add a pass before an OOM kill that checks
+the marked folios once more.
+
+PG_cpte_attempted (order-0 folios only) is set by the store refusals
+that need it, through cpte_attempted_mark(), and means: a store refused
+this folio and no access has been seen since.  This patch clears it on
+an access: folio_mark_accessed(), folio_referenced() (which walks every
+mapping of a marked folio, so that an access through any VMA counts)
+and the MGLRU page table walk (walk_update_folio()).  When the caller
+of shrink_folio_list() ignores references, the references of a marked
+folio are still looked at, so that an access since the mark clears it.
+The mark is also dropped when the folio goes to swap
+(folio_alloc_swap()) or to the unevictable or file LRU
+(lruvec_add_folio()), and when it is freed, uncharged or migrated.
+The per-lruvec and per-zone gauges of the marked folios, which come
+with the flag, move at each of these clears; the lruvec counts also
+follow the folios when a cgroup is reparented, and what is left of
+them is folded into the parent when the cgroup is freed.  With MGLRU,
+a marked folio's LRU_REFS bits hold a verified tag instead of a
+reference count, and a generation move keeps them while PG_referenced
+is clear.
+
+When no tier can take a marked anon folio in this reclaim, MGLRU's
+sort_folio() moves it on as ineligible, without isolation, rmap walk or
+store call, and zone_reclaimable_pages() no longer counts it (only
+under MGLRU, and only with no free swap, no demotion target and a disk
+tier that cannot take it), so that should_reclaim_retry() does not loop
+on memory that cannot be reclaimed.  should_reclaim_retry()'s zone loop
+moves into zones_retry_viable() for that.  While the disk tier waits
+for a grow, the thread that makes the grow's attach and is not granted
+the grow reserve leaves the marked folios out of that count as well
+(cpte_retry_drop()); every other task counts them as before.  A memcg
+reclaim call on such a closed lruvec scans file folios only when at
+least MIN_LRU_BATCH folios are marked and fewer unmarked anon folios
+are left (cpte_lruvec_noanon()).
+
+The verify walk: once out_of_memory() has a victim, it first runs one
+pass under oom_lock that offers the marked folios in the kill's scope
+(the cgroup's subtree, or the allocation's nodes) to reclaim again,
+through the normal store path.  If the pass stores a folio, that is
+progress and nothing is killed.  A sysrq OOM is not verified.  If the
+pass ended early because current has a fatal signal pending, current
+is the victim and no other task is killed.  The walk keeps its place in
+the MGLRU lists while it drops the lruvec lock for each offer, so the
+lists record the moves that can disturb it (folios spliced back by
+scan_folios(), a part-way inc_min_seq(), an lru_gen on/off switch).
+While a pass walks a closed lruvec, reclaim does not age it and
+evicts file folios only (cpte_verify_frozen()).  An allocator that
+loses the oom_lock trylock while a pass runs, and may do filesystem
+and IO, sleeps until the pass ends instead of one jiffy.  The walk
+needs MGLRU; with lru_gen switched off at run time it is off, and the
+classic priority-0 verify in shrink_folio_list() covers the marked
+folios.
+
+The verify walk's locking is documented in
+Documentation/admin-guide/mm/cpte.rst ("Requirements"; "Locking and
+lifetime rules": "Other locks and waits"), added later in this series.
+
+Without CONFIG_CPTE the new lru_gen_folio fields and the verify walk
+are not built, and the other new code in the shared files (the hooks
+above, the gauge updates in the memcg and allocator paths, the
+closed-lruvec tests in MGLRU) compiles to empty functions, to values
+that are always false or 0, or to the test of a flag that is never
+set.  The memcg offline path still looks up the two lruvecs it passes
+to the empty reparent hook.  should_reclaim_retry()'s zone loop moves
+into zones_retry_viable(), whose cpte branch tests a marked count that
+is always 0, and zone_reclaimable_pages() becomes a call of
+zone_reclaimable_pages_retry() with the same count.  The check in
+out_of_memory() for a dying current task is compiled out
+(cpte_oom_current_dying() returns false first when CONFIG_CPTE is not
+set), so nothing in this patch changes what is reclaimed or killed
+without CONFIG_CPTE.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ include/linux/cpte.h      |   27 +
+ include/linux/mm_inline.h |   26 +
+ include/linux/mmzone.h    |   36 ++
+ mm/cpte.c                 |  383 +++++++++++
+ mm/cpte_internal.h        |   26 +
+ mm/folio.c                |    3 +
+ mm/internal.h             |  152 +++++
+ mm/memcontrol.c           |   24 +
+ mm/oom_kill.c             |   53 ++
+ mm/page_alloc.c           |  104 ++-
+ mm/rmap.c                 |   11 +
+ mm/swapfile.c             |    5 +
+ mm/vmscan.c               | 1269 ++++++++++++++++++++++++++++++++++++-
+ 13 files changed, 2079 insertions(+), 40 deletions(-)
+
+diff --git a/include/linux/cpte.h b/include/linux/cpte.h
+index 9fa401593..fedbebb0d 100644
+--- a/include/linux/cpte.h
++++ b/include/linux/cpte.h
+@@ -263,4 +263,31 @@ static inline void cpte_q_alloc_mark(void)
+ }
+ #endif
+ 
++/*
++ * The access sites that clear PG_cpte_attempted.  A set mark
++ * means no access has been seen since the compression that did not store the folio; each site is
++ * one place where one is seen.  The order must match CPTE_ST_ATTEMPT_CLR_* (mm/cpte_internal.h).
++ */
++enum cpte_attempt_site {
++	CPTE_ATT_WALK,		/* MGLRU walk_update_folio() (mm/vmscan.c) */
++	CPTE_ATT_REF,		/* folio_referenced() after its rmap walk (mm/rmap.c) */
++	CPTE_ATT_ACCESSED,	/* folio_mark_accessed() (mm/folio.c) */
++	CPTE_ATT_NR,
++};
++
++#ifdef CONFIG_CPTE
++void __cpte_attempted_touch(struct folio *folio, enum cpte_attempt_site site);
++#else
++static inline void __cpte_attempted_touch(struct folio *folio, enum cpte_attempt_site site)
++{
++}
++#endif
++
++/* The hook: an access at @site clears a set mark (counted per site). */
++static inline void cpte_attempted_touch(struct folio *folio, enum cpte_attempt_site site)
++{
++	if (folio_test_cpte_attempted(folio))
++		__cpte_attempted_touch(folio, site);
++}
++
+ #endif /* _LINUX_CPTE_H */
+diff --git a/include/linux/mm_inline.h b/include/linux/mm_inline.h
+index ab69b9930..1a33c1451 100644
+--- a/include/linux/mm_inline.h
++++ b/include/linux/mm_inline.h
+@@ -432,12 +432,38 @@ static inline void folio_migrate_lru_refs(struct folio *new, const struct folio
+ }
+ #endif /* CONFIG_LRU_GEN */
+ 
++#ifdef CONFIG_CPTE
++void cpte_attempted_off_anon(struct folio *folio);
++#else
++static inline void cpte_attempted_off_anon(struct folio *folio)
++{
++}
++#endif
++
++/*
++ * A cpte mark (PG_cpte_attempted) is a store verdict on an evictable anon folio,
++ * and the per-zone gauge of marks is subtracted from the zone's anon LRU pages
++ * (zone_reclaimable_pages).  A folio that goes to the unevictable list (mlock, an unevictable
++ * mapping) or to the file LRU (MADV_FREE's lazyfree) is in neither anon count and is not
++ * offered to the store as anon, so its mark is dropped here, where every such move adds it to
++ * its new list.  Otherwise mark-then-mlock would leave the gauge above the evictable marks and
++ * clamp the zone's anon term to 0 while unmarked anon is reclaimable.  When the folio comes back
++ * (munlock) it is unmarked and counts as anon again.
++ */
++static __always_inline void cpte_lru_add_mark(struct folio *folio, enum lru_list lru)
++{
++	if (unlikely(folio_test_cpte_attempted(folio)) &&
++	    (lru == LRU_UNEVICTABLE || is_file_lru(lru)))
++		cpte_attempted_off_anon(folio);
++}
++
+ static __always_inline
+ void lruvec_add_folio(struct lruvec *lruvec, struct folio *folio)
+ {
+ 	enum lru_list lru = folio_lru_list(folio);
+ 
+ 	VM_WARN_ON_ONCE_FOLIO(!folio_matches_lruvec(folio, lruvec), folio);
++	cpte_lru_add_mark(folio, lru);
+ 
+ 	if (lru_gen_add_folio(lruvec, folio, false))
+ 		return;
+diff --git a/include/linux/mmzone.h b/include/linux/mmzone.h
+index d0cfd70cc..d92763d8e 100644
+--- a/include/linux/mmzone.h
++++ b/include/linux/mmzone.h
+@@ -571,6 +571,42 @@ struct lru_gen_folio {
+ 	u8 gen;
+ 	/* the list segment this lru_gen_folio belongs to */
+ 	u8 seg;
++#ifdef CONFIG_CPTE
++	/*
++	 * The kill phase of the cpte verify pass (mm/vmscan.c cpte_verify_marked): a marked
++	 * folio whose verified tag holds this phase was verified since the last kill in this
++	 * lruvec's scope.  Read and flipped only under oom_lock.
++	 */
++	u8 cpte_phase;
++	/*
++	 * Per zone, the anon folios scan_folios() failed to isolate and put back at the head of
++	 * their list, counted under the lruvec lock: the cpte verify walk's anchor, or a folio
++	 * it has not seen, may be one of them (cpte_verify_relocked).
++	 */
++	unsigned long cpte_spliced[MAX_NR_ZONES];
++	/*
++	 * Bumped under the lruvec lock each time inc_min_seq() stops part-way through the
++	 * oldest anon generation (it moves folios from the head, MAX_LRU_BATCH at a time), so
++	 * the cpte verify walk can tell a bound taken from the tail (cpte_verify_taken).
++	 */
++	unsigned long cpte_min_part;
++	/*
++	 * Bumped under the lruvec lock each time lru_gen_change_state() moves this lruvec's
++	 * folios between the generation lists and the classic ones, whatever their PG_lru:
++	 * the cpte verify walk's held folios move too (cpte_verify_relocked).  Bumped
++	 * before and after each move, so it is odd while a move is in progress (the move drops
++	 * the lock part-way).
++	 */
++	unsigned long cpte_switched;
++	/*
++	 * Kill safety: 1 while a kill-site verify pass walks this lruvec
++	 * (cpte_verify_lruvec).  Written under the lruvec lock and oom_lock, read without a lock by
++	 * reclaim (try_to_shrink_lruvec), which then leaves a closed lruvec alone: its sweeps only
++	 * moved the marked folios the walk had to chase.  No rule beside L1-L7: the flag
++	 * is a hint, and a stale 0 costs one more batch of reclaim, never a folio the walk misses.
++	 */
++	unsigned long cpte_verifying;
++#endif
+ 	/* per-node lru_gen_folio list for global reclaim */
+ 	struct hlist_nulls_node list;
+ };
+diff --git a/mm/cpte.c b/mm/cpte.c
+index a417be87f..e7e583e59 100644
+--- a/mm/cpte.c
++++ b/mm/cpte.c
+@@ -410,6 +410,50 @@ static void cpte_marked_mod(struct folio *folio, long d)
+ 	rcu_read_unlock();
+ }
+ 
++/* The marked folios charged to @lruvec's memcg on its node (never negative). */
++unsigned long cpte_lruvec_marked(struct lruvec *lruvec)
++{
++	return max(atomic_long_read(&lruvec->cpte_lruvec_state.nr_marked), 0L);
++}
++EXPORT_SYMBOL_IF_KUNIT(cpte_lruvec_marked);
++
++/*
++ * @memcg's folios on node @nid move to @parent's lists (lru_gen_reparent_memcg,
++ * lru_reparent_memcg), and its objcg to @parent: the marked count goes with them.  Called by
++ * memcg_reparent_objcgs() under both lruvec locks and objcg_lock, before the objcg switch.
++ */
++void cpte_marked_reparent(struct lruvec *child, struct lruvec *parent)
++{
++	long nr = atomic_long_xchg(&child->cpte_lruvec_state.nr_marked, 0);
++
++	atomic_long_add(nr, &parent->cpte_lruvec_state.nr_marked);
++}
++
++/*
++ * A dead memcg's lruvec, at its css_free (an RCU grace period after its offline): a gauge
++ * move that resolved the child's lruvec before the reparent's objcg switch and added after the
++ * transfer left its delta here.  The folio is the parent's now, so the delta is too.  If the parent
++ * is dead as well, its own css_free (after this one: the child holds a reference) folds it on.
++ * Lifetime: this fold is a rule of its own, outside L1-L7 (those cover the ctab entries
++ * and the PTL).  The grace period is what ends the moves: each one runs under rcu_read_lock.
++ */
++void cpte_marked_fold(struct lruvec *child, struct lruvec *parent)
++{
++	cpte_marked_reparent(child, parent);
++}
++
++/* The marked folios on node @nid, all zones (never negative). */
++unsigned long cpte_marked_node(int nid)
++{
++	long sum = 0;
++	int zid;
++
++	for (zid = 0; zid < MAX_NR_ZONES; zid++)
++		sum += atomic_long_read(&cpte_marked[nid][zid]);
++	return max(sum, 0L);
++}
++EXPORT_SYMBOL_IF_KUNIT(cpte_marked_node);
++
+ /*
+  * While a folio is marked and PG_referenced is clear, its LRU_REFS
+  * bits hold no reference count (lru_get_refs_flags() reads 0 without PG_referenced), and the
+@@ -470,6 +514,345 @@ void cpte_attempted_drop(struct folio *folio)
+ }
+ EXPORT_SYMBOL_IF_KUNIT(cpte_attempted_drop);
+ 
++/*
++ * @folio, marked, is being added to the unevictable list or the file LRU, under
++ * its lruvec lock (cpte_lru_add_mark in lruvec_add_folio).  Drop the mark and its gauge entry:
++ * the zone's anon LRU pages no longer hold it, and the mark is a verdict for the anon store.
++ */
++void cpte_attempted_off_anon(struct folio *folio)
++{
++	if (folio_test_clear_cpte_attempted(folio)) {
++		cpte_tag_clear(folio, false);
++		cpte_marked_mod(folio, -1);
++		cpte_count(CPTE_ST_ATTEMPT_CLEAR, 1);
++		cpte_count(CPTE_ST_K_OFFANON_DROP, 1);
++	}
++}
++
++/*
++ * An access at @site clears a set mark.  The caller tests the
++ * flag first (cpte_attempted_touch); the clear is counted per site.  The counter index is the
++ * site's offset from CPTE_ST_ATTEMPT_CLR_WALK, so the two enums must keep the same order.
++ */
++static_assert(CPTE_ST_ATTEMPT_CLR_REF - CPTE_ST_ATTEMPT_CLR_WALK ==
++	      CPTE_ATT_REF - CPTE_ATT_WALK);
++static_assert(CPTE_ST_ATTEMPT_CLR_ACCESSED - CPTE_ST_ATTEMPT_CLR_WALK ==
++	      CPTE_ATT_ACCESSED - CPTE_ATT_WALK);
++static_assert(CPTE_ATT_ACCESSED + 1 == CPTE_ATT_NR);
++
++void __cpte_attempted_touch(struct folio *folio, enum cpte_attempt_site site)
++{
++	if (folio_test_clear_cpte_attempted(folio)) {
++		cpte_tag_clear(folio, false);	/* as in cpte_attempted_drop() */
++		cpte_marked_mod(folio, -1);
++		cpte_count(CPTE_ST_ATTEMPT_CLR_WALK + site, 1);
++	}
++}
++EXPORT_SYMBOL_IF_KUNIT(__cpte_attempted_touch);
++
++/*
++ * The free path's clear of the mark.  PAGE_FLAGS_CHECK_AT_PREP clears the flag in
++ * __free_pages_prepare() without a test, so a marked folio that is freed (unmapped, migrated: the
++ * mark is not copied to the new folio, collapsed into a THP, the task exits) would stay in the
++ * gauge for ever.  The folio's count is 0 here, so no hook can clear the flag concurrently and a
++ * plain test is enough.  The flag itself is still cleared by the free path, as before.
++ */
++void cpte_attempted_freed(struct folio *folio)
++{
++	cpte_marked_mod(folio, -1);
++}
++
++/*
++ * @folio leaves its memcg (uncharge_folio before its free, mem_cgroup_migrate for the old
++ * folio of a migration, which is freed after it), with its memcg still set.  A set mark is dropped
++ * here, so that the lruvec share of the gauge moves on the lruvec it was added to (see
++ * cpte_marked_lruvec); the free path then finds the flag clear.  The test-and-clear makes one move
++ * per mark even if a hook raced it; a hook that cleared first and resolves its lruvec after the
++ * memcg is cleared would move the wrong lruvec, but no hook can reach the folio here: count 0 at a
++ * free's uncharge, a new folio at a failed page-cache insert, an isolated unmapped folio at a
++ * memory failure, and a locked, isolated, unmapped folio whose mapping points at the new folio in
++ * a migration.  Not counted as a clear (attempted_clear): it is the free's move, made earlier.
++ *
++ * The flag is read first with a plain test.  In every context above no marker can set the
++ * flag concurrently, so a clear bit stays clear, and the plain test saves the locked RMW that the
++ * atomic clear would make on every unmarked folio.  A set bit still goes to the test-and-clear,
++ * which makes the one move.
++ */
++void cpte_attempted_uncharged(struct folio *folio)
++{
++	if (folio_test_cpte_attempted(folio) && folio_test_clear_cpte_attempted(folio))
++		cpte_marked_mod(folio, -1);
++}
++
++void cpte_verify_test_counted(const struct cpte_verify_walk_counts *t)
++{
++	cpte_count(CPTE_ST_K_WALK_REARM, t->rearmed);
++	cpte_count(CPTE_ST_K_WALK_REANCHOR, t->reanchored);
++	cpte_count(CPTE_ST_K_WALK_LAPPED, t->lapped);
++	cpte_count(CPTE_ST_K_REARM_GEN, t->rearm_gen);
++	cpte_count(CPTE_ST_K_REARM_PART, t->rearm_part);
++	cpte_count(CPTE_ST_K_REARM_WS, t->rearm_ws);
++	cpte_count(CPTE_ST_K_WALK_UNARMED, t->unarmed);
++	cpte_stat_max(CPTE_ST_K_WALK_VISIT_MAX, t->visit_max);
++	cpte_count(CPTE_ST_K_ISO_TAG0, t->iso_tag0);
++	cpte_count(CPTE_ST_K_ISO_REF, t->iso_ref);
++	cpte_count(CPTE_ST_K_ISO_OTHER, t->iso_other);
++	cpte_count(CPTE_ST_K_TAG0_UNOFFERED, t->unoffered);
++	cpte_count(CPTE_ST_K_REARM_SPLICE, t->rearm_splice);
++	cpte_count(CPTE_ST_K_WALK_GENNEG, t->gen_neg);
++	cpte_count(CPTE_ST_K_WALK_OFF, t->off);
++	cpte_count(CPTE_ST_K_REARM_FOREIGN_BOUND, t->rearm_foreign_bound);
++}
++
++/*
++ * May reclaim pass a marked anon folio of node @nid over
++ * now (the skip)?  Free swap would take it (the next tier), so the node is closed only with
++ * none, with cpte stores on, and with the disk route unable to open another segment.  A NOIO
++ * reclaimer (@noio) cannot write the disk route at all, so for it the route is closed whatever
++ * its room.  The caller tests the demotion target, which is another tier.
++ *
++ * The route's half is the offer (cpte_spill_offer_now: cap OK), so the skip
++ * passes the marks over at FLOOR and with no chunk while a grow comes, too: no store can take
++ * them before the attach.  Whether they still count as reclaimable is cpte_anon_unstorable().
++ */
++bool cpte_anon_closed(int nid, bool noio)
++{
++	if (get_nr_swap_pages() > 0 || !cpte_anon_store_on())
++		return false;
++	return noio || !cpte_spill_offer_now(nid);
++}
++
++/*
++ * Can no tier take a marked anon folio of node @nid, now or by a grow that
++ * is coming?  As cpte_anon_closed(), with no swap and the stores on, but the disk route's half is
++ * the disk state (cpte_disk_state): AT_LIMIT, NONE and EXPIRED are unstorable; ROOM, CATCHUP and
++ * GROWING are not, so the marks stay reclaimable while the provisioner can still grow the tier
++ * within its window.  The disk state takes only leaf spinlocks (the brink's and the fenced
++ * chunks'), so every caller (zone_reclaimable_pages, the verify walk, debugfs) may read it.
++ */
++bool cpte_anon_unstorable(int nid)
++{
++	struct cpte_ds_in in;
++	enum cpte_ds st;
++
++	if (get_nr_swap_pages() > 0 || !cpte_anon_store_on())
++		return false;
++	st = cpte_disk_state(nid, &in);
++	return cpte_ds_unstorable(st);
++}
++
++/*
++ * The anon LRU pages of @zone that no tier can take, its marked folios
++ * when the node is unstorable for anon (cpte_anon_unstorable, the disk state; the skip's
++ * cpte_anon_closed is the narrower "now" answer).  zone_reclaimable_pages() subtracts it from the
++ * anon term, which is what should_reclaim_retry()'s viability reads: the cpte form of
++ * zone_reclaimable_pages()'s own "no free swap: anon is not reclaimable", per folio, so an
++ * unmarked (GOOD, or never offered) folio still counts while the disk is full (the disk state
++ * closes the disk route only).  The gauge is read first: with no mark on the zone the state is
++ * not read at all.
++ */
++unsigned long cpte_unstorable_zone(struct zone *zone)
++{
++	long marked = atomic_long_read(&cpte_marked[zone_to_nid(zone)][zone_idx(zone)]);
++
++	if (marked <= 0 || !cpte_anon_unstorable(zone_to_nid(zone)))
++		return 0;
++	return marked;
++}
++
++/* The marked folios of @zone, the gauge read alone (never negative). */
++unsigned long cpte_zone_marked(struct zone *zone)
++{
++	return max(atomic_long_read(&cpte_marked[zone_to_nid(zone)][zone_idx(zone)]), 0L);
++}
++
++/*
++ * Does should_reclaim_retry()'s viability
++ * (zones_retry_viable, mm/page_alloc.c) leave the marked anon of node @nid out of the zones'
++ * reclaimable pages for current, which asks for @order?  GROWING keeps the marks reclaimable for
++ * every other reader (cpte_anon_unstorable), because the attach makes them storable.  But in
++ * testing the GR thread itself was the allocator, past its GR
++ * cap at GROWING with cap FLOOR: the attach it waited for was its own, yet ~136k marked anon
++ * kept wmark_check at 1 for 16 no-progress rounds, then one verify pass (stored 0) and the kill.
++ *
++ *   drop = swap_free <= 0 && cpte_anon_store_on() && st == GROWING && cap in {FLOOR, NOCHUNK}
++ *          && cpte_gr_is_task() && cpte_gr(false, order) != CPTE_GR_GRANT
++ *
++ * (st, &in) = cpte_disk_state(nid); the last test is cpte_ds_retry_drop() with @spent false: the
++ * GR thread's case alone, every other task keeps the marks.  cpte_gr runs only past the state,
++ * cap and task tests; its side effects are the GR thread's own (an interrupts-on GRANT writes
++ * irq_seq, a refusal resets it).  Nothing is latched: an attach (GR's cap resets) or a GC freeing
++ * a segment (cap OK) counts the marks again at the next round.  Safe only while the kill-site
++ * verify pass is complete: a drop sends the request to may_oom sooner, and the pass is what offers
++ * the marks before a kill.
++ *
++ * Counters (cpte/stats): retry_floor at every evaluation past the cap test, retry_drop_gr at the
++ * drops.  @why (may be NULL): the reason, enum cpte_retry_why.
++ *
++ * Context: the slowpath after direct reclaim (process context, interrupts on, may sleep).  Locks:
++ * cpte_disk_state and cpte_gr take only the brink lock, RCU and the fenced
++ * lock, as cpte_unstorable_zone() already does from the same site: no new lock, and no L-rule
++ * (L1-L7 are the ctab entry's rules; nothing here is an entry).
++ */
++bool cpte_retry_drop(int nid, unsigned int order, enum cpte_retry_why *why)
++{
++	enum cpte_retry_why w;
++	bool task, gr_closed = false, drop = false;
++	struct cpte_ds_in in;
++	enum cpte_ds st;
++
++	if (get_nr_swap_pages() > 0 || !cpte_anon_store_on()) {
++		w = CPTE_RETRY_WHY_SWAP;
++		goto out;
++	}
++	st = cpte_disk_state(nid, &in);
++	if (st != CPTE_DS_GROWING) {
++		w = CPTE_RETRY_WHY_STATE;
++		goto out;
++	}
++	if (in.cap != CPTE_NOROOM_FLOOR && in.cap != CPTE_NOROOM_NOCHUNK) {
++		w = CPTE_RETRY_WHY_CAP;
++		goto out;
++	}
++	cpte_count(CPTE_ST_RETRY_FLOOR, 1);
++	task = cpte_gr_is_task();
++	if (task)
++		gr_closed = cpte_gr(false, order) != CPTE_GR_GRANT;
++	drop = cpte_ds_retry_drop(st, in.cap, gr_closed, false);
++	if (!drop) {
++		w = task ? CPTE_RETRY_WHY_GRANT : CPTE_RETRY_WHY_TASK;
++	} else {
++		cpte_count(CPTE_ST_RETRY_DROP_GR, 1);
++		w = CPTE_RETRY_WHY_GR;
++	}
++out:
++	if (why)
++		*why = w;
++	return drop;
++}
++
++/* @nr marked folios were moved on unoffered by one reclaim pass. */
++void cpte_skipped(unsigned long nr)
++{
++	cpte_count(CPTE_ST_K_SKIP, nr);
++}
++
++/* A reclaim call scanned a closed lruvec with no storable anon file only. */
++void cpte_noanon(void)
++{
++	cpte_count(CPTE_ST_K_NOANON, 1);
++}
++
++/* A reclaim pass left a closed lruvec alone while a kill-site verify pass walked it. */
++void cpte_frozen(void)
++{
++	cpte_count(CPTE_ST_K_VERIFY_FROZEN, 1);
++}
++
++/* A verify visit ended because its task had a fatal signal pending (cpte_verify_fatal). */
++void cpte_verify_killed(void)
++{
++	cpte_count(CPTE_ST_K_VERIFY_FATAL, 1);
++}
++
++/*
++ * A verify pass's lruvecs walked in open mode (@open_walks), the ones that hit a cap
++ * (@capped: the isolation cap or the visit bound), and whether an attach called its kill off
++ * (@attach_cancel).
++ */
++void cpte_verify_open_counted(unsigned long open_walks, unsigned long capped, bool attach_cancel)
++{
++	cpte_count(CPTE_ST_K_VERIFY_OPEN_WALK, open_walks);
++	cpte_count(CPTE_ST_K_VERIFY_CAPPED, capped);
++	if (attach_cancel)
++		cpte_count(CPTE_ST_K_VERIFY_ATTACH_CANCEL, 1);
++}
++
++/*
++ * A verify pass ran at a kill decision.  It saw @walked folios
++ * on the anon lists, passed over @tagged marked folios already verified in this phase, and
++ * stored @stored (attempted_verify counts its offers); a pass that stored any calls the kill off,
++ * one that stored none flipped the phase (@flipped) and the kill goes ahead.  @aged lists were
++ * cut short by aging during an offer, and the pass did not cover every generation of an lruvec
++ * in scope unless @covered.
++ */
++void cpte_verify_counted(unsigned long walked, unsigned long tagged, unsigned long stored,
++			 unsigned long aged, bool covered, bool flipped, unsigned long hold_max)
++{
++	cpte_stat_max(CPTE_ST_K_WALK_HOLD_MAX, hold_max);
++	cpte_count(CPTE_ST_K_VERIFY_PASS, 1);
++	cpte_count(CPTE_ST_K_VERIFY_WALKED, walked);
++	cpte_count(CPTE_ST_K_VERIFY_TAGGED, tagged);
++	if (stored) {
++		cpte_count(CPTE_ST_K_VERIFY_SAVE, 1);
++		cpte_count(CPTE_ST_K_VERIFY_STORED, stored);
++	}
++	if (flipped)
++		cpte_count(CPTE_ST_K_VERIFY_FLIP, 1);
++	cpte_count(CPTE_ST_K_VERIFY_AGED, aged);
++	if (!covered)
++		cpte_count(CPTE_ST_K_VERIFY_CUT, 1);
++}
++
++/*
++ * An allocator lost the oom_lock trylock (__alloc_pages_may_oom), and @wait: it then slept
++ * until the verify pass in progress ended (cpte_oom_lost_wait).
++ */
++void cpte_oom_lost_counted(bool wait)
++{
++	cpte_count(CPTE_ST_OOM_TRYLOCK_LOST, 1);
++	if (wait)
++		cpte_count(CPTE_ST_OOM_VERIFY_WAIT, 1);
++}
++
++/*
++ * The ALLOCSTALL_* zone events summed over the possible CPUs, read in place
++ * (all_vm_events() would need an array of every event on the stack).
++ */
++static unsigned long cpte_allocstall(void)
++{
++	unsigned long sum = 0;
++#ifdef CONFIG_VM_EVENT_COUNTERS
++	int cpu, zid;
++
++	/* The index of __count_zid_vm_events(ALLOCSTALL, zid, ...). */
++	for_each_possible_cpu(cpu)
++		for (zid = 0; zid < MAX_NR_ZONES; zid++)
++			sum += per_cpu(vm_event_states, cpu)
++				.event[ALLOCSTALL_NORMAL - ZONE_NORMAL + zid];
++#endif
++	return sum;
++}
++
++/*
++ * The counts a verify pass's probe line reports, read at the pass's start and at its end
++ * (cpte_verify_marked): the pass task's context switches, the reclaim passes that found an lruvec
++ * frozen (k_verify_frozen), the direct reclaims (ALLOCSTALL), and the allocator's lost trylocks and
++ * waits.  Other passes or reclaimers may move them too: they are counts over the pass's time.
++ */
++void cpte_verify_probe_snap(struct cpte_verify_probe *p)
++{
++	p->nvcsw = current->nvcsw;
++	p->nivcsw = current->nivcsw;
++	p->frozen = atomic_long_read(&cpte_stat[CPTE_ST_K_VERIFY_FROZEN]);
++	p->allocstall = cpte_allocstall();
++	p->lost = atomic_long_read(&cpte_stat[CPTE_ST_OOM_TRYLOCK_LOST]);
++	p->waits = atomic_long_read(&cpte_stat[CPTE_ST_OOM_VERIFY_WAIT]);
++}
++
++/*
++ * One line per verify pass, in every build: what the pass did (cpte_verify_counted's walked,
++ * stored, covered and flip) and what the other tasks did meanwhile (the deltas of @p0 to @p1).
++ */
++void cpte_verify_probe_line(const struct cpte_verify_probe *p0, const struct cpte_verify_probe *p1,
++			    unsigned long walked, unsigned long stored, bool covered, bool flip)
++{
++	pr_info("cpte: verify pass walked %lu stored %lu covered %d flip %d nvcsw %lu nivcsw %lu frozen %lu allocstall %lu lost %lu waits %lu\n",
++		walked, stored, covered, flip, p1->nvcsw - p0->nvcsw, p1->nivcsw - p0->nivcsw,
++		p1->frozen - p0->frozen, p1->allocstall - p0->allocstall, p1->lost - p0->lost,
++		p1->waits - p0->waits);
++}
++
+ /*
+  * Undo the install and return @res.  A verdict or resource shortage of cpte
+  * (REJECTED: a poor ratio, a failed zs_malloc_slot) leaves the page for the
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+index 015e3cb5f..425d22706 100644
+--- a/mm/cpte_internal.h
++++ b/mm/cpte_internal.h
+@@ -1437,6 +1437,11 @@ static inline bool cpte_ds_offer(enum cpte_room cap)
+ 	return cap == CPTE_ROOM_OK || cap == CPTE_NOROOM_BUSY;
+ }
+ 
++static inline bool cpte_ds_unstorable(enum cpte_ds st)
++{
++	return st == CPTE_DS_AT_LIMIT || st == CPTE_DS_NONE || st == CPTE_DS_EXPIRED;
++}
++
+ static inline bool cpte_ds_rprime(enum cpte_ds st, enum cpte_room cause)
+ {
+ 	if (cause == CPTE_NOROOM_BUSY)
+@@ -1445,6 +1450,26 @@ static inline bool cpte_ds_rprime(enum cpte_ds st, enum cpte_room cause)
+ 	       (cause == CPTE_NOROOM_FLOOR || cause == CPTE_NOROOM_NOCHUNK);
+ }
+ 
++/*
++ * The retry
++ * reader.  GROWING keeps the marked anon reclaimable (unstorable is false there), but at cap
++ * FLOOR or NOCHUNK no store can take a mark before the attach, and the GR thread has nothing to
++ * wait for when GR does not grant it (@gr_closed: CAP or NONE; the attach it waits for is its
++ * own).  For it should_reclaim_retry()'s viability leaves the marks out (zones_retry_viable,
++ * cpte_retry_drop).  @spent is the table's second term; cpte_retry_drop() passes false, so the
++ * GR thread is the only party that drops.  Cap OK at GROWING (the latch after a GC freed a few
++ * segments) is not the floor: a store can open a segment, so the marks count.  Pure (KUnit,
++ * cpte_ds_retry_cases).
++ *
++ *   drop <=> st == GROWING && cap in {FLOOR, NOCHUNK} && (gr_closed || spent)
++ */
++static inline bool cpte_ds_retry_drop(enum cpte_ds st, enum cpte_room cap, bool gr_closed,
++				      bool spent)
++{
++	return st == CPTE_DS_GROWING &&
++	       (cap == CPTE_NOROOM_FLOOR || cap == CPTE_NOROOM_NOCHUNK) && (gr_closed || spent);
++}
++
+ /*
+  * The grow holds a kill off (cpte_grow_holds_kill) iff its own tests hold (@in->base:
+  * a grow coming, the wait on, the provisioner alive, no swap, stores on) and the state is
+@@ -1889,6 +1914,7 @@ void cpte_publish_ram(struct folio *folio, u32 cid, struct ctab_entry *e,
+ vm_fault_t cpte_fault_ram(struct folio *folio, u32 cid, struct ctab_entry *e);
+ void cpte_count(enum cpte_stat s, long n);
+ void cpte_stat_max(enum cpte_stat s, long v);
++bool cpte_storage_off(void);
+ void cpte_put_count(u32 cid);
+ void cpte_entry_free(u32 cid, struct ctab_entry *e);
+ void cpte_fill_folio(struct folio *folio, unsigned long fill);
+diff --git a/mm/folio.c b/mm/folio.c
+index 38046a40a..2d4ad6278 100644
+--- a/mm/folio.c
++++ b/mm/folio.c
+@@ -35,6 +35,7 @@
+ #include <linux/buffer_head.h>
+ #include <linux/kvm_types.h>
+ 
++#include <linux/cpte.h>
+ #include "internal.h"
+ #include "page_alloc.h"
+ 
+@@ -451,6 +452,8 @@ static bool lru_gen_clear_refs(struct folio *folio)
+  */
+ void folio_mark_accessed(struct folio *folio)
+ {
++	/* An access clears the cpte attempted mark; first, as MGLRU returns early below. */
++	cpte_attempted_touch(folio, CPTE_ATT_ACCESSED);
+ 	if (folio_test_dropbehind(folio))
+ 		return;
+ 	if (lru_gen_enabled()) {
+diff --git a/mm/internal.h b/mm/internal.h
+index c284e0f23..a5bcfa23f 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -89,6 +89,7 @@ void folio_mark_lazyfree(struct folio *folio);
+ 
+ /* mm/vmscan.c */
+ unsigned long zone_reclaimable_pages(struct zone *zone);
++unsigned long zone_reclaimable_pages_retry(struct zone *zone, bool drop);
+ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
+ 				gfp_t gfp_mask, const nodemask_t *mask);
+ unsigned long lruvec_lru_size(struct lruvec *lruvec, enum lru_list lru,
+@@ -328,6 +329,23 @@ enum cpte_store_result {
+ 	CPTE_STORE_BUSY,	/* refused before unmap, folio untouched, locked */
+ };
+ 
++/*
++ * The retry reader's reason (cpte_retry_drop, mm/cpte.c), in the order it tests them: kept
++ * with free swap or the stores off (swap), off GROWING (state), at a cap other than FLOOR or
++ * NOCHUNK (cap); dropped for the GR thread that GR refuses (gr); kept for the GR thread that
++ * GR grants (grant) or for another task (task).  GR is the provisioner's grow reserve (cpte_gr()
++ * in mm/cpte_file.c); the GR thread is the provisioner thread it serves.
++ */
++enum cpte_retry_why {
++	CPTE_RETRY_WHY_SWAP,
++	CPTE_RETRY_WHY_STATE,
++	CPTE_RETRY_WHY_CAP,
++	CPTE_RETRY_WHY_GR,
++	CPTE_RETRY_WHY_GRANT,
++	CPTE_RETRY_WHY_TASK,
++	CPTE_RETRY_WHY_NR,
++};
++
+ /*
+  * The attempted mark (PG_cpte_attempted).  Set by the cpte store refusals that need it,
+  * dropped where no compression ran or where the folio leaves RAM for swap.
+@@ -335,6 +353,24 @@ enum cpte_store_result {
+ #ifdef CONFIG_CPTE
+ void cpte_attempted_mark(struct folio *folio);
+ void cpte_attempted_drop(struct folio *folio);
++void cpte_attempted_freed(struct folio *folio);
++unsigned long cpte_marked_node(int nid);
++/* The per-lruvec share of the marked gauge (mm/cpte.c cpte_marked_lruvec). */
++void cpte_attempted_uncharged(struct folio *folio);
++unsigned long cpte_lruvec_marked(struct lruvec *lruvec);
++void cpte_marked_reparent(struct lruvec *child, struct lruvec *parent);
++void cpte_marked_fold(struct lruvec *child, struct lruvec *parent);
++void cpte_noanon(void);
++/*
++ * On a node closed for anon (no free swap, no tier that can take a marked
++ * folio), marked folios are not reclaimable anon (zone_reclaimable_pages), MGLRU reclaim moves
++ * them on unoffered (sort_folio), and out_of_memory() runs one verify pass over them before it
++ * kills (cpte_verify_marked).  Defined in mm/cpte.c and mm/vmscan.c.
++ * The skip reads cpte_anon_closed (the offer, now); the reclaimable count and
++ * the verify walk read cpte_anon_unstorable (the disk state: AT_LIMIT, NONE or EXPIRED).
++ */
++bool cpte_anon_closed(int nid, bool noio);
++bool cpte_anon_unstorable(int nid);
+ /*
+  * The disk state of @nid is GROWING (mm/cpte_spill.c), and throttle_rprime()'s verdict on a
+  * shrink_node() pass (cpte_rprime_pass, mm/cpte_spill.c).  The refusals that wait for the grow
+@@ -344,6 +380,13 @@ bool cpte_disk_growing(int nid);
+ bool cpte_rprime_pass(int nid);
+ /* Storage suspended: no cpte write or discard may be submitted.  Defined in mm/cpte.c. */
+ bool cpte_storage_off(void);
++unsigned long cpte_unstorable_zone(struct zone *zone);
++unsigned long cpte_zone_marked(struct zone *zone);
++bool cpte_retry_drop(int nid, unsigned int order, enum cpte_retry_why *why);
++void cpte_skipped(unsigned long nr);
++void cpte_frozen(void);
++void cpte_verify_killed(void);
++void cpte_verify_open_counted(unsigned long open_walks, unsigned long capped, bool attach_cancel);
+ /* The attaches so far (cpte_file.c); no file tier, no attach. */
+ #if IS_ENABLED(CONFIG_CPTE_FILE)
+ unsigned int cpte_attach_count(void);
+@@ -353,9 +396,80 @@ static inline unsigned int cpte_attach_count(void)
+ 	return 0;
+ }
+ #endif
++
++void cpte_verify_counted(unsigned long walked, unsigned long tagged, unsigned long stored,
++			 unsigned long aged, bool covered, bool flipped, unsigned long hold_max);
++
++/* Test only: the verify walk's lap and isolation counts (cpte_verify_test_counted). */
++struct cpte_verify_walk_counts {
++	unsigned long rearmed;
++	unsigned long reanchored;
++	unsigned long lapped;
++	unsigned long rearm_gen;
++	unsigned long rearm_part;
++	unsigned long rearm_ws;
++	unsigned long unarmed;
++	unsigned long visit_max;
++	unsigned long iso_tag0;
++	unsigned long iso_ref;
++	unsigned long iso_other;
++	unsigned long unoffered;
++	unsigned long rearm_splice;
++	unsigned long gen_neg;
++	unsigned long off;
++	unsigned long rearm_foreign_bound;
++};
++
++void cpte_verify_test_counted(const struct cpte_verify_walk_counts *t);
++unsigned long cpte_verify_marked(struct mem_cgroup *memcg, const nodemask_t *nodes, gfp_t gfp);
++/*
++ * A verify pass's probe line (mm/cpte.c): the counts read at its start and at its end
++ * (cpte_verify_probe_snap), printed once the pass is counted (cpte_verify_probe_line).  And the
++ * allocator's lost oom_lock trylock: counted (cpte_oom_lost_counted), and the wait for the pass in
++ * progress (cpte_oom_lost_wait, mm/vmscan.c).
++ */
++struct cpte_verify_probe {
++	unsigned long nvcsw;
++	unsigned long nivcsw;
++	unsigned long frozen;
++	unsigned long allocstall;
++	unsigned long lost;
++	unsigned long waits;
++};
++
++void cpte_verify_probe_snap(struct cpte_verify_probe *p);
++void cpte_verify_probe_line(const struct cpte_verify_probe *p0, const struct cpte_verify_probe *p1,
++			    unsigned long walked, unsigned long stored, bool covered, bool flip);
++void cpte_oom_lost_counted(bool wait);
++bool cpte_oom_lost_wait(gfp_t gfp);
+ #else
+ static inline void cpte_attempted_mark(struct folio *folio) { }
+ static inline void cpte_attempted_drop(struct folio *folio) { }
++static inline void cpte_attempted_freed(struct folio *folio) { }
++static inline void cpte_attempted_uncharged(struct folio *folio) { }
++static inline void cpte_marked_reparent(struct lruvec *child, struct lruvec *parent) { }
++static inline void cpte_marked_fold(struct lruvec *child, struct lruvec *parent) { }
++static inline void cpte_noanon(void) { }
++
++static inline unsigned long cpte_marked_node(int nid)
++{
++	return 0;
++}
++
++static inline unsigned long cpte_lruvec_marked(struct lruvec *lruvec)
++{
++	return 0;
++}
++
++static inline bool cpte_anon_closed(int nid, bool noio)
++{
++	return false;
++}
++
++static inline bool cpte_anon_unstorable(int nid)
++{
++	return false;
++}
+ 
+ static inline bool cpte_disk_growing(int nid)
+ {
+@@ -366,6 +480,44 @@ static inline bool cpte_rprime_pass(int nid)
+ {
+ 	return false;
+ }
++
++static inline bool cpte_storage_off(void)
++{
++	return false;
++}
++
++static inline unsigned long cpte_unstorable_zone(struct zone *zone)
++{
++	return 0;
++}
++
++static inline unsigned long cpte_zone_marked(struct zone *zone)
++{
++	return 0;
++}
++
++static inline bool cpte_retry_drop(int nid, unsigned int order, enum cpte_retry_why *why)
++{
++	if (why)
++		*why = CPTE_RETRY_WHY_SWAP;
++	return false;
++}
++
++static inline void cpte_skipped(unsigned long nr) { }
++static inline void cpte_frozen(void) { }
++static inline void cpte_verify_killed(void) { }
++
++static inline unsigned long cpte_verify_marked(struct mem_cgroup *memcg,
++					       const nodemask_t *nodes, gfp_t gfp)
++{
++	return 0;
++}
++
++/* No pass to wait for: the loser sleeps the allocator's jiffy. */
++static inline bool cpte_oom_lost_wait(gfp_t gfp)
++{
++	return false;
++}
+ #endif
+ 
+ /*
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index c43bb6950..575d42ba0 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -315,6 +315,9 @@ static void memcg_reparent_objcgs(struct mem_cgroup *memcg)
+ 		} else {
+ 			lru_reparent_memcg(memcg, parent, nid);
+ 		}
++		/* cpte: the marked count follows the folios, before the objcg switch. */
++		cpte_marked_reparent(mem_cgroup_lruvec(memcg, NODE_DATA(nid)),
++				     mem_cgroup_lruvec(parent, NODE_DATA(nid)));
+ 
+ 		objcg = __memcg_reparent_objcgs(memcg, parent, nid);
+ 
+@@ -4625,6 +4628,22 @@ static void mem_cgroup_css_released(struct cgroup_subsys_state *css)
+ 	lru_gen_release_memcg(memcg);
+ }
+ 
++/*
++ * cpte: fold what is left of a dead memcg's marked counts into its parent (mm/cpte.c
++ * cpte_marked_fold): css_free runs an RCU grace period after the offline's reparent.
++ */
++static void cpte_marked_css_free(struct mem_cgroup *memcg)
++{
++	struct mem_cgroup *parent = parent_mem_cgroup(memcg);
++	int nid;
++
++	if (!IS_ENABLED(CONFIG_CPTE) || !parent)
++		return;
++	for_each_node(nid)
++		cpte_marked_fold(mem_cgroup_lruvec(memcg, NODE_DATA(nid)),
++				 mem_cgroup_lruvec(parent, NODE_DATA(nid)));
++}
++
+ static void mem_cgroup_css_free(struct cgroup_subsys_state *css)
+ {
+ 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+@@ -4647,6 +4666,7 @@ static void mem_cgroup_css_free(struct cgroup_subsys_state *css)
+ 	irq_work_sync(&memcg->high_irq_work);
+ 	cancel_work_sync(&memcg->high_work);
+ 	free_shrinker_info(memcg);
++	cpte_marked_css_free(memcg);
+ 	mem_cgroup_free(memcg);
+ }
+ 
+@@ -5709,6 +5729,8 @@ static void uncharge_folio(struct folio *folio, struct uncharge_gather *ug)
+ 		WARN_ON_ONCE(folio_unqueue_deferred_split(folio));
+ 	}
+ 
++	/* cpte: the mark's lruvec gauge moves while the folio still has its memcg. */
++	cpte_attempted_uncharged(folio);
+ 	folio->memcg_data = 0;
+ 	obj_cgroup_put(objcg);
+ }
+@@ -5888,6 +5910,8 @@ void mem_cgroup_migrate(struct folio *old, struct folio *new)
+ 
+ 	/* Warning should never happen, so don't worry about refcount non-0 */
+ 	WARN_ON_ONCE(folio_unqueue_deferred_split(old));
++	/* cpte: as in uncharge_folio(); the mark is not migrated (folio_migrate_flags). */
++	cpte_attempted_uncharged(old);
+ 	old->memcg_data = 0;
+ 
+ 	/* @new holds its own reference now, drop @old's */
+diff --git a/mm/oom_kill.c b/mm/oom_kill.c
+index 19ea47150..9108ead79 100644
+--- a/mm/oom_kill.c
++++ b/mm/oom_kill.c
+@@ -1089,6 +1089,51 @@ int unregister_oom_notifier(struct notifier_block *nb)
+ }
+ EXPORT_SYMBOL_GPL(unregister_oom_notifier);
+ 
++/*
++ * cpte: a kill is decided (a victim exists).  Before it, one verify pass
++ * recompresses the marked folios in the kill's scope (oc->memcg's subtree, or the nodes of the
++ * allocation), because a stale mark may hide storable memory that no reclaim offered.  If the
++ * pass stored a folio, out_of_memory() returns true, the progress its callers count (the
++ * allocator resets its no-progress loops, the charge gets fresh retries), and nothing is
++ * killed.  Not for a sysrq OOM, which asks for a kill.
++ *
++ * The pass lengthens the oom_lock hold by its length, and it takes the store's locks under
++ * oom_lock.  That adds no cycle because no task that waits for oom_lock holds a lock the store
++ * takes: the page allocator (__alloc_pages_may_oom()) and MGLRU's aging (lru_gen_age_node())
++ * only trylock it, and mem_cgroup_out_of_memory(), which sleeps on it, is reached from a charge
++ * (try_charge_memcg()) and from a memory.max write only after their own reclaim
++ * (try_to_free_mem_cgroup_pages()), so from a context that may reclaim and so holds no lock
++ * the store takes.  Outside mm/ two more sleep on it.  sysrq-f's work item (moom_callback())
++ * takes it first and holds nothing.  The freezer's oom_killer_disable() takes it from
++ * freeze_processes() once user space is frozen, under system_transition_mutex (the snapshot
++ * ioctl also holds device_hotplug_lock; hibernation has frozen the superblocks); hibernation
++ * reclaims under all of these (shrink_all_memory() from hibernation_snapshot()), and the store
++ * runs in that reclaim, so it takes none of them.  See "Other locks and waits" in
++ * Documentation/admin-guide/mm/cpte.rst.
++ */
++static bool cpte_oom_verify(struct oom_control *oc)
++{
++	if (is_sysrq_oom(oc))
++		return false;
++	return cpte_verify_marked(oc->memcg, oc->nodemask, oc->gfp_mask) > 0;
++}
++
++/*
++ * After cpte_oom_verify() returned false, the pass may have ended early
++ * because current has a fatal signal pending (cpte_verify_fatal).  A task being killed is then
++ * the victim: it is marked and reaped as the top of out_of_memory() does, and no other task is
++ * killed.  task_will_free_mem() is true for a pending SIGKILL (SIGNAL_GROUP_EXIT).  It applies
++ * only after a verify pass: without CONFIG_CPTE there is none, and the kill goes on as before.
++ */
++static bool cpte_oom_current_dying(void)
++{
++	if (!IS_ENABLED(CONFIG_CPTE) || !task_will_free_mem(current))
++		return false;
++	mark_oom_victim(current);
++	queue_oom_reaper(current);
++	return true;
++}
++
+ /**
+  * out_of_memory - kill the "best" process when we run out of memory
+  * @oc: pointer to struct oom_control
+@@ -1163,6 +1208,8 @@ bool out_of_memory(struct oom_control *oc)
+ 	    current->mm && !oom_unkillable_task(current) &&
+ 	    oom_cpuset_eligible(current, oc) &&
+ 	    current->signal->oom_score_adj != OOM_SCORE_ADJ_MIN) {
++		if (cpte_oom_verify(oc) || cpte_oom_current_dying())
++			return true;
+ 		get_task_struct(current);
+ 		oc->chosen = current;
+ 		oom_kill_process(oc, "Out of memory (oom_kill_allocating_task)");
+@@ -1170,6 +1217,12 @@ bool out_of_memory(struct oom_control *oc)
+ 	}
+ 
+ 	select_bad_process(oc);
++	if (oc->chosen && oc->chosen != (void *)-1UL &&
++	    (cpte_oom_verify(oc) || cpte_oom_current_dying())) {
++		put_task_struct(oc->chosen);
++		oc->chosen = NULL;
++		return true;
++	}
+ 	/* Found nothing?!?! */
+ 	if (!oc->chosen) {
+ 		dump_header(oc);
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 5b7eabcd5..861aab4ad 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -1346,6 +1346,14 @@ static __always_inline bool __free_pages_prepare(struct page *page,
+ 		count_vm_events(UNEVICTABLE_PGCLEARED, nr_pages);
+ 	}
+ 
++	/*
++	 * cpte: PAGE_FLAGS_CHECK_AT_PREP below clears the cpte attempted mark with no test, so
++	 * the marked-folio gauge is moved here, before any early return, while the folio's node and
++	 * zone are still its own.
++	 */
++	if (unlikely(folio_test_cpte_attempted(folio)))
++		cpte_attempted_freed(folio);
++
+ 	if (unlikely(PageHWPoison(page)) && !order) {
+ 		/* Do not let hwpoison pages hit pcplists/buddy */
+ 		reset_page_owner(page, order);
+@@ -4113,7 +4121,12 @@ __alloc_pages_may_oom(gfp_t gfp_mask, unsigned int order,
+ 	 */
+ 	if (!mutex_trylock(&oom_lock)) {
+ 		*did_some_progress = 1;
+-		schedule_timeout_uninterruptible(1);
++		/*
++		 * cpte: while a kill-site verify pass runs, the loser sleeps until it ends
++		 * instead of one jiffy (cpte_oom_lost_wait, mm/vmscan.c: who waits, and why).
++		 */
++		if (!cpte_oom_lost_wait(gfp_mask))
++			schedule_timeout_uninterruptible(1);
+ 		return NULL;
+ 	}
+ 
+@@ -4709,6 +4722,64 @@ bool gfp_pfmemalloc_allowed(gfp_t gfp_mask)
+ 	return !!__gfp_pfmemalloc_flags(gfp_mask);
+ }
+ 
++/*
++ * The zone loop of should_reclaim_retry(): true when a zone's watermark would be met if all of its
++ * reclaimable pages were reclaimed.
++ *
++ * cpte: at GROWING with cap FLOOR or NOCHUNK, the
++ * GR thread that GR does not grant counts no marked anon here (cpte_retry_drop, mm/cpte.c);
++ * every other task counts it as before.  The other callers of zone_reclaimable_pages(),
++ * the verify walk and the skip are unchanged.  The drop is read at most once per node, at the
++ * first zone of the node whose marked gauge is above 0 (a zone with none reads the same either
++ * way); a zonelist lists each node's zones together (build_zonerefs_node), so the last node read
++ * is the cache.
++ */
++static bool zones_retry_viable(gfp_t gfp_mask, unsigned int order,
++			       struct alloc_context *ac, int alloc_flags,
++			       int no_progress_loops)
++{
++	int drop_nid = NUMA_NO_NODE;
++	bool drop = false;
++	struct zone *zone;
++	struct zoneref *z;
++
++	for_each_zone_zonelist_nodemask(zone, z, ac->zonelist,
++					ac->highest_zoneidx, ac->nodemask) {
++		unsigned long available;
++		unsigned long reclaimable;
++		unsigned long min_wmark = min_wmark_pages(zone);
++		bool wmark;
++
++		if (cpusets_enabled() && (alloc_flags & ALLOC_CPUSET) &&
++		    !__cpuset_zone_allowed(zone, gfp_mask))
++			continue;
++
++		if (cpte_zone_marked(zone)) {
++			if (zone_to_nid(zone) != drop_nid) {
++				drop_nid = zone_to_nid(zone);
++				drop = cpte_retry_drop(drop_nid, order, NULL);
++			}
++			available = zone_reclaimable_pages_retry(zone, drop);
++		} else {
++			available = zone_reclaimable_pages(zone);
++		}
++		reclaimable = available;
++		available += zone_page_state_snapshot(zone, NR_FREE_PAGES);
++
++		/*
++		 * Would the allocation succeed if we reclaimed all
++		 * reclaimable pages?
++		 */
++		wmark = __zone_watermark_ok(zone, order, min_wmark,
++					    ac->highest_zoneidx, alloc_flags, available);
++		trace_reclaim_retry_zone(zone, order, reclaimable,
++					 available, min_wmark, no_progress_loops, wmark);
++		if (wmark)
++			return true;
++	}
++	return false;
++}
++
+ /*
+  * Checks whether it makes sense to retry the reclaim to make a forward progress
+  * for the given allocation request.
+@@ -4724,8 +4795,6 @@ should_reclaim_retry(gfp_t gfp_mask, unsigned order,
+ 		     struct alloc_context *ac, int alloc_flags,
+ 		     bool did_some_progress, int *no_progress_loops)
+ {
+-	struct zone *zone;
+-	struct zoneref *z;
+ 	bool ret = false;
+ 
+ 	/*
+@@ -4751,34 +4820,7 @@ should_reclaim_retry(gfp_t gfp_mask, unsigned order,
+ 	 * request even if all reclaimable pages are considered then we are
+ 	 * screwed and have to go OOM.
+ 	 */
+-	for_each_zone_zonelist_nodemask(zone, z, ac->zonelist,
+-				ac->highest_zoneidx, ac->nodemask) {
+-		unsigned long available;
+-		unsigned long reclaimable;
+-		unsigned long min_wmark = min_wmark_pages(zone);
+-		bool wmark;
+-
+-		if (cpusets_enabled() &&
+-			(alloc_flags & ALLOC_CPUSET) &&
+-			!__cpuset_zone_allowed(zone, gfp_mask))
+-				continue;
+-
+-		available = reclaimable = zone_reclaimable_pages(zone);
+-		available += zone_page_state_snapshot(zone, NR_FREE_PAGES);
+-
+-		/*
+-		 * Would the allocation succeed if we reclaimed all
+-		 * reclaimable pages?
+-		 */
+-		wmark = __zone_watermark_ok(zone, order, min_wmark,
+-				ac->highest_zoneidx, alloc_flags, available);
+-		trace_reclaim_retry_zone(zone, order, reclaimable,
+-				available, min_wmark, *no_progress_loops, wmark);
+-		if (wmark) {
+-			ret = true;
+-			break;
+-		}
+-	}
++	ret = zones_retry_viable(gfp_mask, order, ac, alloc_flags, *no_progress_loops);
+ 
+ 	/*
+ 	 * Memory allocation/reclaim might be called from a WQ context and the
+diff --git a/mm/rmap.c b/mm/rmap.c
+index ffbcd307d..1cd715708 100644
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -83,6 +83,8 @@
+ 
+ #include "internal.h"
+ #include "swap.h"
++/* cpte_attempted_touch() is called with CONFIG_CPTE off too (stub) */
++#include <linux/cpte.h>
+ #ifdef CONFIG_CPTE
+ #include "cpte_internal.h"
+ #endif
+@@ -1115,8 +1117,17 @@ int folio_referenced(struct folio *folio, int is_locked,
+ 			return 1;
+ 	}
+ 
++	/*
++	 * A flagged folio is walked over every mapping, so an access through a
++	 * MADV_RANDOM / MADV_SEQUENTIAL VMA or from another memcg clears the mark.
++	 */
++	if (folio_test_cpte_attempted(folio))
++		rwc.invalid_vma = NULL;
++
+ 	rmap_walk(folio, &rwc);
+ 	vma_flags_set_mask(vma_flags, pra.vma_flags);
++	if (pra.referenced > 0)
++		cpte_attempted_touch(folio, CPTE_ATT_REF);
+ 
+ 	if (we_locked)
+ 		folio_unlock(folio);
+diff --git a/mm/swapfile.c b/mm/swapfile.c
+index 3269cfbf1..f0300cc86 100644
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -1805,6 +1805,11 @@ int folio_alloc_swap(struct folio *folio)
+ 	if (unlikely(!folio_test_swapcache(folio)))
+ 		goto failed;
+ 
++	/*
++	 * The folio now goes to swap, so it is not resident and refused any more.  The mark
++	 * must not stay on a swap-cache folio (PG_cpte_attempted is only for resident folios).
++	 */
++	cpte_attempted_drop(folio);
+ 	return 0;
+ 
+ failed:
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 4ace72298..95d7f365b 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -183,6 +183,8 @@ struct scan_control {
+ 	/* Number of pages freed so far during a call to shrink_zones() */
+ 	unsigned long nr_reclaimed;
+ 
++	unsigned long cpte_skipped;
++
+ 	struct {
+ 		unsigned int dirty;
+ 		unsigned int congested;
+@@ -462,20 +464,44 @@ static inline bool can_reclaim_anon_pages(struct mem_cgroup *memcg,
+  * This misses isolated folios which are not accounted for to save counters.
+  * As the data only determines if reclaim or compaction continues, it is
+  * not expected that isolated folios will be a dominating factor.
++ *
++ * cpte: @drop is should_reclaim_retry()'s exception at GROWING
++ * (cpte_retry_drop, read by zones_retry_viable): the zone's marked folios are subtracted
++ * whatever the disk state, instead of its unstorable ones.  zone_reclaimable_pages() is
++ * @drop false, for every other caller.
+  */
+-unsigned long zone_reclaimable_pages(struct zone *zone)
++unsigned long zone_reclaimable_pages_retry(struct zone *zone, bool drop)
+ {
+ 	unsigned long nr;
+ 
+ 	nr = zone_page_state_snapshot(zone, NR_ZONE_INACTIVE_FILE) +
+ 		zone_page_state_snapshot(zone, NR_ZONE_ACTIVE_FILE);
+-	if (can_reclaim_anon_pages(NULL, zone_to_nid(zone), NULL))
+-		nr += zone_page_state_snapshot(zone, NR_ZONE_INACTIVE_ANON) +
+-			zone_page_state_snapshot(zone, NR_ZONE_ACTIVE_ANON);
++	if (can_reclaim_anon_pages(NULL, zone_to_nid(zone), NULL)) {
++		unsigned long anon = zone_page_state_snapshot(zone, NR_ZONE_INACTIVE_ANON) +
++				     zone_page_state_snapshot(zone, NR_ZONE_ACTIVE_ANON);
++
++		/*
++		 * With no free swap and no tier that can take them,
++		 * folios with a cpte mark are not reclaimable, as anon is not with no free swap.
++		 * Unmarked anon still counts, so a GOOD folio keeps the zone viable at FLOOR.
++		 * MGLRU only: the classic LRU has no rule that passes over them (sort_folio).
++		 * With @drop the caller has read the disk state already (GROWING at
++		 * FLOOR or NOCHUNK, where no store takes a mark), so the gauge is read alone.
++		 */
++		if (lru_gen_enabled() && !can_demote(zone_to_nid(zone), NULL, NULL))
++			anon -= min(anon, drop ? cpte_zone_marked(zone) :
++					   cpte_unstorable_zone(zone));
++		nr += anon;
++	}
+ 
+ 	return nr;
+ }
+ 
++unsigned long zone_reclaimable_pages(struct zone *zone)
++{
++	return zone_reclaimable_pages_retry(zone, false);
++}
++
+ /**
+  * lruvec_lru_size -  Returns the number of pages on the given LRU list.
+  * @lruvec: lru vector
+@@ -1399,8 +1425,18 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 			}
+ 		}
+ 
+-		if (!ignore_references)
++		if (!ignore_references) {
+ 			references = folio_check_references(folio, sc);
++		} else if (folio_test_cpte_attempted(folio)) {
++			/*
++			 * A flagged folio's references are seen even when the caller
++			 * ignores them, so an access since the mark clears it.  The result is
++			 * not used.
++			 */
++			vma_flags_t vma_flags;
++
++			folio_referenced(folio, 1, sc->target_mem_cgroup, &vma_flags);
++		}
+ 
+ 		switch (references) {
+ 		case FOLIOREF_ACTIVATE:
+@@ -3606,6 +3642,25 @@ static int folio_update_gen(struct folio *folio, int new_gen, int *type,
+ 	return old_gen;
+ }
+ 
++#ifdef CONFIG_CPTE
++/*
++ * Does a generation move keep the LRU_REFS bits of a folio with
++ * @flags?  A marked folio with PG_referenced clear has no reference count there but its
++ * verified tag (cpte_verify_marked), and on a closed lruvec every reclaim pass moves every
++ * marked folio (sort_folio): wiping the tag on the move would make the kill-site pass verify the
++ * same folio again after each move.
++ */
++static bool cpte_tag_kept(unsigned long flags)
++{
++	return (flags & BIT(PG_cpte_attempted)) && !(flags & BIT(PG_referenced));
++}
++#else
++static bool cpte_tag_kept(unsigned long flags)
++{
++	return false;
++}
++#endif
++
+ static int __folio_inc_gen(struct folio *folio, int old_gen, bool *increased)
+ {
+ 	unsigned long new_flags, old_flags = READ_ONCE(*folio_flags(folio, 0));
+@@ -3625,7 +3680,8 @@ static int __folio_inc_gen(struct folio *folio, int old_gen, bool *increased)
+ 		new_gen = (old_gen + 1) % MAX_NR_GENS;
+ 
+ 		lru_set_gen_flags(&new_flags, new_gen);
+-		lru_set_refs_flags(&new_flags, 0);
++		if (!cpte_tag_kept(old_flags))
++			lru_set_refs_flags(&new_flags, 0);
+ 	} while (!try_cmpxchg(folio_flags(folio, 0), &old_flags, new_flags));
+ 
+ 	if (increased)
+@@ -3843,6 +3899,12 @@ static void walk_update_folio(struct lru_gen_mm_walk *walk, struct vm_area_struc
+ 	if (!folio)
+ 		return;
+ 
++	/*
++	 * A young PTE is an access, even when the folio's generation does not change below
++	 * (folio_update_gen() returns early), so the mark is cleared before that return.
++	 */
++	cpte_attempted_touch(folio, CPTE_ATT_WALK);
++
+ 	new_gen = lru_gen_from_seq(READ_ONCE(lruvec->lrugen.max_seq));
+ 
+ 	if (dirty && !folio_test_dirty(folio) &&
+@@ -4304,8 +4366,13 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
+ 			   lrugen->nr_pages[old_gen][type][zone] - delta);
+ 		WRITE_ONCE(lrugen->nr_pages[target_gen][type][zone],
+ 			   lrugen->nr_pages[target_gen][type][zone] + delta);
+-		if (!remaining)
++		if (!remaining) {
++#ifdef CONFIG_CPTE
++			if (type == LRU_GEN_ANON)
++				lrugen->cpte_min_part++;
++#endif
+ 			return false;
++		}
+ 	}
+ done:
+ 	reset_ctrl_pos(lruvec, type, true);
+@@ -5084,7 +5151,11 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
+ 	int type = folio_is_file_lru(folio);
+ 	int zone = folio_zonenum(folio);
+ 	int delta = folio_nr_pages(folio);
+-	int refs = folio_lru_refs(folio);
++	/*
++	 * A marked folio's LRU_REFS bits hold the verified tag, not a
++	 * reference count (it has seen no access since its mark), so its tier is 0.
++	 */
++	int refs = folio_test_cpte_attempted(folio) ? 0 : folio_lru_refs(folio);
+ 	bool workingset = folio_test_workingset(folio);
+ 	int tier = lru_tier_from_refs(refs, workingset);
+ 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
+@@ -5101,6 +5172,21 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
+ 		return true;
+ 	}
+ 
++	/*
++	 * On a closed lruvec a marked anon folio can go nowhere (the
++	 * store would refuse it before the unmap), so it is moved on as an ineligible one: no
++	 * isolation, no rmap walk, no store call.  It is a pure function of the mark and the
++	 * room, so nothing is reset when room returns.  The move keeps the folio's verified tag
++	 * (__folio_inc_gen), so the kill-site pass still knows it verified the folio.
++	 */
++	if (unlikely(sc->cpte_closed) && type == LRU_GEN_ANON &&
++	    folio_test_cpte_attempted(folio)) {
++		gen = folio_inc_gen(lruvec, folio);
++		list_move_tail(&folio->lru, &lrugen->folios[gen][type][zone]);
++		sc->cpte_skipped += delta;
++		return true;
++	}
++
+ 	/* protected */
+ 	if (tier > tier_idx || refs + workingset == BIT(LRU_REFS_WIDTH) + 1) {
+ 		gen = folio_inc_gen(lruvec, folio);
+@@ -5177,6 +5263,9 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+ 		int skipped_zone = 0;
+ 		int zone = (sc->reclaim_idx + i) % MAX_NR_ZONES;
+ 		struct list_head *head = &lrugen->folios[gen][type][zone];
++#ifdef CONFIG_CPTE
++		unsigned long nr_moved = 0;
++#endif
+ 
+ 		while (!list_empty(head)) {
+ 			struct folio *folio = lru_to_folio(head);
+@@ -5197,6 +5286,9 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+ 			} else {
+ 				list_move(&folio->lru, &moved);
+ 				skipped_zone += delta;
++#ifdef CONFIG_CPTE
++				nr_moved++;
++#endif
+ 			}
+ 
+ 			if (!--remaining || max(isolated, skipped_zone) >= MIN_LRU_BATCH)
+@@ -5204,6 +5296,11 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+ 		}
+ 
+ 		if (skipped_zone) {
++#ifdef CONFIG_CPTE
++			/* At most MIN_LRU_BATCH folios: they stop the scan. */
++			if (type == LRU_GEN_ANON)
++				lrugen->cpte_spliced[zone] += nr_moved;
++#endif
+ 			list_splice(&moved, head);
+ 			__count_zid_vm_events(PGSCAN_SKIP, zone, skipped_zone);
+ 			skipped += skipped_zone;
+@@ -5504,24 +5601,176 @@ static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
+  * 1. Defer try_to_inc_max_seq() to workqueues to reduce latency for memcg
+  *    reclaim.
+  */
++/*
++ * Can no tier take a marked anon folio of @lruvec in this reclaim?
++ * Decided per lruvec, so memcg limit reclaim (lru_gen_shrink_lruvec) and root reclaim
++ * (shrink_one), kswapd and direct, all pass marked folios over.  A demotion target is a tier
++ * that may take them.  With no mark on the node the room is not read at all.
++ */
++static bool lru_gen_cpte_closed(struct lruvec *lruvec, struct scan_control *sc)
++{
++	int nid = lruvec_pgdat(lruvec)->node_id;
++
++	if (!cpte_marked_node(nid))
++		return false;
++	if (can_demote(nid, sc, lruvec_memcg(lruvec)))
++		return false;
++	/*
++	 * Storage suspended (cpte_storage_off()): the shrinker offers nothing, so no tier can
++	 * take a marked folio.  Memcg reclaim keeps __GFP_IO, so without this term the lruvec reads
++	 * open and the file-only path of a closed lruvec is not taken.  cpte_unstorable_zone() is
++	 * not changed: global reclaim already loses __GFP_IO via gfp_allowed_mask.
++	 */
++	return cpte_anon_closed(nid, !(sc->gfp_mask & __GFP_IO) || cpte_storage_off());
++}
++
++/*
++ * Kill safety: while a kill-site verify pass walks a closed
++ * lruvec (cpte_verify_lruvec sets lrugen.cpte_verifying), reclaim does not age that lruvec and
++ * evicts file folios only (try_to_shrink_lruvec).  Aging is what the walk cannot follow: each
++ * aging moves the marked anon folios (sort_folio), and the walk reads each moved folio again.
++ * Eviction of file folios is harmless to the walk, which reads the anon lists
++ * only (cpte_verify_list): no marked folio is a file folio, so none moves.  The flag is read
++ * here without the lruvec lock: a stale 0 lets one more batch run, which the walk still follows.
++ * Cost: nothing ages the lruvec during a pass, so file eviction stops at MIN_NR_GENS file
++ * generations, and a pass that froze the lruvec may leave file folios on it unevicted.
++ * This applies to reclaim that found the node closed (sc->cpte_closed).  On an open node
++ * (the walk's open mode) it does not: reclaim ages the lruvec and offers the marks, and its
++ * refused folios are re-marked, which wipes the walk's tags.  The open bounds of
++ * cpte_verify_more and cpte_verify_capped are what bounds the walk there.
++ */
++static bool cpte_verify_frozen(struct lruvec *lruvec, struct scan_control *sc)
++{
++#ifdef CONFIG_CPTE
++	if (!sc->cpte_closed)
++		return false;
++	if (!READ_ONCE(lruvec->lrugen.cpte_verifying))
++		return false;
++	cpte_frozen();
++	return true;
++#else
++	return false;
++#endif
++}
++
++#ifdef CONFIG_CPTE
++/*
++ * The file-only rule: on a closed lruvec (no free swap, no disk route, no demotion target:
++ * sort_folio moves its marked folios on unoffered) the rule needs a real POOR population: at
++ * least MIN_LRU_BATCH marked folios, with fewer than MIN_LRU_BATCH unmarked anon left on the
++ * lists.  Then this call scans file folios only.  Without the rule, each call still stores the
++ * one or two unmarked folios the charging task faults straight back (its stack, its libc data):
++ * that progress lets try_charge() retry without spending a retry, so the memcg reaches its OOM
++ * kill only late.  With no marks the closed node says nothing about this memcg's anon,
++ * which may be storable (a memcg at its limit with a few GOOD pages), so it is offered as usual.
++ * The rule is MGLRU's own "no swap, swappiness 0" (get_swappiness: mem_cgroup_get_nr_swap_pages()
++ * < MIN_LRU_BATCH) per lruvec, for this call only: nothing is kept, so the next call sees new
++ * anon, which is unmarked.
++ *
++ * Unmarked anon is still isolated and offered by a call that does not take the rule.  A folio
++ * marked while isolated (cpte_abort) is in the marked count but not on the lists, so anon -
++ * marked reads low for that one call (transient: a retry re-reads it).  An unmarked folio that is
++ * offered and not stored (GOOD with no room) stays unmarked, and the kill-site verify pass
++ * (cpte_verify_marked) still decides the kill.  A frozen lruvec (the verify pass's) is file only
++ * anyway.
++ *
++ * Memcg reclaim only: the late kill is the charge's, which retries for free while a call
++ * reclaims anything (try_charge_memcg's nr_reclaimed check).  Global and kswapd reclaim
++ * need no rule: their OOM decision already subtracts the marked folios
++ * (zone_reclaimable_pages), and with the rule a node whose last unmarked anon is under
++ * MIN_LRU_BATCH would never be scanned and marked by global reclaim.
++ *
++ * A call that already has swappiness 0 scans file folios only, so the rule changes nothing and
++ * nothing is counted.
++ */
++static bool cpte_lruvec_noanon(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
++			       long *nr_anon, long *nr_marked)
++{
++	struct lru_gen_folio *lrugen = &lruvec->lrugen;
++	long anon = 0, marked;
++	int gen, zone;
++
++	if (!cgroup_reclaim(sc) || !sc->cpte_closed || !swappiness)
++		return false;
++	for (gen = 0; gen < MAX_NR_GENS; gen++)
++		for (zone = 0; zone < MAX_NR_ZONES; zone++)
++			anon += READ_ONCE(lrugen->nr_pages[gen][LRU_GEN_ANON][zone]);
++	marked = (long)cpte_lruvec_marked(lruvec);
++	*nr_anon = anon;
++	*nr_marked = marked;
++	if (marked < MIN_LRU_BATCH || anon - marked >= MIN_LRU_BATCH)
++		return false;
++	cpte_noanon();
++	return true;
++}
++
++/*
++ * The swappiness of a pass on a frozen lruvec.  MIN_SWAPPINESS is file only, so the walk's
++ * anon folios stay put.
++ */
++static int cpte_frozen_swappiness(void)
++{
++	return MIN_SWAPPINESS;
++}
++#else
++static bool cpte_lruvec_noanon(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
++			       long *nr_anon, long *nr_marked)
++{
++	return false;
++}
++
++static int cpte_frozen_swappiness(void)
++{
++	return MIN_SWAPPINESS;
++}
++#endif
++
+ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+ {
+ 	bool need_rotate = false, should_age = false;
++	bool frozen = false;
+ 	long nr_batch, nr_to_scan;
+ 	int swappiness = get_swappiness(lruvec, sc);
+ 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
++	/* The counts the file-only rule read at entry; -1 when the rule did not reach the read. */
++	long nr_anon = -1, nr_marked = -1;
++
++	sc->cpte_closed = lru_gen_cpte_closed(lruvec, sc);
++	sc->cpte_skipped = 0;
++	/*
++	 * A frozen call stays file only until it returns, even if the verify pass ends first:
++	 * the lruvec was frozen during this call, and the next call re-reads the flag.
++	 */
++	if (cpte_verify_frozen(lruvec, sc)) {
++		sc->cpte_closed = 0;
++		frozen = true;
++		swappiness = cpte_frozen_swappiness();
++	} else if (swappiness != SWAPPINESS_ANON_ONLY &&
++		   cpte_lruvec_noanon(lruvec, sc, swappiness, &nr_anon, &nr_marked)) {
++		/* No storable anon on a closed lruvec, file only for this call. */
++		swappiness = 0;
++	}
+ 
+ 	nr_to_scan = get_nr_to_scan(lruvec, sc, memcg, swappiness);
+ 	while (nr_to_scan > 0) {
+ 		int delta;
+ 		DEFINE_MAX_SEQ(lruvec);
+ 
++		/* A verify pass may have started since the first check (see above). */
++		if (!frozen && cpte_verify_frozen(lruvec, sc)) {
++			frozen = true;
++			sc->cpte_closed = 0;
++			swappiness = cpte_frozen_swappiness();
++			nr_to_scan = min(nr_to_scan, get_nr_to_scan(lruvec, sc, memcg, swappiness));
++			continue;
++		}
++
+ 		if (mem_cgroup_below_min(sc->target_mem_cgroup, memcg)) {
+ 			need_rotate = true;
+ 			break;
+ 		}
+ 
+-		if (should_run_aging(lruvec, max_seq, sc, swappiness)) {
++		if (!frozen && should_run_aging(lruvec, max_seq, sc, swappiness)) {
+ 			if (try_to_inc_max_seq(lruvec, max_seq, swappiness, false))
+ 				need_rotate = true;
+ 			should_age = true;
+@@ -5546,6 +5795,18 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+ 		cond_resched();
+ 	}
+ 
++	if (sc->cpte_skipped) {
++		cpte_skipped(sc->cpte_skipped);
++		/*
++		 * The skipped marks wait for the grow while it is GROWING: they count in the
++		 * task's pass (reclaim_state->nr_tier_rprime).
++		 */
++		if (current->reclaim_state &&
++		    cpte_disk_growing(lruvec_pgdat(lruvec)->node_id))
++			current->reclaim_state->nr_tier_rprime += sc->cpte_skipped;
++	}
++	sc->cpte_closed = 0;
++
+ 	return need_rotate;
+ }
+ 
+@@ -5687,6 +5948,962 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
+ 	blk_finish_plug(&plug);
+ }
+ 
++#ifdef CONFIG_CPTE
++/*
++ * The verify pass in progress (cpte_verify_marked), memcg or global: it freezes the lruvecs
++ * it walks for global reclaim too.  cpte_oom_lost_wait sleeps until it reads 0.  Every pass runs
++ * under oom_lock (out_of_memory()'s callers take it), so it is
++ * 0 or 1.  A count
++ * costs nothing more than a flag, and a pass added without oom_lock would stay correct.
++ */
++static atomic_t cpte_verify_running = ATOMIC_INIT(0);
++
++/* @nid is in the kill's scope (@nodes, all if NULL) and holds marks. */
++static bool cpte_verify_node(int nid, const nodemask_t *nodes)
++{
++	return (!nodes || node_isset(nid, *nodes)) && cpte_marked_node(nid);
++}
++
++/*
++ * The one test of "closed" for the verify walk, the IO reclaimers' view.
++ * It picks the lruvec's bound (cpte_verify_more) and the flip of the walk's scope.
++ * Closed is the disk state's unstorable (AT_LIMIT, NONE, EXPIRED), not the
++ * skip's offer: while the tier is GROWING the marks are storable and the walk keeps them open.
++ */
++static bool cpte_verify_closed(int nid)
++{
++	return cpte_anon_unstorable(nid);
++}
++
++/*
++ * The verified tag, in the LRU_REFS bits of a marked folio with
++ * PG_referenced clear (no reference count is kept there: an access clears the mark first).
++ *   0                         not verified in this kill phase (every wipe gives 0: safe)
++ *   CPTE_TAG_PENDING          isolated by the verify walk, not offered yet
++ *   CPTE_TAG_VERIFIED | p     verified by the walk in phase p of its lruvec (cpte_phase)
++ * The walk sets PENDING when it isolates a folio.  A store that compresses it and refuses it
++ * re-marks it (cpte_attempted_mark), which wipes the tag to 0, so after the offers a marked
++ * folio with tag 0 was verified and one still PENDING was never offered (it was locked, under
++ * writeback, ...) and must stay unverified.
++ */
++#define CPTE_TAG_PENDING	1UL
++#define CPTE_TAG_VERIFIED	2UL
++/* The folios the walk isolates per offer batch. */
++#define CPTE_VERIFY_BATCH	64
++/*
++ * The generation visits of one lruvec walk, beyond one per offer batch that made progress and
++ * one per aging seen across a pause (cpte_verify_pause).  Other reclaimers age the lruvec while
++ * the walk has dropped its lock, for an offer or a pause (it holds oom_lock, not the lruvec
++ * lock), and on a closed lruvec each of their passes moves every marked folio to the next
++ * generation (sort_folio), so the walk follows them: one more visit per aging.  Aging needs the
++ * lruvec lock; a pause counts the agings it let in (max_seq moved), and a batch with progress
++ * stored a folio or tagged one, which happens at most once per marked folio per pass; so a walk
++ * whose visits outrun this allowance meets only folios that cannot be offered (locked, under
++ * writeback) while others keep aging during its offers.  It stops there, has not covered the
++ * lruvec and does not flip its phase (cpte_verify_marked).  A fixed cap (4 * MAX_NR_GENS
++ * visits) would stop a pass short whenever reclaim ages the lruvec more often than that during
++ * the walk, as each aging costs the walk one visit.
++ * "At most once per marked folio per pass" holds on a closed lruvec only, where reclaim
++ * moves marked folios on unoffered (sort_folio, which keeps the tag) and leaves the lruvec the
++ * walk holds alone (cpte_verify_frozen).  On an open one (a BUSY tier is openable) reclaim
++ * offers the marked folios and re-marks the ones it cannot store, which wipes their tags, so
++ * the walk meets each again in a younger generation and every batch is progress: the walk can
++ * then isolate many times the lruvec's marks under oom_lock.
++ * So an open lruvec is walked under the hard bound of
++ * cpte_verify_more and cpte_verify_capped instead: CPTE_VERIFY_MAX_SEQS visits and at most the
++ * lruvec's marks at entry plus MAX_LRU_BATCH isolations.  Stopping there is "not covered": the
++ * phase does not flip.  The kill decision reads the stored count, not coverage, so a capped walk
++ * that stored nothing still kills.  Residue: while other reclaimers keep re-marking refused
++ * folios, a capped open walk can leave marks untried and the kill goes ahead with them.  That
++ * residue is only the churn that outlasts the cap.  On an open
++ * lruvec cpte_verify_frozen does not apply (sc->cpte_closed is 0 for the walk's own reclaim and
++ * set only on closed lruvecs for the others), so other reclaimers age it and re-mark marks
++ * during the walk; the cap bounds the walk's work, not theirs.
++ * Residue, also: on an open node another reclaimer may hold a batch of at most
++ * MAX_LRU_BATCH marked folios isolated while the walk passes their generation.  Those folios
++ * go back with tag 0 (evict_folios, folio_set_lru_refs(folio, 0)), so the phase invariant
++ * holds, but the walk did not offer them before the kill.
++ */
++#define CPTE_VERIFY_MAX_SEQS	(4 * MAX_NR_GENS)
++
++static unsigned long cpte_tag(struct folio *folio)
++{
++	unsigned long flags = READ_ONCE(*folio_flags(folio, 0));
++
++	if (!(flags & BIT(PG_cpte_attempted)) || (flags & BIT(PG_referenced)))
++		return 0;
++	return (flags & LRU_REFS_MASK) >> LRU_REFS_PGOFF;
++}
++
++/*
++ * Write @tag into a marked folio's LRU_REFS bits and clear PG_referenced, which a marked folio
++ * has no use for (an access clears the mark).  The write is conditional on the mark in the same
++ * cmpxchg: a clear of the mark wipes the tag after the clear (cpte_tag_clear in mm/cpte.c), so
++ * an unmarked folio never keeps a tag.
++ */
++static void cpte_tag_set(struct folio *folio, unsigned long tag)
++{
++	unsigned long new, old = READ_ONCE(*folio_flags(folio, 0));
++
++	BUILD_BUG_ON(LRU_REFS_WIDTH < 2);
++	do {
++		if (!(old & BIT(PG_cpte_attempted)))
++			return;
++		new = (old & ~LRU_REFS_FLAGS) | (tag << LRU_REFS_PGOFF);
++	} while (!try_cmpxchg(folio_flags(folio, 0), &old, new));
++}
++
++struct cpte_verify_walk {
++	struct scan_control *sc;
++	unsigned long held;	/* folios seen since the lruvec lock was last taken */
++	unsigned long hold_max;	/* the most of them in one hold (k_walk_hold_max) */
++	unsigned long agings;	/* agings (max_seq moves) let in by the walk's pauses */
++	unsigned long walked;	/* folios seen on the anon lists */
++	unsigned long tagged;	/* marked, already verified in this phase */
++	unsigned long aged;	/* lists left because their generation was aged out */
++	unsigned long progress;	/* offer batches that stored or tagged a folio */
++	unsigned long reclaimed;
++	bool stuck;		/* a batch neither stored nor tagged a folio */
++	bool open;		/* this lruvec's node is open for anon (open bounds) */
++	bool capped;		/* this lruvec hit the open-mode isolation cap */
++	unsigned long isolated;	/* folios isolated by the pass, all lruvecs */
++	unsigned long iso_cap;	/* open mode: no isolation once isolated reaches this */
++	unsigned long open_walks;	/* lruvecs walked in open mode, from start or switch */
++	unsigned long capped_lruvecs;	/* lruvecs that hit an open bound (isolation or visits) */
++	struct folio *anchor;	/* the lap reads the folio before it, held (cpte_verify_hold) */
++	struct folio *bound;	/* the lap ends at it, held */
++	bool bound_ws;		/* the bound had PG_workingset when it was taken */
++	int zone;		/* of the list walked */
++	unsigned long tag;	/* this pass's verified tag */
++	unsigned long spliced;	/* lrugen->cpte_spliced[zone] when the lock was last dropped */
++	unsigned long min_part;	/* lrugen->cpte_min_part when the list walk began */
++	unsigned long switched;	/* lrugen->cpte_switched when the lruvec walk began */
++	struct cpte_verify_walk_counts t;
++};
++
++/*
++ * Is the node of @lruvec open for anon?  The walk
++ * was built for a closed node, whose marked folios nothing else offers (sort_folio) and which do
++ * not count as reclaimable (zone_reclaimable_pages).  An open node's marks are walked too (every
++ * node that holds marks is in scope, cpte_verify_marked): reclaim there offers them and re-marks
++ * the refused ones, so the lruvec takes the open bounds (cpte_verify_more, cpte_verify_capped)
++ * from here on.  Nothing stops the pass.  Called at the lruvec's start and, with the lruvec lock
++ * dropped, after each offer and pause.  The test is the one reclaim makes for the skip and the
++ * freeze (sort_folio, cpte_verify_frozen): an IO reclaimer's, whatever the walk's own gfp, since
++ * those are the reclaimers that would offer.
++ */
++static void cpte_verify_opened(struct lruvec *lruvec, struct cpte_verify_walk *w)
++{
++	if (w->open || cpte_verify_closed(lruvec_pgdat(lruvec)->node_id))
++		return;
++	w->open = true;
++	w->open_walks++;
++	/* Its isolations from here on are bounded by its marks now, plus MAX_LRU_BATCH. */
++	w->iso_cap = w->isolated + cpte_lruvec_marked(lruvec) + MAX_LRU_BATCH;
++}
++
++/*
++ * The visit bound of one lruvec walk.  A closed lruvec keeps the bound of
++ * cpte_verify_lruvec's comment: the progress and aging allowance.  An open one gets no allowance,
++ * since reclaim re-marks what it refuses there, so progress is not bounded: it gets
++ * CPTE_VERIFY_MAX_SEQS visits, and cpte_verify_capped below.
++ */
++static bool cpte_verify_more(struct cpte_verify_walk *w, unsigned long nr_seqs,
++			     unsigned long progress, unsigned long agings)
++{
++	if (w->open)
++		return nr_seqs < CPTE_VERIFY_MAX_SEQS;
++	return nr_seqs < CPTE_VERIFY_MAX_SEQS + w->progress - progress + w->agings - agings;
++}
++
++/*
++ * An open lruvec's walk isolates at most its marks at entry (or at its switch to open mode)
++ * plus MAX_LRU_BATCH folios.  Reaching the cap stops the walk as not covered (w->stuck), so the
++ * phase does not flip (cpte_verify_marked); the batch in hand is still offered.
++ */
++static bool cpte_verify_capped(struct cpte_verify_walk *w)
++{
++	return w->open && w->isolated >= w->iso_cap;
++}
++
++/*
++ * Offer the @nr isolated folios on @list to the store once, with the mark ignored
++ * (sc->cpte_verify, shrink_folio_list), tag the ones that were verified and put the rest back.
++ * Called without the lruvec lock.
++ */
++static void cpte_verify_offer(struct lruvec *lruvec, struct list_head *list, int nr,
++			      unsigned long tag, struct cpte_verify_walk *w)
++{
++	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
++	struct reclaim_stat stat;
++	struct folio *folio;
++	unsigned long freed;
++	bool progress;
++
++	freed = shrink_folio_list(list, pgdat, w->sc, &stat, true, lruvec_memcg(lruvec));
++	w->reclaimed += freed;
++	progress = freed;
++	list_for_each_entry(folio, list, lru) {
++		bool offered = cpte_tag(folio) != CPTE_TAG_PENDING;
++
++		if (!offered)
++			w->t.unoffered++;
++		/*
++		 * Stored folios are not on @list.
++		 */
++		cpte_tag_set(folio, offered ? tag : 0);
++		progress |= offered;
++	}
++	/*
++	 * A batch of folios none of which could be offered (locked, under writeback) would be
++	 * isolated again on the walk's next lap: stop the walk instead (cpte_verify_list).
++	 */
++	w->progress += progress;
++	w->stuck |= !progress;
++	move_folios_to_lru(list, false);
++	mod_node_page_state(pgdat, NR_ISOLATED_ANON, -nr);
++	cond_resched();
++	cpte_verify_opened(lruvec, w);
++}
++
++static void cpte_verify_lock(struct lruvec *lruvec, struct cpte_verify_walk *w)
++{
++	lruvec_lock_irq(lruvec);
++	w->held = 0;
++}
++
++static void cpte_verify_unlock(struct lruvec *lruvec, struct cpte_verify_walk *w)
++{
++	w->hold_max = max(w->hold_max, w->held);
++	w->spliced = lruvec->lrugen.cpte_spliced[w->zone];
++	lruvec_unlock_irq(lruvec);
++}
++
++/*
++ * A pause of the walk: drop the lruvec lock, reschedule, take the lock again.  No long IRQ-off
++ * holds in reclaim: the walk pauses after MAX_LRU_BATCH folios seen, so it holds the lruvec
++ * lock, IRQs off, for at most that many, the cap scan_folios() puts on every hold of it.  A
++ * pass after a storing pass isolates nothing (every mark is tagged), and without the cap one
++ * hold would walk every list of every generation: about three traversals of each anon folio
++ * of the lruvec, seconds with millions of them, while other CPUs spin on the lock with IRQs
++ * off.
++ */
++static void cpte_verify_pause(struct lruvec *lruvec, struct cpte_verify_walk *w)
++{
++	unsigned long max_seq = lruvec->lrugen.max_seq;
++
++	cpte_verify_unlock(lruvec, w);
++	cond_resched();
++	cpte_verify_opened(lruvec, w);
++	cpte_verify_lock(lruvec, w);
++	w->agings += lruvec->lrugen.max_seq - max_seq;
++}
++
++/*
++ * The pass runs in out_of_memory() under oom_lock, so a task that is being
++ * killed (SIGKILL from systemd-oomd or the user) would otherwise walk the whole list while the
++ * kill it is waiting for is held up.  At a pause or at the start of a list visit, a pending
++ * fatal signal ends the walk as not covered (w->stuck, as any other stop does): the folios
++ * already stored stay stored, and the phase is not flipped on this lruvec.  The lruvec lock is
++ * held at both call sites, so no lock or reference rule changes (L1-L7 untouched).
++ */
++static bool cpte_verify_fatal(struct cpte_verify_walk *w)
++{
++	if (!fatal_signal_pending(current))
++		return false;
++	cpte_verify_killed();
++	w->stuck = true;
++	return true;
++}
++
++/*
++ * Hold @folio as the lap's anchor or bound (cpte_verify_list) the way
++ * folio_batch_move_lru() holds a folio between lruvec locks: a reference and PG_lru cleared,
++ * while it stays on its list.  Nobody can isolate, free or delete it from the LRU while it is
++ * held (every isolation clears PG_lru first, and a free needs the last reference).
++ */
++static bool cpte_verify_hold(struct folio *folio)
++{
++	if (!folio_try_get(folio))
++		return false;
++	if (folio_test_clear_lru(folio))
++		return true;
++	/* Held by someone else, who has a reference: as in isolate_folio(). */
++	folio_put(folio);
++	return false;
++}
++
++/*
++ * Let a held folio go: as folio_put(), but if the walk's reference was the last, the free
++ * (which takes the lruvec lock to delete the folio from its list) runs with the lock dropped.
++ * Returns true if the lock was dropped.
++ */
++static bool cpte_verify_release(struct lruvec *lruvec, struct folio **slot,
++				struct cpte_verify_walk *w)
++{
++	struct folio *folio = *slot;
++
++	*slot = NULL;
++	folio_set_lru(folio);
++	if (!folio_put_testzero(folio))
++		return false;
++	cpte_verify_unlock(lruvec, w);
++	__folio_put(folio);
++	cpte_verify_lock(lruvec, w);
++	return true;
++}
++
++/*
++ * Did a held folio leave the list of generation @seq while the lruvec lock was dropped?  Only
++ * list moves that do not clear PG_lru can move it, and all but two change what this tests: from
++ * the oldest generation, sort_folio() and inc_min_seq() move folios to younger ones (setting the
++ * folio's generation), a dying memcg's lists are spliced into its parent's, and turning lru_gen
++ * off moves every folio of every generation to the classic lists (drain_evictable(), generation
++ * -1).  min_seq never decreases, so if @seq is younger than min_seq now it was all along, and its
++ * list saw none of the oldest generation's moves.  A folio promoted in place by
++ * folio_update_gen() looks moved.  The two this cannot see are scan_folios() putting a held folio
++ * back at the head of its list (cpte_verify_relocked counts those splices) and lru_gen turned off
++ * and on again within one lock drop (the walk ends there: lrugen->cpte_switched).
++ */
++static bool cpte_verify_moved(struct lruvec *lruvec, struct folio *folio, unsigned long seq,
++			      bool oldest)
++{
++	int gen = folio_lru_gen(folio);
++	bool moved;
++
++	rcu_read_lock();
++	moved = gen < 0 ||
++		(oldest && gen != lru_gen_from_seq(seq)) ||
++		!folio_matches_lruvec(folio, lruvec);
++	rcu_read_unlock();
++	return moved;
++}
++
++/*
++ * Has lru_gen been turned off, or off and on, since the lruvec walk began?
++ * lru_gen_change_state() moves a held folio off its generation list like any other, under the
++ * lruvec lock, so the walk would go on reading another list as its own (it can take that list's
++ * head for a folio).  Read under the lruvec lock after every drop of it.  The walk then ends
++ * without covering the lruvec: the folios are on lists it does not walk, and the next kill's pass
++ * starts again.
++ */
++static bool cpte_verify_switched(struct lruvec *lruvec, struct cpte_verify_walk *w)
++{
++	unsigned long switched;
++
++	/*
++	 * An odd count means a switch is in progress, at the walk's start or now
++	 * (lru_gen_change_state() bumps it before and after its fill or drain).  A walk that
++	 * began during the fill saw enabled and an unchanged count, while the fill moved the
++	 * classic-list folios in behind its anchor.
++	 */
++	switched = lruvec->lrugen.cpte_switched;
++	if (!lruvec->lrugen.enabled || switched != w->switched)
++		return true;
++	return (switched & 1) || (w->switched & 1);
++}
++
++/*
++ * Was the moved bound taken from the tail of its list, with every folio behind it?
++ * scan_folios() takes the oldest generation from the tail, and sort_folio() moves the folios it
++ * sorts to the next generation, so when it took the bound every folio that was between the
++ * bound and the tail had left the list before it: to a younger generation (which the walk
++ * reaches later), isolated, or back to the head. The ones put back at the head had PG_lru
++ * clear: the walk's own anchor and bound are held that way, and so is any folio another task
++ * holds mid-transit (isolated, or in an LRU batch, still on its list).  Each of these may be
++ * among them.  cpte_verify_relocked() denies this for a relock that counts any other splice
++ * (a holder of PG_lru such as __munlock_folio(),
++ * check_move_unevictable_folios() or a folio_batch_move_lru() whose move_fn returns early
++ * leaves the folio on its list, unseen, at the head). Nothing else may have moved the bound to
++ * the next generation: inc_min_seq() moves folios from the head, and either ends by moving
++ * min_seq (the walk sees the generation aged out first) or stops part-way and bumps
++ * lrugen->cpte_min_part; folio_update_gen() promotes in place, sets PG_workingset and clears
++ * the LRU refs, so a bound with PG_workingset that still holds this pass's tag was not promoted
++ * (sort_folio()'s moves keep the tag of a marked folio, __folio_inc_gen(), and only an offer
++ * writes tags: never to a held folio). Where marked folios were refaulted a bound often has
++ * PG_workingset; the tag test lets such a bound be taken instead of refusing every one.
++ */
++static bool cpte_verify_taken(struct lruvec *lruvec, unsigned long seq,
++			      struct cpte_verify_walk *w)
++{
++	struct lru_gen_folio *lrugen = &lruvec->lrugen;
++	struct folio *bound = w->bound;
++	bool taken;
++
++	if (seq != lrugen->min_seq[LRU_GEN_ANON] || lrugen->cpte_min_part != w->min_part)
++		return false;
++	if ((w->bound_ws || folio_test_workingset(bound)) && cpte_tag(bound) != w->tag)
++		return false;
++	rcu_read_lock();
++	taken = folio_matches_lruvec(bound, lruvec) &&
++		folio_lru_gen(bound) == lru_gen_from_seq(seq + 1);
++	rcu_read_unlock();
++	return taken;
++}
++
++/* Test only: why a moved bound was not taken (k_rearm_*). */
++static void cpte_verify_rearm_why(struct lruvec *lruvec, unsigned long seq,
++				  struct cpte_verify_walk *w)
++{
++	bool next;
++
++	rcu_read_lock();
++	next = folio_matches_lruvec(w->bound, lruvec) &&
++	       folio_lru_gen(w->bound) == lru_gen_from_seq(seq + 1);
++	rcu_read_unlock();
++	if (!next || seq != lruvec->lrugen.min_seq[LRU_GEN_ANON])
++		w->t.rearm_gen++;
++	else if (lruvec->lrugen.cpte_min_part != w->min_part)
++		w->t.rearm_part++;
++	else if (cpte_tag(w->bound) != w->tag)
++		w->t.rearm_ws++;
++}
++
++enum cpte_lap {
++	CPTE_LAP_ON,	/* the walk goes on */
++	CPTE_LAP_DONE,	/* every folio on the list at entry still on it was seen */
++	CPTE_LAP_AGED,	/* the generation was aged out */
++	CPTE_LAP_OFF,	/* lru_gen was turned off (cpte_verify_switched) */
++};
++
++/*
++ * After the walk retook the lruvec lock, is the list of generation @seq still there, and
++ * are the anchor and the bound still where they were?  The one move cpte_verify_moved() cannot
++ * see is scan_folios() putting folios it failed to isolate (PG_lru clear) back at the head of
++ * their list, on the oldest generation: lrugen->cpte_spliced counts those folios.  A bound moved
++ * to the head of its list still ends the lap, after more folios; an anchor there would end it
++ * early.  A moved anchor is let go and the lap reads from the tail again.  A bound taken from
++ * the tail ends the lap (cpte_verify_taken); a bound moved otherwise is let go and the next
++ * folio passed over is the new one.  lru_gen turned off ends the walk first
++ * (cpte_verify_switched).
++ *
++ * A folio the walk has not seen can be spliced too, while someone holds
++ * its PG_lru in place (__munlock_folio(), check_move_unevictable_folios(), a
++ * folio_batch_move_lru() whose move_fn returns early): it lands beyond the bound, where the walk
++ * would never read it, and the lap would report it seen.  scan_folios() takes
++ * the list from the tail, so it reaches such a folio only after the anchor, which it then sorts
++ * (a new generation: moved) or splices; so the anchor, held and not moved, accounts for at most
++ * one spliced folio.  Any more, and the bound goes too, never taken, and the walk reads from the
++ * tail to a new bound rotated to the head after the splice: one more lap.
++ */
++static enum cpte_lap cpte_verify_relocked(struct lruvec *lruvec, unsigned long seq,
++					  struct cpte_verify_walk *w)
++{
++	struct lru_gen_folio *lrugen = &lruvec->lrugen;
++	bool dropped, foreign = false;
++
++	do {
++		unsigned long min_seq = lrugen->min_seq[LRU_GEN_ANON];
++		bool oldest = seq == min_seq;
++		unsigned long spliced;
++		bool moved;
++
++		if (cpte_verify_switched(lruvec, w))
++			return CPTE_LAP_OFF;
++		if (seq < min_seq)
++			return CPTE_LAP_AGED;
++		dropped = false;
++		/* Since the last drop: a release that drops the lock reads them again. */
++		spliced = oldest ? lrugen->cpte_spliced[w->zone] - w->spliced : 0;
++		moved = w->anchor && cpte_verify_moved(lruvec, w->anchor, seq, oldest);
++		foreign |= spliced > (w->anchor && !moved);
++		if (w->anchor && (spliced || moved)) {
++			w->t.reanchored++;
++			dropped = cpte_verify_release(lruvec, &w->anchor, w);
++		}
++		if (!dropped && w->bound &&
++		    (foreign || cpte_verify_moved(lruvec, w->bound, seq, oldest))) {
++			/* A foreign splice, the bound in place (see (B)). */
++			if (foreign && !cpte_verify_moved(lruvec, w->bound, seq, oldest))
++				w->t.rearm_foreign_bound++;
++			if (!foreign && cpte_verify_taken(lruvec, seq, w)) {
++				w->t.lapped++;
++				return CPTE_LAP_DONE;
++			}
++			w->t.rearmed++;
++			if (foreign)
++				w->t.rearm_splice++;
++			else
++				cpte_verify_rearm_why(lruvec, seq, w);
++			dropped = cpte_verify_release(lruvec, &w->bound, w);
++		}
++	} while (dropped);
++	return CPTE_LAP_ON;
++}
++
++/*
++ * Pass over @folio.  The first folio passed over stays where it is, held as the lap's anchor;
++ * the others are rotated to the head of the list, and the first of those is held as its bound.
++ */
++static void cpte_verify_pass_over(struct folio *folio, struct list_head *head,
++				  struct cpte_verify_walk *w)
++{
++	if (!w->anchor && cpte_verify_hold(folio)) {
++		w->anchor = folio;
++		return;
++	}
++	list_move(&folio->lru, head);
++	if (!w->bound && cpte_verify_hold(folio)) {
++		w->bound = folio;
++		w->bound_ws = folio_test_workingset(folio);
++	}
++}
++
++/*
++ * The backstop of a list walk that has no bound: every folio it passed over was held by
++ * someone else (in an LRU batch, being isolated).  The pages of every anon generation of zone
++ * @zone bound the length of any one of their lists, read in O(1); not nr_pages of the list's own
++ * generation, which can be below its list's length (folio_update_gen() counts a folio in its new
++ * generation while it stays on its old list until sort_folio() moves it).
++ */
++static size_t cpte_verify_lap(struct lru_gen_folio *lrugen, int zone)
++{
++	long sum = 0;
++	int gen;
++
++	for (gen = 0; gen < MAX_NR_GENS; gen++)
++		sum += READ_ONCE(lrugen->nr_pages[gen][LRU_GEN_ANON][zone]);
++	return max(sum, 0L);
++}
++
++/*
++ * Walk one anon list of @lruvec, generation @seq and zone @zone: each marked order-0 folio not
++ * verified in this phase is isolated (and offered, a batch at a time, with the lock dropped),
++ * the others are passed over.  The lock is dropped at least every MAX_LRU_BATCH folios seen
++ * (cpte_verify_pause).
++ *
++ * The lap.  The walk reads from the tail.  The first folio it passes over stays in place,
++ * held as the anchor (cpte_verify_hold), and from then on the walk reads the folio just before
++ * the anchor; every other folio passed over is rotated to the head, and the first of those is
++ * held as the bound.  The walk ends when it reads the bound or the head.  Other tasks insert
++ * folios only at either end of a list, delete them, or move them to the head of their list or to
++ * another list; no one can delete a held folio but lru_gen_change_state() (it moves every
++ * folio to the classic lists, whatever its PG_lru, and the walk ends at its next
++ * relock, not covered: cpte_verify_switched), and cpte_verify_relocked() lets go of a held folio
++ * that may have moved (a moved anchor: the walk reads from the tail again).
++ *   (S) Every folio on the list at entry that is still on it was seen when the walk ends: the
++ *       ones not seen lie between the anchor (or the tail) and the bound (or the head), where
++ *       the walk reads, or left the list before a bound taken from the tail.  This is the
++ *       kill safety: a stale mark the walk did not see lets the kill go ahead
++ *       unverified.  The one way an unseen folio gets past the bound
++ *       without leaving the list is scan_folios() putting it back at the head while someone
++ *       holds its PG_lru in place; the splice count catches it (more spliced folios than the
++ *       anchor accounts for), and the bound is let go, never taken (cpte_verify_relocked).
++ *       Folios added during the walk need not be seen: their marks are verdicts of this pass.
++ *       The list's length at entry is not (S): folios added at the tail while the walk offers
++ *       (sort_folio moves every marked folio of a closed lruvec's oldest generation to the
++ *       tail of the next) used it up, and one test stored 17101 of its 24000 stale pages.
++ *   (B) The walk sees each folio between the anchor and the bound once: the list at entry and
++ *       the folios added at the head; the ones added at the tail are behind the anchor.  An
++ *       anchor let go costs a read of the folios behind it, all added at the tail since (or
++ *       none: a real move took them first, as scan_folios() and sort_folio() take the
++ *       list from the tail).  A bound taken from the tail ends the lap (cpte_verify_taken:
++ *       every folio between it and the tail left before it); a bound moved otherwise (by a
++ *       part-way inc_min_seq(), a promotion or a memcg reparent) or let go after a splice of
++ *       another folio than the anchor costs one more pass over the folios rotated before it,
++ *       each time (k_walk_rearm counts them).  So a visit with r such re-arms sees at most
++ *       (2 + r) x (the list at entry + the adds) + MAX_LRU_BATCH; r counts outside events
++ *       that hit the walk's current bound or splice a folio held by someone else (a foreign
++ *       splice that leaves the bound in place, the anchor's and the bound's together, is
++ *       k_rearm_foreign_bound), so it is 0 or 1 in nearly every visit.  The lock is dropped
++ *       every MAX_LRU_BATCH folios seen whatever r is.
++ *       Reclaim leaves a closed lruvec alone while the walk holds it (cpte_verifying,
++ *       try_to_shrink_lruvec), so the agings the walk follows come only from reclaimers that
++ *       read the flag before it was set: one batch and one aging each, A of them in flight
++ *       (A <= CPUs).  Then the visit sees at most (2 + A) x (the list at entry + the adds) +
++ *       MAX_LRU_BATCH, whatever the reclaimers do.
++ *       A walk that read the folios added at the tail followed the skipped marks from
++ *       generation to generation (one test saw 27.5M folios with a bound alone, and 48.8M with a
++ *       bound of the zone's anon pages re-read at each lap, against 1.77M with a static list
++ *       length); one that let every moved bound go saw 10.1M in another, about one list per
++ *       k_walk_rearm, and the pass holds oom_lock for all of it.
++ * Returns false if the walk stopped short: the generation was aged out while the lock was
++ * dropped (its folios were moved to younger generations, which the walk reaches later), or a
++ * batch made no progress, or no bound could be held, or lru_gen was turned off (w->stuck: the
++ * lruvec is not covered).
++ */
++static bool cpte_verify_list(struct lruvec *lruvec, unsigned long seq, int zone,
++			     unsigned long tag, struct cpte_verify_walk *w)
++{
++	struct lru_gen_folio *lrugen = &lruvec->lrugen;
++	int gen = lru_gen_from_seq(seq);
++	struct list_head *head = &lrugen->folios[gen][LRU_GEN_ANON][zone];
++	size_t run = 0, seen = 0;
++	enum cpte_lap lap = CPTE_LAP_ON;
++	LIST_HEAD(list);
++	int nr = 0;
++
++	if (cpte_verify_fatal(w))
++		return false;
++	w->zone = zone;
++	w->tag = tag;
++	w->spliced = lrugen->cpte_spliced[zone];
++	w->min_part = lrugen->cpte_min_part;
++	/* The lock was dropped at the end of the last list, if not since the walk began. */
++	if (cpte_verify_switched(lruvec, w)) {
++		w->t.off++;
++		w->stuck = true;
++		return false;
++	}
++	for (;;) {
++		struct list_head *from = w->anchor ? &w->anchor->lru : head;
++		struct folio *folio;
++		unsigned long cur, flags;
++
++		if (from->prev == head)
++			break;
++		folio = lru_to_folio(from);
++		if (folio == w->bound)
++			break;
++		/* A folio off the generation lists. */
++		if (unlikely(folio_lru_gen(folio) < 0))
++			w->t.gen_neg++;
++		if (!w->bound && run >= cpte_verify_lap(lrugen, zone)) {
++			w->t.unarmed++;
++			w->stuck = true;
++			break;
++		}
++		if (w->held >= MAX_LRU_BATCH) {
++			cpte_verify_pause(lruvec, w);
++			if (w->stuck || cpte_verify_fatal(w))
++				break;
++			lap = cpte_verify_relocked(lruvec, seq, w);
++			if (lap != CPTE_LAP_ON)
++				break;
++			continue;
++		}
++		w->walked++;
++		w->held++;
++		seen++;
++		if (!folio_test_cpte_attempted(folio) || folio_test_large(folio)) {
++			run += !w->bound;
++			cpte_verify_pass_over(folio, head, w);
++			continue;
++		}
++		cur = cpte_tag(folio);
++		if (cur == tag) {
++			w->tagged++;
++			run += !w->bound;
++			cpte_verify_pass_over(folio, head, w);
++			continue;
++		}
++		/* An open lruvec's walk stops at its isolation cap (cpte_verify_capped). */
++		if (cpte_verify_capped(w)) {
++			w->capped = true;
++			w->stuck = true;
++			break;
++		}
++		/* Raced with a free or another isolation: not verified, so it reads 0. */
++		if (!folio_try_get(folio)) {
++			run += !w->bound;
++			list_move(&folio->lru, head);
++			continue;
++		}
++		if (!folio_test_clear_lru(folio)) {
++			folio_put(folio);
++			if (cur)
++				cpte_tag_set(folio, 0);
++			run += !w->bound;
++			list_move(&folio->lru, head);
++			continue;
++		}
++		flags = READ_ONCE(*folio_flags(folio, 0));
++		if (flags & BIT(PG_referenced))
++			w->t.iso_ref++;
++		else if (cur)
++			w->t.iso_other++;
++		else
++			w->t.iso_tag0++;
++		lru_gen_del_folio(lruvec, folio, true);
++		w->isolated++;
++		/* Per folio: a pause can come before the batch is offered. */
++		__mod_node_page_state(lruvec_pgdat(lruvec), NR_ISOLATED_ANON, 1);
++		cpte_tag_set(folio, CPTE_TAG_PENDING);
++		list_add(&folio->lru, &list);
++		if (++nr < CPTE_VERIFY_BATCH)
++			continue;
++
++		cpte_verify_unlock(lruvec, w);
++		cpte_verify_offer(lruvec, &list, nr, tag, w);
++		nr = 0;
++		cpte_verify_lock(lruvec, w);
++		if (w->stuck)
++			break;
++		lap = cpte_verify_relocked(lruvec, seq, w);
++		if (lap != CPTE_LAP_ON)
++			break;
++	}
++	w->t.visit_max = max(w->t.visit_max, seen);
++	if (w->anchor)
++		cpte_verify_release(lruvec, &w->anchor, w);
++	if (w->bound)
++		cpte_verify_release(lruvec, &w->bound, w);
++	if (nr) {
++		cpte_verify_unlock(lruvec, w);
++		cpte_verify_offer(lruvec, &list, nr, tag, w);
++		cpte_verify_lock(lruvec, w);
++	}
++	if (lap == CPTE_LAP_OFF) {
++		w->t.off++;
++		w->stuck = true;
++	}
++	if (w->stuck)
++		return false;
++	if (lap != CPTE_LAP_AGED && seq >= lrugen->min_seq[LRU_GEN_ANON])
++		return true;
++	w->aged++;
++	return false;
++}
++
++/*
++ * The verify walk of one lruvec.  Every anon generation, oldest
++ * first, max_seq re-read as the walk goes.  No aging, no nr_to_scan budget, no sort_folio:
++ * a budgeted eviction pass here would spend its budget on folios it had verified and other
++ * reclaimers rotated back to the oldest generation.  A folio verified in this phase carries
++ * the tag wherever another reclaimer moves it (__folio_inc_gen keeps it), so it is passed over;
++ * each marked folio is offered at most once per pass.  Returns true if the walk covered every
++ * generation.
++ */
++static bool cpte_verify_lruvec(struct lruvec *lruvec, struct cpte_verify_walk *w)
++{
++	struct lru_gen_folio *lrugen = &lruvec->lrugen;
++	unsigned long tag = CPTE_TAG_VERIFIED | READ_ONCE(lrugen->cpte_phase);
++	unsigned int back = 0;
++	unsigned long seq, nr_seqs = 0, progress = w->progress, agings = w->agings;
++	bool covered;
++
++	w->open = false;
++	w->capped = false;
++	cpte_verify_opened(lruvec, w);
++	cpte_verify_lock(lruvec, w);
++	/*
++	 * Reclaim that found this lruvec closed leaves it alone until the walk is done
++	 * (cpte_verify_frozen).  The flag is set on an open lruvec too.  IO reclaimers do not
++	 * read it there (their sc->cpte_closed is 0 on an open node), so they age the lruvec and
++	 * re-mark during the walk.  A NOIO reclaimer does read it: lru_gen_cpte_closed asks
++	 * cpte_anon_closed(nid, true), which is true on a node with no swap (and the anon store
++	 * on), so its sc->cpte_closed is 1 and it goes file-only on this lruvec for the walk's
++	 * length.  The cost is that this reclaim stores no anon on the lruvec for that time; the
++	 * walk is unaffected.  The flag is cleared at the single exit of this function, under
++	 * oom_lock.
++	 */
++	WRITE_ONCE(lrugen->cpte_verifying, 1);
++	w->switched = lrugen->cpte_switched;
++	seq = lrugen->min_seq[LRU_GEN_ANON];
++	while (seq + back <= lrugen->max_seq && cpte_verify_more(w, nr_seqs++, progress, agings)) {
++		int zone;
++
++		for (zone = 0; zone < MAX_NR_ZONES; zone++)
++			if (!cpte_verify_list(lruvec, seq, zone, tag, w))
++				break;
++		if (w->stuck)
++			break;
++		seq = max(seq + 1, lrugen->min_seq[LRU_GEN_ANON]);
++	}
++	covered = !w->stuck && seq + back > lrugen->max_seq;
++	/*
++	 * An open lruvec that the visit bound of cpte_verify_more stopped
++	 * hit an open-mode cap too, though no isolation cap was reached (the walk is not stuck, and
++	 * not finished).  Counted once per lruvec, whichever cap it hit.
++	 */
++	if (w->capped || (w->open && !w->stuck && !covered))
++		w->capped_lruvecs++;
++	w->stuck = false;
++	WRITE_ONCE(lrugen->cpte_verifying, 0);
++	cpte_verify_unlock(lruvec, w);
++	return covered;
++}
++
++/*
++ * Once per kill, one pass of N compressions:
++ * the verify pass.  A mark says "a compression ran on this content and did not store it", and
++ * an access hook that was missed leaves it stale on content that would now compress.  Marked
++ * folios are not offered while their node is closed (sort_folio) and do not count as
++ * reclaimable (zone_reclaimable_pages), so nothing would ever recompress a stale one.  This
++ * pass does, once per kill decision: out_of_memory() calls it after it selected a victim, under
++ * oom_lock, so it runs only where a kill is about to happen, never in a task the OOM killer
++ * already chose (task_will_free_mem returns before), and never twice at once.
++ *
++ * For each node of @nodes (all if NULL) that holds marks, and each memcg under @memcg (all if
++ * NULL), the walk (cpte_verify_lruvec) offers every marked folio not verified in its lruvec's
++ * phase once, and tags the refused ones verified.
++ *   - Stored >= 1: the kill is called off (progress), the phase stays, and the next pass
++ *     offers only marks made or wiped since: a pass after a storing pass costs list moves.
++ *   - Stored 0: the phase of every lruvec the walk covered flips,
++ *     so every tag reads "not verified" at the next kill, and the kill goes ahead.  A flip only
++ *     after a covering pass that stored nothing leaves no folio tagged with the old phase but
++ *     unvisited, which would read verified after the flip.
++ * No shrink_slab: the kill's caller already reclaimed slab, and the pass answers one question,
++ * about marks.
++ *
++ * Locking: the walk takes the lruvec lock (as eviction does) and the store's locks (as direct
++ * reclaim does) under oom_lock.  out_of_memory() is reached only from allocations and charges
++ * that may reclaim, and oom_lock is never taken inside reclaim (PF_MEMALLOC keeps an allocation
++ * in reclaim out of the OOM killer), so reclaim's locks nest inside oom_lock as they nest inside
++ * a direct reclaimer.  The phase is read and written only here, so oom_lock serializes it; the
++ * tag is written with an atomic cmpxchg on the flags of a folio the walk holds isolated, or
++ * under the lruvec lock.  None of the cpte entry rules (L1-L7) is touched: the
++ * pass stores through the normal store, which keeps them.
++ *
++ * Returns the folios the pass reclaimed: stale-GOOD folios stored (or marked folios freed
++ * under it).  Any of them is progress, and the kill is called off.  So is an
++ * attach during the pass (at least 1 is returned, and the phase does not flip): a new chunk is
++ * new room, and the next pass decides.  A node that opens, or a GC that frees segments, does
++ * not call the kill off: the walk goes on under the open bounds (cpte_verify_opened), and its
++ * stored count decides.  Each call-off has an attach behind it (k_verify_attach_cancel).
++ */
++unsigned long cpte_verify_marked(struct mem_cgroup *memcg, const nodemask_t *nodes, gfp_t gfp)
++{
++	struct scan_control sc = {
++		.nr_to_reclaim = ULONG_MAX,
++		.gfp_mask = (current_gfp_context(gfp) & GFP_RECLAIM_MASK) |
++			    (GFP_HIGHUSER_MOVABLE & ~GFP_RECLAIM_MASK),
++		.target_mem_cgroup = memcg,
++		.priority = 0,
++		.reclaim_idx = MAX_NR_ZONES - 1,
++		.may_writepage = 1,
++		.may_unmap = 1,
++		.may_swap = 1,
++		.cpte_verify = 1,
++	};
++	struct cpte_verify_walk w = {
++		.sc = &sc,
++	};
++	nodemask_t walk = NODE_MASK_NONE;
++	struct cpte_verify_probe p0, p1;
++	unsigned int noreclaim_flag;
++	bool covered = true, flip, attached;
++	unsigned int attach0;
++	struct mem_cgroup *iter;
++	int nid;
++
++	/*
++	 * The classic LRU keeps the priority-0 verify (shrink_folio_list).  A task already in
++	 * reclaim (PF_MEMALLOC, a reclaim_state) is not one: the pass would nest reclaim.
++	 */
++	if (!lru_gen_enabled() ||
++	    (current->flags & PF_MEMALLOC) || current->reclaim_state)
++		return 0;
++	/*
++	 * Every node in scope that holds marks, open or closed for anon (the kill's
++	 * own IO view decides the bound of each lruvec, cpte_verify_opened, not whether it is
++	 * walked; a marked open node's folios are otherwise only offered by reclaim that may
++	 * refuse them).  The walk and the flip use this one set: a node read again
++	 * at the flip could have changed since, with tags of the old phase the walk never saw.
++	 */
++	for_each_node_state(nid, N_MEMORY) {
++		if (!cpte_verify_node(nid, nodes))
++			continue;
++		node_set(nid, walk);
++	}
++	if (nodes_empty(walk))
++		return 0;
++	/*
++	 * An attach during the pass is new room, so the next pass decides, not
++	 * this one.  Read here and at the end; the attach counter is lock-free.
++	 */
++	attach0 = cpte_attach_count();
++
++	set_task_reclaim_state(current, &sc.reclaim_state);
++	fs_reclaim_acquire(sc.gfp_mask);
++	noreclaim_flag = memalloc_noreclaim_save();
++	lru_add_drain();
++	/*
++	 * The pass runs from here to the decrement below, after the walk cleared the freeze
++	 * of every lruvec (cpte_verify_lruvec).  The caller holds oom_lock (every caller does), so
++	 * no other pass runs meanwhile and the decrement reaches 0: it wakes the allocators that
++	 * lost the oom_lock trylock during the pass (cpte_oom_lost_wait).  atomic_dec_and_test()
++	 * is fully ordered, the barrier wake_up_var() needs.  The probe line's counts are read
++	 * here and at the decrement.
++	 */
++	atomic_inc(&cpte_verify_running);
++	cpte_verify_probe_snap(&p0);
++	for_each_node_mask(nid, walk) {
++		iter = mem_cgroup_iter(memcg, NULL, NULL);
++		do {
++			covered &= cpte_verify_lruvec(mem_cgroup_lruvec(iter, NODE_DATA(nid)), &w);
++			cond_resched();
++		} while ((iter = mem_cgroup_iter(memcg, iter, NULL)));
++	}
++	attached = cpte_attach_count() != attach0;
++	cpte_verify_open_counted(w.open_walks, w.capped_lruvecs, attached);
++	cpte_verify_probe_snap(&p1);
++	if (atomic_dec_and_test(&cpte_verify_running))
++		wake_up_var(&cpte_verify_running);
++	memalloc_noreclaim_restore(noreclaim_flag);
++	fs_reclaim_release(sc.gfp_mask);
++	set_task_reclaim_state(current, NULL);
++
++	/*
++	 * The flip uses the same scope as the walk: a node that held no mark at the walk has no
++	 * tag to age, and a mark made there later carries 0.
++	 */
++	/*
++	 * A pass an attach called off does not flip, as a storing pass
++	 * does not: the next pass decides on the phase this pass leaves.  A capped lruvec is
++	 * not covered.
++	 */
++	flip = covered && !w.reclaimed && !attached;
++	if (flip) {
++		for_each_node_mask(nid, walk) {
++			iter = mem_cgroup_iter(memcg, NULL, NULL);
++			do {
++				struct lru_gen_folio *lrugen =
++					&mem_cgroup_lruvec(iter, NODE_DATA(nid))->lrugen;
++
++				WRITE_ONCE(lrugen->cpte_phase, lrugen->cpte_phase ^ 1);
++			} while ((iter = mem_cgroup_iter(memcg, iter, NULL)));
++		}
++	}
++	cpte_verify_counted(w.walked, w.tagged, w.reclaimed, w.aged, covered, flip, w.hold_max);
++	cpte_verify_probe_line(&p0, &p1, w.walked, w.reclaimed, covered, flip);
++	cpte_verify_test_counted(&w.t);
++	return attached ? max(w.reclaimed, 1UL) : w.reclaimed;
++}
++
++/*
++ * __alloc_pages_may_oom() lost the oom_lock trylock.  The allocator sleeps one jiffy there and the
++ * slowpath retries, through direct reclaim again.  While a verify pass runs (cpte_verify_running),
++ * the oom_lock holder is usually that pass, and every reclaim of a loser finds the lruvecs the
++ * walk holds frozen (cpte_verify_frozen): it scans nothing and takes the lruvec lock and the CPU
++ * from the pass.  So a loser sleeps here until no pass runs, and returns true; the caller then
++ * skips its jiffy.  *did_some_progress stays 1, so the retry after the pass is the allocator's
++ * own: it finds the memory of the holder's kill, or loses to it and sleeps a jiffy.
++ *
++ * The sleep is where the allocator sleeps a jiffy, and nothing is taken here: no new lock, and
++ * the waiter holds what the looping loser held.  The pass runs PF_MEMALLOC, never reaches
++ * may_oom, so it never waits on itself.  A fatal signal ends the wait, and a task with one
++ * pending keeps the jiffy (it would retry at once): the retry gets the victim's reserves.  The
++ * grow hold (cpte_oom_grow_hold) holds inside out_of_memory() under oom_lock before any pass,
++ * so a GROWING hold makes no one wait here.  The freezer is no worse: the looping losers never
++ * reached a freezing point either, and the pass holder does not.  L1-L7 are the ctab entry's
++ * rules; nothing here is an entry.  Who keeps the allocator's jiffy loop:
++ *   - a request without __GFP_FS or __GFP_IO: it may hold filesystem or IO locks;
++ *   - the registered GR thread alone (GR, the provisioner's grow reserve; cpte_gr() in
++ *     mm/cpte_file.c; cpte_gr_is_task): it makes the chunk and the attach
++ *     that calls the pass's kill off (cpte_verify_marked), and the attach must not wait for
++ *     the pass.  The provisioner's other threads wait: neither the pass nor the attach needs
++ *     them, and its log drainer (ksys_write -> shmem_write_begin) would otherwise loop
++ *     through the pass's frozen lruvecs as any loser does;
++ * Example: 32 faulters at AT_LIMIT.  A takes oom_lock and starts the pass; B..Z each finish the
++ * reclaim they are in (13 frozen priorities at most), lose the trylock once and sleep; at the
++ * pass's end they wake, A kills, and their retries find the victim's memory.
++ */
++bool cpte_oom_lost_wait(gfp_t gfp)
++{
++	bool exempt = cpte_gr_is_task();
++	bool wait = atomic_read(&cpte_verify_running) &&
++		    (gfp & (__GFP_FS | __GFP_IO)) == (__GFP_FS | __GFP_IO) &&
++		    !fatal_signal_pending(current) && !exempt;
++
++	cpte_oom_lost_counted(wait);
++	if (!wait)
++		return false;
++	wait_var_event_killable(&cpte_verify_running, !atomic_read(&cpte_verify_running));
++	return true;
++}
++#endif /* CONFIG_CPTE */
++
+ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *sc)
+ {
+ 	struct blk_plug plug;
+@@ -5830,6 +7047,15 @@ static bool drain_evictable(struct lruvec *lruvec)
+ 	return true;
+ }
+ 
++/*
++ * A run-time switch-off of lru_gen is not refused.  cpte needs LRU_GEN (mm/Kconfig), so
++ * cpte is built in only with it; a switch at run time is data-safe.  This function moves
++ * folios between lists but changes no store state: it only counts the switch in
++ * cpte_switched.  Stored data stays stored and marked, and reclaim stays correct: the classic
++ * priority-0 verify (shrink_folio_list) covers the marked folios, and a walk that a switch
++ * interrupts ends uncovered (cpte_verify_switched), so the next kill's pass retries it.  The
++ * kill-time verify (cpte_verify_marked) is off until lru_gen is back on.
++ */
+ static void lru_gen_change_state(bool enabled)
+ {
+ 	static DEFINE_MUTEX(state_mutex);
+@@ -5864,12 +7090,23 @@ static void lru_gen_change_state(bool enabled)
+ 			VM_WARN_ON_ONCE(!state_is_valid(lruvec));
+ 
+ 			lruvec->lrugen.enabled = enabled;
++#ifdef CONFIG_CPTE
++			/*
++			 * A seqcount.  The count is odd while the fill or drain below
++			 * moves folios and drops the lock; a walk that starts then reads an odd
++			 * value and ends, not covered (cpte_verify_switched).
++			 */
++			lruvec->lrugen.cpte_switched++;
++#endif
+ 
+ 			while (!(enabled ? fill_evictable(lruvec) : drain_evictable(lruvec))) {
+ 				lruvec_unlock_irq(lruvec);
+ 				cond_resched();
+ 				lruvec_lock_irq(lruvec);
+ 			}
++#ifdef CONFIG_CPTE
++			lruvec->lrugen.cpte_switched++;
++#endif
+ 
+ 			lruvec_unlock_irq(lruvec);
+ 		}
+@@ -6442,6 +7679,20 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
+ 	BUILD_BUG();
+ }
+ 
++#ifdef CONFIG_CPTE
++/* No MGLRU, no kill-site pass; the priority-0 verify stays. */
++unsigned long cpte_verify_marked(struct mem_cgroup *memcg, const nodemask_t *nodes, gfp_t gfp)
++{
++	return 0;
++}
++
++/* No pass to wait for; the loser sleeps the allocator's jiffy. */
++bool cpte_oom_lost_wait(gfp_t gfp)
++{
++	return false;
++}
++#endif
++
+ #endif /* CONFIG_LRU_GEN */
+ 
+ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+-- 
+2.98.0
+

@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0
+# cpte-enable.service: the install's boot check (see cpte-enable).  It runs at every start
+# of the unit, not only once per boot: it passes (cpte stays on, exit 0), or refuses (it drains cpte and exits 1),
+# or fails honestly (exit 2, the state is in the log).  cpte-provisioner.service Requires= it, so the provisioner
+# never runs with cpte refused.  A later `systemctl start cpte-enable.service` checks again (after lru_gen
+# changes).  Moving the pages that zram swap holds into cpte is not done here: it is a manual step.
+#
+# Ordering.  The check must run before any legacy swap is switched on, so the unit is Before=swap.target and
+# WantedBy=sysinit.target: a unit wanted by multi-user.target starts after swap.target is reached, and Before=
+# would order nothing.  DefaultDependencies=no: it needs only /proc, /sys and /dev/kmsg, mounted before sysinit.
+# Limit: Before=swap.target orders us before the target, not before each swap unit.  A zram-generator device
+# (systemd-zram-setup@zram0.service, then dev-zram0.swap) is not ordered after this unit by that line, so it may
+# be on before the check.  That is harmless: a refusal then drains cpte, and the zram pages stay on swap until
+# they are moved by hand.  Verify your machine's real graph with `systemctl list-dependencies --before cpte-enable.service`.
+[Unit]
+Description=cpte: boot check for the cpte store path
+DefaultDependencies=no
+Before=swap.target cpte-provisioner.service
+
+[Service]
+Type=oneshot
+# RemainAfterExit=no: the unit is inactive after each run, so every start runs the check again.  The
+# boot ordering still holds: a oneshot's Before= dependents wait for its start job to finish.
+RemainAfterExit=no
+ExecStart=/usr/bin/cpte-enable
+# The refusal drains cpte; the drain can take minutes on a full box.
+TimeoutStartSec=600
+
+[Install]
+WantedBy=sysinit.target

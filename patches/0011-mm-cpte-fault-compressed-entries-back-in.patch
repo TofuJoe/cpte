@@ -1,0 +1,1016 @@
+From 7eb5e9fd0fd4af90aadf8bfa88d632bdeec5d738 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:03 +0000
+Subject: [PATCH 11/29] mm/cpte: fault compressed entries back in
+
+Add do_cpte_page(), which do_swap_page() calls for a cpte PTE.
+
+Under the PTL, the fault reads the entry's word 1 once and pins it (PIN,
+rule L2), so that the entry and its object stay valid after the PTL is
+dropped.  A latched ERR bit on an entry that is not a disk entry gives
+SIGBUS at once.  The fault then allocates a new folio, charges it to
+the entry's memory cgroup (the charge helper comes with the memcg
+accounting patch of this series) and fills it:
+
+- a RAM object is decompressed from the zsmalloc pool, after checking
+  its header; an object stored uncompressed is copied;
+- a filled entry writes its repeated word;
+- a disk object is read from the disk tier, which later patches add,
+  into bounce pages allocated by the object's span: its 8-byte header
+  plus its compressed length, from its offset in the page (one page
+  for most objects, at most three).  They are allocated before the
+  compression context is taken, and every exit frees them.  The fill
+  counts a disk refault in the folio's lruvec and as the
+  cpte_disk_refault event of /proc/vmstat and of the memory cgroup
+  (the event comes with the memcg accounting patch).
+
+The fault then takes the PTL again.  If the PTE changed meanwhile,
+another fault won and this folio is freed.  Otherwise the folio is
+marked dirty, mapped exclusively, with the PTE that do_swap_page() would
+build (swp_pte_to_present()), and the PTE's COUNT and the pin are
+dropped.  Whichever drop frees the entry frees the object.  A write to a
+read-only result takes the COW path through do_wp_page(), which loses
+its static for that.
+
+A fault on an entry that reclaim is still installing (INFLIGHT) takes a
+reference on the reclaimer's folio, which makes the reclaimer's freeze
+fail and so its store abort, waits for the folio lock, and retries.  A
+poisoned object gives VM_FAULT_HWPOISON.  An object that fails its
+header check or cannot be decompressed latches ERR in the entry and
+gives SIGBUS, and so does every later fault on that entry.  A disk read
+that fails gives SIGBUS too, but does not stop the next fault from
+reading again.
+
+The fault keeps the refault information of the folio: the shadow that
+the store kept in the entry is tested before the fill and applied to
+the new folio, once the fault has won, before the folio goes on the
+LRU.  The fill of a working-set refault is accounted as a memory stall
+and as thrashing delay, as the read of a swapped-in working-set folio
+is.  Entries shared after fork are faulted in by each PTE on its own.
+Each fault decompresses into its own exclusive folio, and the last
+reference frees the entry.
+
+The fault rules are documented in Documentation/admin-guide/mm/cpte.rst
+("Locking and lifetime rules": L1, L2, L3, L7), added later in this
+series.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ mm/cpte.c          | 736 +++++++++++++++++++++++++++++++++++++++++++++
+ mm/cpte_internal.h |  84 ++++++
+ mm/internal.h      |  27 ++
+ mm/memory.c        |   2 +-
+ 4 files changed, 848 insertions(+), 1 deletion(-)
+
+diff --git a/mm/cpte.c b/mm/cpte.c
+index e15190d89..968b70ad6 100644
+--- a/mm/cpte.c
++++ b/mm/cpte.c
+@@ -1387,3 +1387,739 @@ static bool cpte_neighbour(pte_t *pte, unsigned long addr)
+ 	return idx < PTRS_PER_PTE - 1 &&
+ 	       softleaf_is_cpte(softleaf_from_pte(ptep_get(pte + 1)));
+ }
++
++/*
++ * Fault side.  do_swap_page() calls do_cpte_page() for a
++ * non-present cpte PTE with no PTL held.  Every path leaves with the PTL
++ * released, and with vmf->pte NULL, unless it returns from do_wp_page().
++ */
++
++/* Drop the pin of a fault that does not install the PTE (L2): no PTL needed. */
++static void cpte_fault_unpin(u32 cid, struct ctab_entry *e)
++{
++	/* The PTE may have been zapped meanwhile, so this can be the last ref (L3). */
++	if (ctab_unpin(e) == CPUT_FREE)
++		cpte_entry_free(cid, e);
++}
++
++/* Release the PTL and ask the fault to repeat: someone is changing the entry. */
++static vm_fault_t cpte_fault_again(struct vm_fault *vmf)
++{
++	pte_unmap_unlock(vmf->pte, vmf->ptl);
++	vmf->pte = NULL;
++	cpu_relax();
++	return 0;
++}
++
++/*
++ * INFLIGHT, the faulter side.  While INFLIGHT, w0 is the
++ * folio and the reclaimer holds the folio lock for the whole store path.  We
++ * take a reference on the folio so the commit's freeze (count == 2) fails:
++ * the committer then aborts, and the abort walk maps this PTE back.  We wait
++ * for the folio lock, which the reclaimer drops after that abort, and retry.
++ *
++ * This cannot livelock: once our reference is taken the committer cannot
++ * succeed, and the reclaimer never waits for a faulter while it holds the
++ * folio lock (the restore walk takes only PTLs and the anon_vma lock).
++ */
++static vm_fault_t cpte_fault_inflight(struct vm_fault *vmf,
++				      struct ctab_entry *e, unsigned long w1)
++{
++	struct folio *folio;
++	vm_fault_t ret;
++
++	cpte_count(CPTE_ST_FAULT_INFLIGHT, 1);
++	/* LOCK: the committer is between the freeze and the RAM/FILL write. */
++	if (w1 & CW1_LOCK)
++		return cpte_fault_again(vmf);
++
++	/* The folio pointer is valid under the PTL (the entry's reference). */
++	folio = (struct folio *)READ_ONCE(e->w0);
++	/* w1 unchanged after reading w0: that w0 value was read while INFLIGHT. */
++	smp_rmb();
++	if (atomic_long_read(&e->w1) != w1)
++		return cpte_fault_again(vmf);
++
++	/*
++	 * A failed get means the freeze already happened: the retry sees RAM or
++	 * FILL.  A successful get makes the freeze fail until we put.
++	 */
++	if (!folio_try_get(folio))
++		return cpte_fault_again(vmf);
++
++	/*
++	 * Re-check now that the reference is held: the committer writes w0 only
++	 * after its freeze, which our reference now prevents.  A change means retry.
++	 *
++	 * This path never maps the folio: it only waits on the folio lock and
++	 * retries.  The re-check is what keeps us from folio_lock()ing a frame
++	 * that was freed and reused by someone else (SLUB, for one, uses PG_locked
++	 * as its slab lock).  A reuse inside the window before the re-check is not
++	 * reproducible from user space.
++	 */
++	smp_rmb();
++	if (cw1_state(atomic_long_read(&e->w1)) != CST_INFLIGHT ||
++	    (atomic_long_read(&e->w1) & CW1_LOCK) ||
++	    READ_ONCE(e->w0) != (unsigned long)folio) {
++		folio_put(folio);
++		return cpte_fault_again(vmf);
++	}
++
++	pte_unmap_unlock(vmf->pte, vmf->ptl);
++	vmf->pte = NULL;
++	ret = folio_lock_or_retry(folio, vmf);
++	if (ret & VM_FAULT_RETRY) {
++		folio_put(folio);
++		return ret;
++	}
++	folio_unlock(folio);
++	folio_put(folio);
++	return 0;
++}
++
++/*
++ * Copy @len bytes of the RAM object at @handle into @dst.  zsmalloc hands the
++ * object back as one or two page fragments; each is mapped here.  A poisoned
++ * source line makes copy_mc_to_kernel() return the bytes it did not copy:
++ * -EHWPOISON.  A fragment list shorter than @len is corruption: -EIO.
++ */
++static int cpte_obj_copy(struct zs_pool *pool, unsigned long handle,
++			 void *dst, size_t len)
++{
++	struct scatterlist sg[2], *s;
++	u8 *out = dst;
++	int ret = 0;
++
++	zs_obj_read_sg_begin(pool, handle, sg, len);
++	for (s = sg; s && len && !ret; s = sg_next(s)) {
++		size_t n = min_t(size_t, len, s->length);
++		void *base = kmap_local_page(sg_page(s));
++		size_t bad = copy_mc_to_kernel(out, base + s->offset, n);
++
++		kunmap_local(base);
++		ret = bad ? -EHWPOISON : 0;
++		out += n - bad;
++		len -= n - bad;
++	}
++	zs_obj_read_sg_end(pool, handle);
++	if (!ret && len)
++		ret = -EIO;
++	return ret;
++}
++
++/*
++ * A RAM header's dlen is trusted only if dlen + 2 is in the zsmalloc class the object is
++ * in.  The commit allocated the object with size dlen + 2 (cpte_store_folio, cpte_promote_copy),
++ * so zsmalloc put it in zs_lookup_class_index(dlen + 2).  Else the event is counted (ram_hdr_bad)
++ * and logged without a WARN (a corrupt page is a data event), and the caller
++ * refuses the object.  A reader that copied dlen + 2 bytes past such a header would read beyond
++ * the object: into its neighbour, or past the zspage's last page.
++ */
++static bool cpte_ram_hdr_ok(struct zs_pool *pool, u32 cid, unsigned long handle, unsigned int bytes)
++{
++	unsigned int hdr_class = zs_lookup_class_index(pool, bytes);
++	unsigned int obj_class = zs_obj_class_index(pool, handle);
++
++	if (hdr_class == obj_class)
++		return true;
++	cpte_count(CPTE_ST_RAM_HDR_BAD, 1);
++	pr_warn_ratelimited("cpte: RAM object of cid %u: header says %u bytes (class %u), the object is in class %u: refused\n",
++			    cid, bytes, hdr_class, obj_class);
++	return false;
++}
++
++/*
++ * Bytes of the RAM object at @slot: the object is [__le16 hdr][dlen], so
++ * dlen + 2 is what commit charged.  Read it before the object is freed.  If the
++ * header cannot be read the size is unknown: return 0, so the charge is left in
++ * place (it over-states RAM) and the WARN says why, rather than under-charging.
++ *
++ * A header that reads but names the wrong dlen (bits flipped in the zsmalloc
++ * page) is not trusted either (cpte_ram_hdr_ok): uncharging its dlen + 2 would take
++ * the wrong amount from the memcg and from cpte_ram_live.  Return 0 and keep the
++ * charge.  The kept charge is an over-statement, and it is not free: the objcg then
++ * holds a remainder that is not page-aligned, and obj_cgroup_release WARNs on it when
++ * the objcg dies (memcontrol.c:179).  That WARN is the price of keeping the charge;
++ * the free itself does not WARN, and the ram_hdr_bad line names the cid.  A flip to a
++ * dlen in the same class is not seen.  The uncharge is then wrong by up to the object's
++ * class width, which is not 16 bytes: with CONFIG_ZSMALLOC_CHAIN_SIZE=8 zs_create_pool
++ * merges neighbouring sizes that share pages_per_zspage and objs_per_zspage into one
++ * class, so the width can be ~144 bytes.  The error can over- or under-charge.
++ */
++static size_t cpte_ram_object_bytes(struct zs_pool *pool, u32 cid, unsigned long *slot)
++{
++	u8 hdr[2];
++	unsigned int bytes;
++
++	if (cpte_obj_copy(pool, (unsigned long)slot, hdr, sizeof(hdr))) {
++		WARN_ON_ONCE(1);
++		return 0;
++	}
++	bytes = (get_unaligned_le16(hdr) & CPTE_HDR_DLEN_MASK) + 2;
++	if (!cpte_ram_hdr_ok(pool, cid, (unsigned long)slot, bytes))
++		return 0;
++	return bytes;
++}
++
++/*
++ * Copies a RAM entry's object (the [hdr][dlen] bytes of cpte_fault_ram) into
++ * @buf, which holds at least PAGE_SIZE + 2 bytes.  Returns the object's length,
++ * or a negative errno (poison, or a header that cannot be an object).  No
++ * sleep: the spill mover calls it with the entry's LOCK held (L6).
++ */
++int cpte_ram_copy(struct ctab_chunk_hdr *hdr, struct ctab_entry *e, u8 *buf)
++{
++	struct zs_pool *pool = cpte_pool[hdr->nid];
++	unsigned long handle = (unsigned long)&e->w0;
++	unsigned int dlen;
++	u32 cid = ((u32)hdr->chunk_no << CTAB_CHUNK_SHIFT) | (u32)(e - hdr->entries);
++	int err;
++
++	err = cpte_obj_copy(pool, handle, buf, 2);
++	if (err)
++		return err;
++	dlen = get_unaligned_le16(buf) & CPTE_HDR_DLEN_MASK;
++	if (!dlen || dlen > CPTE_RAM_DLEN_MAX)
++		return -EIO;
++	/* dlen + 2 bytes past the object's end would be a wild read: refuse first. */
++	if (!cpte_ram_hdr_ok(pool, cid, handle, dlen + 2))
++		return -EIO;
++	err = cpte_obj_copy(pool, handle, buf, dlen + 2);
++	return err ? err : dlen + 2;
++}
++
++/*
++ * RAM state: the object is [__le16 hdr]
++ * [dlen bytes].  The entry is pinned (L2) and no PTL is held; the acomp mutex may
++ * sleep, so it is taken here and never under the PTL.  zsmalloc moves an
++ * object only while PIN is 0 (L7), so the handle stays valid for the copy.
++ *
++ * The header is read first, because zs_obj_read_sg_begin()'s length only shapes
++ * the fragment list.  Two reads, then the copy is in ctx->buffer and zsmalloc is
++ * no longer needed.
++ */
++/*
++ * A RAW object is the page itself, copied and not
++ * decompressed.  @len is what cpte_disk_read() returned: it must be a page.
++ */
++static int cpte_raw_copy(struct folio *folio, struct acomp_pcpu_ctx *ctx,
++			 unsigned int len)
++{
++	void *kaddr;
++
++	if (len != PAGE_SIZE)
++		return -EIO;
++	kaddr = kmap_local_folio(folio, 0);
++	memcpy(kaddr, ctx->buffer, PAGE_SIZE);
++	kunmap_local(kaddr);
++	return 0;
++}
++
++/*
++ * Decodes one object into @folio.  @obj holds the RAM object's bytes, [hdr][dlen]
++ * @len long: the same bytes a DISK payload carries.  The caller holds
++ * the acomp context, whose buffer is @obj, so the decompression reads it in place.
++ * Returns 0, or -EIO for a header that cannot be an object or a decompression error.
++ */
++static int cpte_obj_decode(struct folio *folio, struct acomp_pcpu_ctx *ctx,
++			   const u8 *obj, unsigned int len)
++{
++	unsigned int hdr = get_unaligned_le16(obj);
++	unsigned int dlen = hdr & CPTE_HDR_DLEN_MASK;
++	unsigned int alg = hdr >> CPTE_HDR_ALG_SHIFT;
++	struct scatterlist input, output;
++	int err = 0;
++
++	/*
++	 * A RAM object is at most 3/4 page (the store rejects more), but a disk object
++	 * may be any compressed result up to a page (the direct-to-disk store): the
++	 * bound is the compressor's output size.  An id other than the boot
++	 * compressor's is corruption for now: a per-class second context
++	 * would dispatch on alg here.
++	 */
++	if (!dlen || dlen > PAGE_SIZE || alg != cpte_boot_alg || len != dlen + 2)
++		err = -EIO;
++	if (!err) {
++		sg_init_one(&input, obj + 2, dlen);
++		sg_init_table(&output, 1);
++		sg_set_folio(&output, folio, PAGE_SIZE, 0);
++		acomp_request_set_params(ctx->req, &input, &output, dlen, PAGE_SIZE);
++		err = crypto_wait_req(crypto_acomp_decompress(ctx->req), &ctx->wait);
++		if (!err && ctx->req->dlen != PAGE_SIZE)
++			err = -EIO;
++	}
++	return err;
++}
++
++/*
++ * RAM state: the object is [__le16 hdr]
++ * [dlen bytes].  The entry is pinned (L2) and no PTL is held; the acomp mutex may
++ * sleep, so it is taken here and never under the PTL.  zsmalloc moves an
++ * object only while PIN is 0 (L7), so the handle stays valid for the copy.
++ *
++ * The header is read first, because zs_obj_read_sg_begin()'s length only shapes
++ * the fragment list.  Two reads, then the copy is in ctx->buffer and zsmalloc is
++ * no longer needed.
++ */
++vm_fault_t cpte_fault_ram(struct folio *folio, u32 cid,
++				 struct ctab_entry *e)
++{
++	struct zs_pool *pool = cpte_pool[ctab_lookup_hdr(cid)->nid];
++	unsigned long handle = (unsigned long)&e->w0;
++	struct acomp_pcpu_ctx *ctx;
++	unsigned int dlen = 0;
++	int err;
++
++	ctx = acomp_pcpu_lock(&cpte_acomp);
++	err = cpte_obj_copy(pool, handle, ctx->buffer, 2);
++	if (!err) {
++		dlen = get_unaligned_le16(ctx->buffer) & CPTE_HDR_DLEN_MASK;
++		if (!dlen || dlen > CPTE_RAM_DLEN_MAX)
++			err = -EIO;
++	}
++	/* A header in another class is refused before the copy reads dlen + 2 bytes. */
++	if (!err && !cpte_ram_hdr_ok(pool, cid, handle, dlen + 2))
++		err = -EIO;
++	if (!err)
++		err = cpte_obj_copy(pool, handle, ctx->buffer, dlen + 2);
++	if (!err)
++		err = cpte_obj_decode(folio, ctx, ctx->buffer, dlen + 2);
++	acomp_pcpu_unlock(ctx);
++
++	if (!err) {
++		flush_dcache_folio(folio);
++		return 0;
++	}
++	/* Poison or corruption: the entry is latched, every later fault traps (cpte_err_final). */
++	atomic_long_or(CW1_ERR, &e->w1);
++	if (err == -EHWPOISON)
++		return VM_FAULT_HWPOISON;
++	cpte_count(CPTE_ST_FAULT_DECOMP_ERR, 1);
++	pr_err_ratelimited("cpte: object for cid %u unreadable (dlen %u, %d)\n",
++			   cid, dlen, err);
++	return VM_FAULT_SIGBUS;
++}
++
++/*
++ * CW1_ERR on a DISK entry says that its last read failed: a device error,
++ * or a word or header that did not check.  It is not final, as a RAM entry's is
++ * (poison, or a bad object in memory: cpte_err_final()).  A later fault reads
++ * again, as a swap-in does after a swap read error, so a device error that clears
++ * (a cable, a USB reset, a transient NVMe error) gives the data back.  A read that
++ * passes the header check (the cid, clen and crc the word names) and the decode
++ * proves the bytes, so it clears the bit; a corrupt object never passes and stays
++ * latched.  The caller holds the pin (L2), so the entry is live and this clear
++ * cannot be the free (L3); the bit changes by an atomic op on w1, as every w1 bit
++ * does, so no COUNT, PIN, LOCK or MOVE update is lost.
++ */
++static void cpte_disk_err_clear(u32 cid, struct ctab_entry *e)
++{
++	if (likely(!(atomic_long_read(&e->w1) & CW1_ERR)))
++		return;
++	/*
++	 * Two faulters can clear together.  Only the one whose fetch saw the bit counts and
++	 * prints, so spill_err_cleared counts each cleared latch once.
++	 */
++	if (atomic_long_fetch_andnot(CW1_ERR, &e->w1) & CW1_ERR) {
++		cpte_spill_note_err_cleared();
++		pr_info_ratelimited("cpte: DISK object for cid %u read again, its error cleared\n",
++				    cid);
++	}
++}
++
++/*
++ * The DISK object of entry @cid, word 0 @w0 (read under the caller's pin), read and
++ * decoded into @folio.  The IO and the bounce pages may sleep,
++ * so the caller holds no lock; the header is checked by cpte_disk_read().  One
++ * re-read of word 0 under the same pin covers a transient read error: at most two
++ * reads per call, so a fault never spins on a failing device.  Returns 0 (and a
++ * latched ERR is cleared), -ENOMEM (no bounce page or bio; nothing latched), or the
++ * error of the last try.  The caller latches ERR: it alone knows what the folio is
++ * for (a fault or a shmem load).
++ */
++int cpte_disk_load(struct folio *folio, u32 cid, struct ctab_entry *e, unsigned long w0)
++{
++	/* A raw object (8 + PAGE bytes) can span three pages of its segment. */
++	struct page *pg[3] = { NULL, NULL, NULL };
++	struct acomp_pcpu_ctx *ctx;
++	struct cpte_disk_loc loc;
++	unsigned int nr = 0, want;
++	int attempt, len, err = -EIO;
++	int i;
++
++	for (attempt = 0; attempt < 2; attempt++) {
++		if (attempt) {
++			w0 = READ_ONCE(e->w0);
++			cpte_spill_note_reread();
++		}
++		/*
++		 * The bounce pages are allocated here, before the acomp context is taken.  A
++		 * GFP_KERNEL allocation that reclaims may store through that context, but the
++		 * context is not held yet, so it only waits for its turn.  The bio allocation of
++		 * cpte_file_read() is the other case: it runs with the context held, under
++		 * GFP_NOIO, and its store must not wait on that context (cpte_compress_folio()
++		 * trylocks it for a NOIO store).
++		 *
++		 * As many pages as this word's object spans (one for most compressed
++		 * objects, not three for each).  The re-read's word is decoded again and the pages
++		 * it spans past the first try's are allocated here too, still before the context.
++		 */
++		loc = cpte_disk_decode(w0);
++		want = cpte_disk_pages(loc);
++		for (; nr < want; nr++) {
++			pg[nr] = alloc_page(GFP_KERNEL);
++			if (!pg[nr]) {
++				err = -ENOMEM;
++				goto out_free;
++			}
++			cpte_count(CPTE_ST_DISK_LOAD_PAGES, 1);
++		}
++		ctx = acomp_pcpu_lock(&cpte_acomp);
++		len = cpte_disk_read(cid, w0, ctx->buffer, pg, nr);
++		if (len < 0)
++			err = len;
++		else if (cpte_disk_decode(w0).raw)
++			err = cpte_raw_copy(folio, ctx, len);
++		else
++			err = cpte_obj_decode(folio, ctx, ctx->buffer, len);
++		acomp_pcpu_unlock(ctx);
++		if (len >= 0)
++			break;		/* read and checked: decoded or failed above */
++	}
++	if (!err)
++		cpte_disk_err_clear(cid, e);
++out_free:
++	for (i = 0; i < 3; i++) {
++		if (pg[i]) {
++			__free_page(pg[i]);
++			cpte_count(CPTE_ST_DISK_LOAD_FREED, 1);
++		}
++	}
++	return err;
++}
++
++/*
++ * The refault of a DISK object: the lruvec of the folio's memcg counts
++ * it, and the shrinker's protection is built from the count (zswap.c:651-661).  The
++ * folio must be charged: a shmem load calls this after its charge.
++ */
++void cpte_disk_refault(struct folio *folio)
++{
++	rcu_read_lock();
++	atomic_long_inc(&folio_lruvec(folio)->cpte_lruvec_state.disk_refaults);
++	atomic_long_inc(&folio_lruvec(folio)->cpte_lruvec_state.nr_disk_refaults);
++	rcu_read_unlock();
++	/*
++	 * The global event of /proc/vmstat, counted first: the memcg's below counts
++	 * only the memcg (count_memcg_events()), returns early for an uncharged folio and is
++	 * empty without CONFIG_MEMCG, as zswap counts ZSWPIN before its objcg's.
++	 */
++	count_vm_event(CPTE_DISK_REFAULT);
++	/*
++	 * The memcg's event.  Both callers come here (the anon fault and the shmem load),
++	 * so the event counts both; it is charged to the folio's memcg, as the lruvec counts are.
++	 */
++	count_memcg_folio_events(folio, CPTE_DISK_REFAULT, 1);
++}
++
++/*
++ * DISK state: the object is read and decoded by
++ * cpte_disk_load().  The pin keeps w0 stable (L7), so the re-read sees the same
++ * entry.  A failed read after the re-read, or a decode error, latches ERR and
++ * SIGBUS; no memory is left to report, so ENOMEM is OOM.  The latch tells
++ * the drain (cpte_drain_poison) and the movers that the read failed; it does not
++ * stop the next fault from reading again (cpte_disk_err_clear()).
++ */
++static vm_fault_t cpte_fault_disk(struct folio *folio, u32 cid,
++				  struct ctab_entry *e, unsigned long w0)
++{
++	int err = cpte_disk_load(folio, cid, e, w0);
++	u64 memcg_id;
++
++	if (err == -ENOMEM)
++		return VM_FAULT_OOM;
++	if (!err) {
++		flush_dcache_folio(folio);
++		cpte_count(CPTE_ST_FAULT_DISK, 1);
++		cpte_disk_refault(folio);
++		/*
++		 * The segment's refault stamp, and the promotion trigger.  The memcg
++		 * is read under RCU (obj_cgroup_memcg asserts it), so it cannot go while we read it.
++		 */
++		rcu_read_lock();
++		memcg_id = mem_cgroup_id(folio_memcg(folio));
++		rcu_read_unlock();
++		cpte_promote_note(w0, folio_nid(folio), memcg_id);
++		return 0;
++	}
++	/* A failed read after the re-read, or a decode error: latched, until a read succeeds. */
++	atomic_long_or(CW1_ERR, &e->w1);
++	cpte_spill_note_read_err();
++	cpte_count(CPTE_ST_FAULT_DECOMP_ERR, 1);
++	pr_err_ratelimited("cpte: DISK object for cid %u unreadable (%d)\n", cid, err);
++	return VM_FAULT_SIGBUS;
++}
++
++/*
++ * Refill a folio from a FILL entry: every word is @fill.  w0 was written
++ * under LOCK before the entry became FILL and is not written again; the pin keeps
++ * the entry, and so w0, from being freed while we read it.
++ */
++void cpte_fill_folio(struct folio *folio, unsigned long fill)
++{
++	void *kaddr;
++
++	if (!fill) {
++		folio_zero_range(folio, 0, PAGE_SIZE);
++		return;
++	}
++	kaddr = kmap_local_folio(folio, 0);
++	memset_l(kaddr, fill, PAGE_SIZE / sizeof(long));
++	kunmap_local(kaddr);
++	flush_dcache_folio(folio);
++}
++
++/*
++ * Allocate and fill the folio for a pinned RAM, FILL or DISK entry (steps 3 and
++ * 4).  No PTL is held.  On failure the folio is freed here; the pin is the
++ * caller's.  @ref receives the refault test of the entry's shadow, which runs
++ * before the fill so that the fill of a working-set refault is a memory stall;
++ * cpte_fault_install() applies it.
++ */
++static vm_fault_t cpte_fault_fill(struct vm_fault *vmf, u32 cid,
++				  struct ctab_entry *e, unsigned long w1,
++				  unsigned long w0, struct folio **foliop,
++				  struct cpte_refault *ref)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct cpte_stall stall;
++	struct folio *folio;
++	vm_fault_t ret = 0;
++
++	folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE, 0, vma, vmf->address);
++	if (!folio)
++		return VM_FAULT_OOM;
++	/* The pin keeps the chunk, and so its objcg, alive across the fill. */
++	if (mem_cgroup_cpte_charge_folio(folio, ctab_lookup_hdr(cid)->objcg,
++					 vma->vm_mm, GFP_KERNEL)) {
++		folio_put(folio);
++		return VM_FAULT_OOM;
++	}
++
++	/*
++	 * After the allocation and the charge, as do_swap_page() tests a swap
++	 * shadow only once its folio is charged.  Both may sleep, so this is
++	 * sleepable context: the mmap or VMA lock and our pin (L2) are held,
++	 * nothing else (PTL dropped in do_cpte_page(), the folio not yet locked).
++	 */
++	cpte_stall_enter(&stall, workingset_test_cpte(w1 & CW1_SHADOW_MASK, ref));
++	if (cw1_state(w1) == CST_FILL)
++		cpte_fill_folio(folio, READ_ONCE(e->w0));
++	else if (cw1_state(w1) == CST_DISK) {
++		ret = cpte_fault_disk(folio, cid, e, w0);
++	}
++	else {
++		ret = cpte_fault_ram(folio, cid, e);
++	}
++	cpte_stall_leave(&stall);
++	if (ret) {
++		folio_put(folio);
++		return ret;
++	}
++	*foliop = folio;
++	return 0;
++}
++
++/*
++ * Install the filled folio (steps 5-8).  The folio is ours
++ * alone (exclusive), so the PTE is built as a fresh anon page would be.  The
++ * PTE's COUNT and our pin are dropped under the PTL, in that order.
++ */
++static vm_fault_t cpte_fault_install(struct vm_fault *vmf, u32 cid,
++				     struct ctab_entry *e, struct folio *folio,
++				     const struct cpte_refault *ref)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct page *page = folio_page(folio, 0);
++	bool write = vmf->flags & FAULT_FLAG_WRITE;
++	bool rwp_restore;
++	vm_fault_t ret = 0;
++	enum cput_result r;
++	bool warm;
++	pte_t pte;
++
++	/*
++	 * Step 5.  folio_mark_dirty(): the data now exists only in this folio.
++	 * The refault is applied at step 7, once this fault has won step 6.
++	 */
++	__folio_set_locked(folio);
++	__folio_set_swapbacked(folio);
++	folio_mark_uptodate(folio);
++	folio_mark_dirty(folio);
++
++	/* Step 6: somebody else may have installed or zapped this PTE. */
++	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, vmf->address,
++				       &vmf->ptl);
++	if (unlikely(!vmf->pte || !pte_same(ptep_get(vmf->pte), vmf->orig_pte))) {
++		cpte_count(CPTE_ST_FAULT_DUP, 1);
++		if (vmf->pte)
++			pte_unmap_unlock(vmf->pte, vmf->ptl);
++		vmf->pte = NULL;
++		/*
++		 * The winner counts this refault: ours was not applied, so the
++		 * folio freed here carries no PG_active (PAGE_FLAGS_CHECK_AT_FREE),
++		 * PG_workingset or MGLRU refs bits.
++		 */
++		folio_unlock(folio);
++		folio_put(folio);
++		cpte_fault_unpin(cid, e);
++		return 0;
++	}
++
++	/*
++	 * Steps 5-8: the refault test's result (taken in
++	 * cpte_fault_fill()) is applied only here, by the fault that won step
++	 * 6.  Two faulters of one PTE both fill a folio and both took the test;
++	 * the loser frees its folio unapplied, so one refault is counted once,
++	 * as do_swap_page() counts it once for the single swap-cache folio of
++	 * its entry.  Before the LRU add, as do_swap_page() applies a swap
++	 * shadow before its folio is on the LRU: PG_active and PG_workingset
++	 * must be set before the folio is put on a list.  The folio is charged
++	 * to the entry's memcg (cpte_fault_fill), so the counters go there.
++	 * workingset_refault_cpte() does not sleep, so the PTL may be held.
++	 */
++	workingset_refault_cpte(folio, ref);
++
++	/* Step 7: the same PTE builder as do_swap_page(), from the cpte PTE. */
++	arch_swap_restore(cpte_entry(cid), folio);
++	pte = swp_pte_to_present(vma, page, vmf->orig_pte, true, write,
++				 &rwp_restore);
++	folio_add_new_anon_rmap(folio, vma, vmf->address, RMAP_EXCLUSIVE);
++	folio_add_lru_vma(folio, vma);
++	inc_mm_counter(vma->vm_mm, MM_ANONPAGES);
++	dec_mm_counter(vma->vm_mm, MM_SWAPENTS);
++	vmf->orig_pte = pte;
++	set_pte_at(vma->vm_mm, vmf->address, vmf->pte, pte);
++	arch_do_swap_page_nr(vma->vm_mm, vma, vmf->address, pte, pte, 1);
++
++	/*
++	 * The chunk header may go once the last reference drops, so read its class
++	 * while our pin still holds the entry.
++	 */
++	warm = ctab_lookup_hdr(cid)->class == CTAB_WARM;
++	/*
++	 * Drop the PTE's COUNT (L1), then our pin (L2).  While we pin, the
++	 * put cannot free (cw1_is_free() needs PIN 0), so the unpin is the one
++	 * that can.  Whichever result is CPUT_FREE frees the entry (L3).
++	 */
++	r = ctab_put_fast(e);
++	if (r == CPUT_SLOW)
++		r = ctab_put_slow(e);
++	if (r == CPUT_FREE)
++		cpte_entry_free(cid, e);
++	if (ctab_unpin(e) == CPUT_FREE)
++		cpte_entry_free(cid, e);
++
++	folio_unlock(folio);
++	cpte_count(CPTE_ST_FAULT_OK, 1);
++	cpte_count(warm ? CPTE_ST_FAULT_OK_WARM : CPTE_ST_FAULT_OK_COLD, 1);
++
++	/* Step 8: a write to a read-only result takes the COW path, as do_swap_page(). */
++	if (write && !pte_write(pte) && !rwp_restore) {
++		ret |= do_wp_page(vmf);	/* releases the PTL */
++		if (ret & VM_FAULT_ERROR)
++			ret &= VM_FAULT_ERROR;
++		return ret;
++	}
++	update_mmu_cache_range(vmf, vma, vmf->address, vmf->pte, 1);
++	pte_unmap_unlock(vmf->pte, vmf->ptl);
++	vmf->pte = NULL;
++	return 0;
++}
++
++/*
++ * Fault on a cpte PTE (steps 1-2 here; 3-8 in the helpers).
++ * Returns a VM_FAULT_* code for do_swap_page()'s out path.
++ */
++vm_fault_t do_cpte_page(struct vm_fault *vmf)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct ctab_entry *e;
++	struct folio *folio;
++	unsigned long w1, w1snap, w0snap;
++	struct cpte_refault ref;
++	u32 cid;
++	vm_fault_t ret;
++
++	/* Step 1. */
++	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, vmf->address,
++				       &vmf->ptl);
++	if (unlikely(!vmf->pte || !pte_same(ptep_get(vmf->pte), vmf->orig_pte))) {
++		if (vmf->pte)
++			pte_unmap_unlock(vmf->pte, vmf->ptl);
++		vmf->pte = NULL;
++		return 0;
++	}
++	/* Counted per fault entering here, so a retry after a pin miss counts again. */
++	if (cpte_neighbour(vmf->pte, vmf->address))
++		cpte_count(CPTE_ST_FAULT_NEIGHBOUR, 1);
++
++	cid = cpte_to_cid(softleaf_from_pte(vmf->orig_pte));
++	e = ctab_lookup(cid);	/* live: the PTE under the PTL holds a COUNT (L1) */
++	if (WARN_ON_ONCE(!e)) {
++		pte_unmap_unlock(vmf->pte, vmf->ptl);
++		vmf->pte = NULL;
++		return VM_FAULT_SIGBUS;
++	}
++
++	/* Step 2: one read of w1 decides the state. */
++	w1 = atomic_long_read(&e->w1);
++	if (cpte_err_final(w1)) {
++		pte_unmap_unlock(vmf->pte, vmf->ptl);
++		vmf->pte = NULL;
++		return VM_FAULT_SIGBUS;
++	}
++	switch (cw1_state(w1)) {
++	case CST_INFLIGHT:
++		return cpte_fault_inflight(vmf, e, w1);
++	case CST_RAM:
++	case CST_FILL:
++	case CST_DISK:
++		break;
++	default:
++		/* CACHED is reserved: nothing sets it yet. */
++		WARN_ON_ONCE(1);
++		pte_unmap_unlock(vmf->pte, vmf->ptl);
++		vmf->pte = NULL;
++		return VM_FAULT_SIGBUS;
++	}
++
++	/*
++	 * Pin the entry (L2) so it outlives the PTL we drop for the fill.  For DISK the
++	 * word is snapshotted under the same PTL and pin (L7): the location is then
++	 * stable while the pin is held.
++	 */
++	if (!ctab_pin(e, &w1snap)) {
++		cpte_count(CPTE_ST_FAULT_PIN_RETRY, 1);
++		return cpte_fault_again(vmf);
++	}
++	w0snap = READ_ONCE(e->w0);
++	pte_unmap_unlock(vmf->pte, vmf->ptl);
++	vmf->pte = NULL;
++
++	if (cpte_err_final(w1snap)) {
++		cpte_fault_unpin(cid, e);
++		return VM_FAULT_SIGBUS;
++	}
++
++	/*
++	 * The shadow comes from the snapshot taken with the pin, under the PTL
++	 * (step 2): it is what the commit wrote for this entry.
++	 */
++	ret = cpte_fault_fill(vmf, cid, e, w1snap, w0snap, &folio, &ref);
++	if (ret) {
++		cpte_fault_unpin(cid, e);
++		return ret;
++	}
++	return cpte_fault_install(vmf, cid, e, folio, &ref);
++}
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+index fc06499cc..f943bb321 100644
+--- a/mm/cpte_internal.h
++++ b/mm/cpte_internal.h
+@@ -70,6 +70,9 @@ struct shrinker;
+ #define  CST_CACHED		4UL
+ #define CW1_LOCK		BIT(48)
+ #define CW1_MOVE		BIT(47)
++#define CW1_ERR			BIT(46)
++/* The width is shared with workingset.c: CPTE_SHADOW_BITS in internal.h. */
++#define CW1_SHADOW_MASK		(BIT(CPTE_SHADOW_BITS) - 1)
+ 
+ /*
+  * word 0 in STATE == DISK: the bit layout of
+@@ -128,6 +131,17 @@ static inline unsigned long cw1_state(unsigned long w)
+ 	return (w & CW1_STATE_MASK) >> CW1_STATE_SHIFT;
+ }
+ 
++/*
++ * A latched ERR is final, and the fault is SIGBUS without a read, only on
++ * a RAM entry (a poisoned line or a bad object in memory: a second read touches
++ * the poison again or decodes the same bytes).  A DISK entry is read again, and a
++ * read that succeeds clears the bit (cpte_disk_err_clear() in cpte.c).
++ */
++static inline bool cpte_err_final(unsigned long w1)
++{
++	return (w1 & CW1_ERR) && cw1_state(w1) != CST_DISK;
++}
++
+ /*
+  * Free rule (L3): free when COUNT == 0 && PIN == 0 && !LOCK && !MOVE and
+  * STATE != INFLIGHT.  INFLIGHT entries are owned by reclaim (L4).
+@@ -315,6 +329,14 @@ void cpte_disk_unappend(u32 cid, struct ctab_entry *e, unsigned long w0);
+ void cpte_disk_free(struct ctab_chunk_hdr *hdr, u32 cid, struct ctab_entry *e,
+ 		    unsigned long w0);
+ struct ctab_entry;
++int cpte_disk_read(u32 cid, unsigned long w0, u8 *buf, struct page **pg,
++		   unsigned int nr_pg);
++int cpte_disk_load(struct folio *folio, u32 cid, struct ctab_entry *e, unsigned long w0);
++void cpte_disk_refault(struct folio *folio);
++void cpte_spill_note_reread(void);
++void cpte_spill_note_read_err(void);
++void cpte_spill_note_err_cleared(void);
++int cpte_ram_copy(struct ctab_chunk_hdr *hdr, struct ctab_entry *e, u8 *buf);
+ /* cpte.c: each store runs in a read section of this; disabling waits for them. */
+ extern struct srcu_struct cpte_gate_srcu;
+ unsigned long cpte_ctab_chunks_allocated(void);
+@@ -362,6 +384,21 @@ int ctab_lru_init(struct shrinker *shrinker);
+  */
+ #define CPTE_OBJ_HDR_BYTES	8
+ 
++/*
++ * The pages of its segment that the DISK object at @loc spans: its header and clen bytes,
++ * from its offset in its first page.  A raw object (8 + PAGE_SIZE bytes) past in-page offset
++ * PAGE_SIZE - 8 spans three, and no object cpte_disk_read() accepts spans more (its clen
++ * check), so a longer clen (a corrupt word) is clamped to three: never more bounce pages
++ * than one object can use.
++ */
++static inline unsigned int cpte_disk_pages(struct cpte_disk_loc loc)
++{
++	unsigned int nr = ((loc.offset & (PAGE_SIZE - 1)) + CPTE_OBJ_HDR_BYTES +
++			   loc.clen - 1) / PAGE_SIZE + 1;
++
++	return min(nr, 3U);
++}
++
+ /*
+  * The largest dlen a RAM object can hold: 3/4 page.  A compressed result over it goes to disk
+  * (the store's gate, cpte_store_folio).  The RAM readers refuse it (cpte_ram_copy and
+@@ -383,6 +420,12 @@ static inline bool cpte_poor_fits(int err, unsigned int dlen)
+ 	return err == -EINVAL || (!err && dlen > CPTE_RAM_DLEN_MAX);
+ }
+ 
++/*
++ * The low 12 bits of a compressed object's le16 header are its dlen; the high bits are the
++ * algorithm (cpte.c CPTE_HDR_ALG_SHIFT).  Promotion checks the dlen against the object's clen.
++ */
++#define CPTE_HDR_DLEN_MASK	0x0fffU
++
+ struct cpte_file;
+ 
+ /*
+@@ -603,6 +646,8 @@ struct cpte_promote_req {
+ 	u32 seg;
+ 	u64 memcg_id;
+ };
++
++void cpte_promote_note(unsigned long w0, int nid, u64 memcg_id);
+ long cpte_spill_direct_append(int nid, u32 cid, bool raw, const void *src, u32 clen);
+ enum cpte_direct_stat {
+ 	CPTE_DIRECT_COMPRESSED,		/* a compressed object went to disk */
+@@ -878,14 +923,53 @@ int cpte_stage_ram(struct acomp_pcpu_ctx *ctx, bool same, unsigned long fill,
+ void cpte_publish_ram(struct folio *folio, u32 cid, struct ctab_entry *e,
+ 		      bool same, unsigned int dlen, struct mem_cgroup *target,
+ 		      bool keep_count, bool direct, bool record_shadow);
++vm_fault_t cpte_fault_ram(struct folio *folio, u32 cid, struct ctab_entry *e);
+ void cpte_count(enum cpte_stat s, long n);
+ void cpte_stat_max(enum cpte_stat s, long v);
+ void cpte_put_count(u32 cid);
+ void cpte_entry_free(u32 cid, struct ctab_entry *e);
++void cpte_fill_folio(struct folio *folio, unsigned long fill);
+ bool cpte_store_ready(int nid);
+ bool cpte_store_commits(void);
+ enum cpte_room cpte_shmem_direct_room(int nid);
+ void cpte_discard_staged(u32 cid, struct ctab_entry *e, bool same, bool direct, int nid);
+ 
++/*
++ * The fill of a working-set refault (decompression, or the disk read and its
++ * decode) is a memory stall and a thrashing delay, as swap_read_folio() counts the
++ * read of a folio that workingset_refault() restored as workingset; a cold refault
++ * counts nothing, as there.  @workingset is workingset_test_cpte()'s result.
++ * psi_memstall_enter() may take the rq lock, so the callers run where they may
++ * sleep (they have just allocated the folio): no PTL, no xa_lock, no entry LOCK
++ * (L6), no chunk lock (L5); the entry is held by its pin alone (L2).
++ */
++struct cpte_stall {
++	unsigned long pflags;
++	bool in_thrashing;
++	bool on;
++};
++
++static inline void cpte_stall_enter(struct cpte_stall *st, bool workingset)
++{
++	/*
++	 * Zeroed whole: delayacct_thrashing_start() writes in_thrashing only while
++	 * delayacct is on, and _end() reads it if delayacct is on by then
++	 * (kernel.task_delayacct toggled between the two).
++	 */
++	*st = (struct cpte_stall){ .on = workingset };
++	if (workingset) {
++		delayacct_thrashing_start(&st->in_thrashing);
++		psi_memstall_enter(&st->pflags);
++	}
++}
++
++static inline void cpte_stall_leave(struct cpte_stall *st)
++{
++	if (st->on) {
++		delayacct_thrashing_end(&st->in_thrashing);
++		psi_memstall_leave(&st->pflags);
++	}
++}
++
+ 
+ #endif /* _MM_CPTE_INTERNAL_H */
+diff --git a/mm/internal.h b/mm/internal.h
+index f2bbff911..4f9ab3b04 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -37,8 +37,31 @@ void *workingset_eviction(struct folio *folio,
+ void workingset_refault(struct folio *folio, void *shadow);
+ void workingset_activation(struct folio *folio);
+ 
++/*
++ * cpte keeps the shadow of a stored anon folio in the SHADOW field of its
++ * entry's word 1, not in an xarray value.  0 means no
++ * information.  The callers are in mm/cpte.c only, so these prototypes sit
++ * with the other workingset ones rather than in a public header.
++ */
++#define CPTE_SHADOW_BITS	46
+ unsigned long workingset_eviction_cpte(struct folio *folio,
+ 				       struct mem_cgroup *target);
++/*
++ * The refault test of a cpte shadow, taken before the fill and applied after it:
++ * workingset_test_cpte() fills it, workingset_refault_cpte() applies it.
++ */
++struct cpte_refault {
++	unsigned long shadow;
++	unsigned long token;	/* MGLRU: the shadow's generation and refs */
++	bool lru_gen;		/* the LRU the test ran under */
++	bool recent;
++	bool workingset;	/* the shadow's PG_workingset bit */
++};
++
++bool workingset_test_cpte(unsigned long shadow, struct cpte_refault *ref);
++void workingset_refault_cpte(struct folio *folio,
++			     const struct cpte_refault *ref);
++
+ /* mm/folio.c */
+ void folio_add_lru_vma(struct folio *folio, struct vm_area_struct *vma);
+ 
+@@ -396,6 +419,10 @@ static inline vm_fault_t do_cpte_page(struct vm_fault *vmf)
+ 	return VM_FAULT_SIGBUS;
+ }
+ #endif
++
++/* Write-fault COW for a present, read-only PTE; releases the PTL (memory.c). */
++vm_fault_t do_wp_page(struct vm_fault *vmf);
++
+ bool cond_install_uffd_wp_ptes(struct vm_area_struct *vma,
+ 		unsigned long addr, pte_t *ptep, pte_t pte,
+ 		unsigned long nr_ptes);
+diff --git a/mm/memory.c b/mm/memory.c
+index 4d9666712..7592f7ced 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -4531,7 +4531,7 @@ static bool wp_can_reuse_anon_folio(struct folio *folio,
+  * FAULT_FLAG_VMA_LOCK) and pte both mapped and locked. We return with
+  * the same lock still held, but pte unmapped and unlocked.
+  */
+-static vm_fault_t do_wp_page(struct vm_fault *vmf)
++vm_fault_t do_wp_page(struct vm_fault *vmf)
+ 	__releases(vmf->ptl)
+ {
+ 	const bool unshare = vmf->flags & FAULT_FLAG_UNSHARE;
+-- 
+2.98.0
+

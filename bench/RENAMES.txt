@@ -1,0 +1,68 @@
+# Names replaced in the benchmark code (bench/pubbench, bench/tests/pubbench), its fixtures and the docs before publication.
+# The runs used the original names. One "old -> new" per line; each line is applied to the result of the lines above it,
+# to file contents and to file names, longer patterns first within each group. Where an old name is private (a user name,
+# an address, another workload, a host nickname, the working directory) this file describes it instead of writing it.
+# Nothing else in the code differs from the version that ran, except comments.
+#
+# Names of machines, user, address and other workload
+<user name of the project's account>@<LAN address of the bench host> -> user@bench-host
+<LAN address of the bench host> -> bench-host
+<the name of the other workload on the project's machine> -> otherjob
+<nickname of the controller of the earlier remote bench host> -> ctl
+<nickname of the earlier remote bench host, upper case> -> BENCHHOST
+<nickname of the earlier remote bench host, lower case> -> benchhost
+<user name of the project's account> -> user    (only where it is the user name, not inside another word)
+#
+#
+# Help texts (whole phrases, so that the labels below do not leave internal numbers in them)
+PUBQUEUE2 m11: the A5.5 early stop in a plain run -> the amendment-5 early stop in a plain run
+"BENCHPORT: V1-V6 of a BENCH run log (epyc): " -> "V1-V6 of a BENCH run log: "
+BENCHSLICE R-S2 (local mode): a gate-only boot -> the slice probe (local mode): a gate-only boot
+BENCHSLICE R-S3: the judge of a probe's log -> the judge of a probe's log
+BENCHPORT PM-NOTICE 4 (local mode): boot -> local mode: boot
+BENCHSETFIX 3: the bench node's CPUs -> the bench node's CPUs
+D32 epyc set: 5 blocks of the 4 arms -> bench set: blocks of the 4 arms
+BENCHPORT PM-NOTICE 4: the host SSD -> the host SSD
+the OPERATOR-STOP (A5.2), printed -> the OPERATOR-STOP (amendment 5), printed
+PUBQUEUE: the resumable set driver -> the resumable set driver
+HPORT R4: does a boot log show -> does a boot log show
+HPORT: print the nine-pin file -> print the nine-pin file
+"HPORT: run only this row" -> "run only this row"
+the director's decision number -> the decision reference
+"BENCHPORT live row L1: " -> "live row L1: "
+the director's decision -> the decision reference
+(given by the PM) -> (given by the operator)
+#
+# The working directory, the set's host name, internal ids
+<the project's working directory name> -> bench-root
+pubbench-epyc- -> pubbench-bench-
+EPYC_OPT_KEYS -> BENCH_OPT_KEYS
+epyc-set.csv -> set.csv    (not after a letter, digit, _ or -)
+bench-epyc/ -> bench-disk/
+BENCHSETFIX -> SETFIX
+benchsetfix -> setfix
+kit-contail -> kit-bench
+KERN_ROUND -> BENCH_ROUND
+"director" -> "ref"
+BENCHSLICE -> SLICE
+hport_rows -> pinport_rows
+EPYC_KEYS -> BENCH_KEYS
+EPYC_PINS -> BENCH_PINS
+EPYC.pins -> BENCH.pins
+director= -> ref=
+BENCHPORT -> LOCALPORT
+benchport -> localport
+PUBQUEUE2 -> QUEUE2
+PM-NOTICE -> notice
+PM9_LANE -> BENCH_LANE
+the PM's -> the operator's
+PUBQUEUE -> QUEUE
+pubqueue -> queue
+PUBB12B -> B12B
+pubset- -> set-
+the PM -> the operator    (not before a letter, digit or _)
+PUBB12 -> B12
+PUBFIX -> FIXES
+HPORT -> PINPORT    (not after a letter, digit or _)
+pins9 -> ninepins
+epyc -> bench    (only as a whole word)

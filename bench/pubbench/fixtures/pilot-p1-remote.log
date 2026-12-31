@@ -1,0 +1,25 @@
+PUBBENCH-HOSTCPU t_ns=1561440812599418 cpu=258684,427911148,23042294,2000869749,41292710,0,7455087,0 qemu=311657 hz=100
+PUBBENCH-HOSTCPU t_ns=1561450832724517 cpu=258684,427911267,23042399,2000883171,41295008,0,7455090,0 qemu=311927 hz=100
+PUBBENCH-HOSTCPU t_ns=1561460852332802 cpu=258685,427911393,23042501,2000896602,41297261,0,7455095,0 qemu=312227 hz=100
+PUBBENCH-HOSTCPU t_ns=1561470872258080 cpu=258686,427911493,23042573,2000910122,41299519,0,7455098,0 qemu=312446 hz=100
+PUBBENCH-HOSTCPU t_ns=1561480891943844 cpu=258688,427911610,23042658,2000923607,41301749,0,7455102,0 qemu=312721 hz=100
+PUBBENCH-HOSTCPU t_ns=1561490911592303 cpu=258689,427911846,23042796,2000937004,41304061,0,7455111,0 qemu=312986 hz=100
+PUBBENCH-HOSTCPU t_ns=1561500931250638 cpu=258690,427911947,23042874,2000950518,41306310,0,7455114,0 qemu=313218 hz=100
+PUBBENCH-HOSTCPU t_ns=1561510951437280 cpu=258692,427912052,23042960,2000964117,41308453,0,7455119,0 qemu=313467 hz=100
+PUBBENCH-HOSTCPU t_ns=1561520972231514 cpu=258692,427912172,23043052,2000977674,41310633,0,7455123,0 qemu=313725 hz=100
+PUBBENCH-HOSTCPU t_ns=1561530992114691 cpu=258693,427912290,23043138,2000991221,41312807,0,7455126,0 qemu=313996 hz=100
+PUBBENCH-HOSTCPU t_ns=1561541011954659 cpu=258693,427912483,23043262,2001004778,41314987,0,7455131,0 qemu=314247 hz=100
+PUBBENCH-HOSTCPU t_ns=1561551031871476 cpu=258696,427912584,23043344,2001018259,41317265,0,7455134,0 qemu=314480 hz=100
+PUBBENCH-HOSTCPU t_ns=1561553043878124 cpu=258696,427912589,23043389,2001021172,41317512,0,7455137,0 qemu=none hz=100
+PUBBENCH-JOB ended after 10804 s (box-time only)
+runsh: run.sh: run dir /bench-root/scratch/pubbench-scratch-pb-main-b0-a4-20261224-044009/run.XUwd8qej (pid 51 in this PID namespace)
+runsh: mkinitramfs: wrote /bench-root/scratch/pubbench-scratch-pb-main-b0-a4-20261224-044009/run.XUwd8qej/initramfs.cpio (5089792 bytes)
+runsh: run.sh: booting pubbench-old (mem=2048 cpus=2, log=/bench-root/out/pubbench-pb-main-b0-a4-20261224-044009-20261223-204043-HPBaXUWY.log)
+runsh: PUBBENCH-VER qemu QEMU emulator version 10.2.2 (qemu-10.2.2-1.fc44)
+runsh: PUBBENCH-VER gcc gcc (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3)
+runsh: PUBBENCH-VER busybox BusyBox v1.38.0 (2026-11-18 00:00:00 UTC) multi-call binary.
+runsh: PUBBENCH-SHA initramfs 5b4baf9bb3ae588ffcc5e20d9bcc32055a3bea9eec95ba96e3d0754f14559307
+runsh: PUBBENCH-QEMU qemu-system-x86_64 -enable-kvm -cpu host -machine mem-merge=off -m 2048 -mem-prealloc -smp 2 -nographic -no-reboot -drive file=/bench-root/scratch/pubbench-scratch-pb-main-b0-a4-20261224-044009/run.XUwd8qej/spill.img,format=raw,if=virtio,cache=none,aio=threads,discard=unmap -kernel /bench-root/build/pubbench-old/arch/x86/boot/bzImage -initrd /bench-root/scratch/pubbench-scratch-pb-main-b0-a4-20261224-044009/run.XUwd8qej/initramfs.cpio -append console=ttyS0 panic=-1 oops=panic cpte=on zswap.enabled=0 pub_arm=4 pub_case=main pub_seed=20261223 pub_block=0 pub_mem=2048 -pidfile /bench-root/out/pubbench-pb-main-b0-a4-20261224-044009-qemu.pid
+runsh: PUBBENCH-QEMU-RC 124
+runsh: run.sh: FAIL  pubbench-old  (/bench-root/out/pubbench-pb-main-b0-a4-20261224-044009-20261223-204043-HPBaXUWY.log)
+runsh: run.sh: qemu exit code: 124

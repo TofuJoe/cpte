@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0
+# /etc/cpte-provisioner.conf (read by cpte-provisioner.service as its EnvironmentFile).  Copy this file there
+# and set CPTE_DIR; the unit does not start without the file, and the provisioner refuses an unset, empty or
+# relative CPTE_DIR, or one that ends in '/'.  /path/to/chunks below is a placeholder: replace it with your own directory.
+# What is checked: the last path component is opened without following a symlink and must be a directory owned
+# by root and not writable by group or others (install -d -o root -g root -m 0700 /path/to/chunks).  The
+# components before it are not checked, and a symlink in them is followed.  Whoever sets CPTE_DIR is root and
+# is trusted.  Only one provisioner may use the directory at a time.
+# Choose a directory on a filesystem of its own, not the root filesystem (the floor leaves only max(5%, 2 GiB)
+# free on it), local, ext4 or btrfs with no snapshots of it; not tmpfs, NFS, or a filesystem the system needs to
+# stay writable when it fills up.
+CPTE_DIR=/path/to/chunks
+# Required if the directory is on its own mount (it must be): order the unit after the mount with a drop-in
+# (systemctl edit cpte-provisioner.service), containing [Unit] and RequiresMountsFor=/path/to/chunks.  Without it,
+# a missing mount leaves an empty directory on the root filesystem that the provisioner accepts, and the chunk
+# files fill that filesystem down to the floor.

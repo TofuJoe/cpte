@@ -1,0 +1,1889 @@
+From 0707339cd27150d2b8fb99563a2d491bbc85ad81 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:38:11 +0000
+Subject: [PATCH 29/29] mm/cpte: on MADV_WILLNEED, read back entries stored
+ since a cgroup's last freeze
+
+MADV_WILLNEED (and process_madvise()) on a private anonymous or shmem
+range now reads back the disk entries that the range's cgroup stored
+since its last freeze began.  The entries are sorted by segment, each
+segment that holds at least three of them is read once into a read-ahead
+buffer, and their pages are installed as a fault would install them, but
+with no refault step (not active, not workingset) and an old PTE.  The
+call is synchronous: it returns once the selected entries are installed
+or left to their faults.
+
+A manager that freezes an app in the background lets its memory go to
+the disk tier, and at the thaw the app faults that memory back from disk
+page by page.  The manager knows when it thaws the app, and with this it
+can ask for the app's pages before the app touches them.
+
+Only the entries stored since the last freeze began are read back, not
+every disk entry of the named range.  Reading back the whole range would
+also pull in pages that were already cold before the freeze, which is
+what the rule avoids.
+
+The read-back is advice.  Its allocations do not reclaim or wake kswapd
+(no __GFP_RECLAIM), for its pages or for its table, and do not take the
+reserves of a task in reclaim, of an OOM victim or of the provisioner's
+grow reserve (__GFP_NOMEMALLOC).
+Its budget stops it at the first of two bounds.  The memory bound is
+half of the free pages above the zones' floors, and no more than half of
+MemAvailable.  A zone's floor is its low watermark, plus the protection
+it keeps from an allocation of the read-back's zones (lowmem_reserve[]),
+plus its free highatomic pages.  An allocation fails a zone's fast path
+at that floor and wakes kswapd only when every zone fails it, so the
+floors are taken zone by zone: a zone inside its protection lends the
+bound nothing.  Half of the sum keeps the sum above the floors, not each
+zone: pages come in zonelist order, so the first zone can be drained to
+its floor while another still holds room.  The sum is over all nodes and
+zones, so a caller whose cpuset allows only some nodes, or a shmem
+mapping whose gfp mask leaves out a zone, can take those it may use
+under their floors.  The memory cgroup bound is the room left under
+memory.high and memory.max of the app's memory cgroup and of each of its
+ancestors, less one charge batch.  A charge above memory.high would
+succeed, and then make the task reclaim the cgroup and be throttled on
+its return to user space: the read-back would push the app's own pages
+out for the pages it reads.  The second bound is read before each page,
+and its stop is counted (willneed_high); memory.swap.high is not checked.
+
+A call reads nothing while either bound is below one table, the range's
+pages up to 16384: its stop is counted once (willneed_budget or
+willneed_high), and it takes no table and walks nothing.  Under a smaller
+bound it could read only a cut of the range, a few entries or groups too
+thin to read, and walk the rest.  So a memory cgroup with less than one
+table of room under memory.high (64 MiB, or the range if smaller) gets
+no read-back; a manager that lifts memory.high before the thaw loses
+nothing to it.  A bound that cuts a later table ends the call: the
+entries of it left to their faults leave a little room, and later tables
+cut to that room would hold only groups too thin to read.
+
+It takes a read-ahead buffer only while a quarter of the node's buffers
+stay free for faults, holds at most another quarter, and leaves to their
+faults the entries another cgroup stored in a shared mapping, groups of
+one or two entries in a segment, segments with little live data and
+segments a fault is reading.  Each copy out of a buffer is checked
+against its object's header under the entry's pin; a copy that does not
+match latches the entry as a failed fault read does and retires the
+buffer.  The table, an entry per page of the range up to 16384
+(640 KiB), is charged to the caller.  Over two pages it takes at most a
+51st of its entries in pages after the allocator's rounding, under 1% of
+the free pages above the floors, which the memory bound halves; a
+smaller one may take a new slab of at most 8 pages.  A table of high
+order may still be taken at the min watermark from a zone that has the
+block but not the margin, at most 2^order - 1 pages under that zone's
+floor, for the length of the call.
+spill/willneed (default 1) turns the read-back off, and debugfs stats
+gains eight willneed_* counters.
+
+cpte_fault_install() learns the read-back's install (no refault step, an
+old PTE, none of the fault counters), and the DISK error latch of
+cpte_fault_disk() is factored out for the read-back's copy.  The start
+of a cgroup's last freeze is read through cgroup_freeze_start_ns(), added
+by the previous patch.
+No lock rule changes: the entries are collected under the PTL or the
+mapping's xa_lock (L1), the mmap lock is dropped before any read, and
+each entry is pinned and its word rechecked before its copy (L2, L7).
+
+Measured in QEMU/KVM guests, with the debugfs cpte/stats counters, on
+the development tree this patch was taken from.
+
+Lockdep kernel (no KASAN), on an earlier development kernel: 16384
+incompressible pages (raw objects) of an app reclaimed to disk while its
+cgroup was frozen, then thawed, MADV_WILLNEED on the range, then every page
+touched.  With spill/willneed=1 the call made 1092 segment reads
+(willneed_reads) and installed 16380 pages (willneed_pages); the touch then
+took 4 disk faults (fault_disk).  With spill/willneed=0 the touch took
+16384 disk faults, which made 2186 reads (file_read_calls).  That baseline
+includes the previous patch's read-ahead (ra_read 1093, ra_hit 14198), so
+it compares the read-back with the read-ahead, not with plain faults (16384
+reads).  On the development kernel the same workload gave 1092 reads, 16380
+pages and 4 disk faults, and 16384 disk faults with spill/willneed=0
+(ra_read 1093, ra_hit 14198).
+
+KASAN and lockdep kernel, on an earlier development kernel: 16384 big
+objects stored in a stride-512 order, so that address neighbours lie in
+different segments (928 of them), then the same call.  It made 928 segment
+reads for 16384 pages (willneed_reads, willneed_pages).
+
+Lockdep kernel (no KASAN), on the development kernel: the same 16384 raw
+pages, with the cgroup's memory.high set 8 MiB (2048 pages) above its usage
+just before the call: a room of 1985 pages once the charge batch is
+left, below one table.  The call selected no entry, installed none and
+stopped at the bound (willneed_high +1), and the cgroup's memory.events
+high count did not move.  With memory.high set on the parent cgroup
+instead: the same, the parent's high count unchanged.  With memory.high
+65 pages above the usage (a room of 2 pages), over an anonymous range
+and over a memfd: the same.  The same room of 1985 pages over 1024 of
+the pages: all 1024 selected and installed (willneed_high +0).  A room of
+17025 pages: 16380 of the 16384 installed.  32768 pages under a room of
+24576: 24576 installed, the second table cut to the room left and the
+stop counted once (willneed_high +1).  On an earlier development kernel,
+which sized the table to the room, the room of 1985 pages gave 1953 entries
+selected and 1951 pages installed, and the room of 2 pages 2 entries
+selected and none installed; on an earlier development kernel, where a full
+table that the bound made smaller did not end the call, the room of 2 pages
+selected all 16384 entries, each table too thin to read, and never counted
+the stop.  Non-debug kernel, on an earlier development kernel, before the
+memory cgroup bound: the same calls installed 16380 pages each, and the
+high count rose by one in the cgroup that held the limit.
+
+Lockdep kernel (no KASAN), on the development kernel: 16384 raw pages, the
+first 30 stored in address order and the rest in a stride-1024 order, with
+the free pages held 2 MiB above the larger of the zones' summed low and
+high watermarks just before the call (17510 free; ZONE_DMA 406 free, inside
+its protection; ZONE_DMA32 3133 pages above its low watermark, a memory
+bound of 1566 pages).  The call selected no entry, installed none and
+stopped at the bound (willneed_budget +1).  On an earlier development
+kernel, whose table was cut to the memory bound, the same call selected
+1498 entries and installed 56 pages (willneed_budget +1); on an earlier
+development kernel, where a cut table did not end the call, it walked the
+whole range (16384 entries selected, 40 pages installed) and never counted
+the stop.  The same hold over a range in address order, advised over 872
+pages, between the bound with the high watermarks for floors (174 pages)
+and the kernel's (1571): the call selected 872 entries, installed 870 and
+did not stop (willneed_budget +0).
+
+Lockdep kernel (no KASAN), on the development kernel: 16384 raw pages in
+address order, with ZONE_DMA 67 pages inside its floor (1981 free, low
+watermark 107, protection 1941 from a movable allocation) and ZONE_DMA32
+916 pages above its low watermark just before the call, advised over
+1155 pages, more than the memory bound (458).  The call selected no
+entry, installed none and stopped at the bound (willneed_budget +1),
+ZONE_DMA32 ended 853 pages above its low watermark, and kswapd ran
+neither in the call nor after one ordinary allocation that followed it
+(pageoutrun +0, pgscan_kswapd +0).  On an earlier development kernel, whose
+table was cut to the bound, the same call from a like state (ZONE_DMA32 946
+pages above its low watermark) installed 471 pages (willneed_budget +1).
+On an earlier development kernel, where the bound took the summed low
+watermarks off the summed free pages, the same call from a like state
+(ZONE_DMA32 902 pages above its low watermark) installed 1260 pages, and
+kswapd woke within it (pageoutrun +1).
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ .../ABI/testing/sysfs-kernel-mm-cpte          |  18 +
+ Documentation/admin-guide/mm/cpte.rst         | 100 +-
+ include/linux/cpte.h                          |  17 +
+ mm/cpte.c                                     | 914 +++++++++++++++++-
+ mm/cpte_file.c                                |  27 +
+ mm/cpte_internal.h                            |  33 +
+ mm/cpte_spill.c                               | 263 ++++-
+ mm/madvise.c                                  |  24 +-
+ mm/shmem.c                                    |  67 ++
+ 9 files changed, 1440 insertions(+), 23 deletions(-)
+
+diff --git a/Documentation/ABI/testing/sysfs-kernel-mm-cpte b/Documentation/ABI/testing/sysfs-kernel-mm-cpte
+index 9f6d849ff..bad41b18b 100644
+--- a/Documentation/ABI/testing/sysfs-kernel-mm-cpte
++++ b/Documentation/ABI/testing/sysfs-kernel-mm-cpte
+@@ -228,3 +228,21 @@ Description:	(RW) 1 (the default) while the read-ahead of the segments of
+ 		later faults copy their objects from it.  Off, each fault reads
+ 		its own object.  A write takes a boolean (kstrtobool());
+ 		anything else fails with -EINVAL and changes nothing.
++
++What:		/sys/kernel/mm/cpte/spill/willneed
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RW) 1 (the default) while MADV_WILLNEED reads back the disk
++		entries that an app's cgroup stored since its last freeze
++		began, 0 while it does not.  On, MADV_WILLNEED (or
++		process_madvise()) on a private anonymous or shmem range of
++		such an app reads each segment that holds at least three of
++		those entries once and installs their pages, before the call
++		returns.  Its allocations do not reclaim, and it stops when it
++		has taken half of the memory above the zones' low watermarks,
++		or before a charge would take the app's memory cgroup, or an
++		ancestor, above memory.high or memory.max; it reads nothing
++		when either bound is below the advised range's pages, up to
++		64 MiB.  Off, those entries are left to their faults.  A write
++		takes a boolean (kstrtobool()); anything else fails with
++		-EINVAL and changes nothing.
+diff --git a/Documentation/admin-guide/mm/cpte.rst b/Documentation/admin-guide/mm/cpte.rst
+index dce0f1d48..e47292a22 100644
+--- a/Documentation/admin-guide/mm/cpte.rst
++++ b/Documentation/admin-guide/mm/cpte.rst
+@@ -108,8 +108,9 @@ file is described in Documentation/ABI/testing/sysfs-kernel-mm-cpte.
+ 
+ The ``spill/`` files report the disk tier: the provisioner's request
+ (``want``), the attached chunks (``chunks``, ``chunk_table``), the sizing
+-values the kernel last used and the consolidator.  Three of them are
+-writable: ``max_bytes``, ``consolidator_off`` and ``readahead``.
++values the kernel last used and the consolidator.  Four of them are
++writable: ``max_bytes``, ``consolidator_off``, ``readahead`` and
++``willneed``.
+ 
+ /proc/meminfo
+ =============
+@@ -325,6 +326,83 @@ that keeps the objects of a segment apart: ``ra_hit`` then stays below about
+ read back gave 928 segments read ahead, 191 faults served and ``ra_unused``
+ 898 (same kind of kernel).
+ 
++Read-back on MADV_WILLNEED
++--------------------------
++
++An app whose cgroup is frozen (``cgroup.freeze``) may be reclaimed to the
++disk tier while it waits, and then faults its pages back one by one when it
++is thawed.  ``madvise(MADV_WILLNEED)``, or ``process_madvise()`` from a
++manager, on a private anonymous or shmem range of the app reads them back
++first.  It takes the DISK entries of the range that the app's cgroup stored
++since its last freeze began (judged by the start of each entry's table
++chunk), sorts them by segment, reads each segment that holds at least three
++of them once into a read-ahead buffer, and installs their pages as a fault
++would, but with no refault step (not active, not workingset) and an old
++PTE, charged to that cgroup.  Entries of a cgroup never frozen, entries
++another cgroup stored in a shared mapping, and groups of one or two entries
++are left to their faults.
++
++The call is synchronous: it runs in the caller's context, drops the mmap
++lock while it reads, and returns once the selected entries of the range are
++installed or left to their faults.  A 64 MiB range can take about a thousand
++segment reads.  A caller that must not wait that long advises smaller
++ranges, or advises from a thread of its own.
++
++The cgroup whose freeze counts is the one of the app's memory cgroup: the
++app's own cgroup, or the nearest ancestor with the memory controller
++enabled.  Freezing that cgroup, or one of its ancestors, starts a new
++selection; freezing a cgroup below it does not.  When the memory controller
++is not enabled down to the cgroup that is frozen, the entries are judged by
++an older freeze of the memory cgroup's cgroup, or none is read back.
++
++The read-back's allocations never reclaim, never wake kswapd and never take
++the memory reserves: they leave out ``__GFP_RECLAIM`` and carry
++``__GFP_NOMEMALLOC``.  Its budget stops it at the first of two bounds.  The
++memory bound is half of the free memory above the zones' floors, and at
++most half of ``MemAvailable``.  A zone's floor is its low watermark, plus
++the protection it keeps from movable allocations (the ``protection`` line of
++``/proc/zoneinfo``, set by ``vm.lowmem_reserve_ratio``), plus its free
++highatomic pages; it is counted zone by zone, so a zone inside its
++protection lends the bound nothing.  Half of the room keeps the sum above
++the floors, not each zone: pages come in zonelist order, so the first zone
++can be drained to its floor, never under it, while another zone still holds
++room.  The bound is a sum over all nodes: an app whose cpuset allows only
++some nodes can take those under their floors while other nodes still hold
++room.  So can a shmem mapping whose gfp mask leaves out a zone (a DMA32-only
++one): its bound counts the room of every zone, not only of those it can
++take.  The memory cgroup bound is the room left under ``memory.high`` and
++``memory.max`` of the app's memory cgroup and of each of its ancestors, less
++one charge batch.  A charge above ``memory.high`` would succeed and then
++make the task reclaim the cgroup and be throttled on its return to user
++space; the read-back stops before it, so it does not push the app's own
++pages out for the pages it reads.  ``memory.swap.high`` is not checked: a
++cgroup above it is throttled after a charge that refills its charge stock,
++by the read-back as by a fault.  A call reads nothing while either bound is
++below one table, the advised range's pages up to 16384 (64 MiB): its stop is
++counted once, and it takes no table and walks nothing.  A bound that cuts a
++later table ends the call, its stop counted once.  It takes a read-ahead
++buffer only while a quarter of the node's buffers stay free for faults,
++holds at most another quarter, and does not read a segment with fewer live
++units than eight of the object's size.  Its table, an entry per advised page
++up to 16384 entries (640 KiB), is charged to the caller.  A table of high
++order may be taken at the min watermark from a zone that has the block but
++not the margin, at most 2^order - 1 pages under its floor for the length of
++the call.
++
++The memory cgroup gate gives no read-back to a cgroup with less than one
++table of room under ``memory.high`` (64 MiB, or the advised range if
++smaller).  The desktop agent (focusd) lifts ``memory.high`` before the thaw,
++so this costs it nothing.
++
++Writing 0 to ``spill/willneed`` turns the read-back off: the entries are
++then left to their faults.  The ``willneed_*`` lines of debugfs ``stats``
++count the calls (``willneed_calls``), the entries selected
++(``willneed_selected``), the pages installed (``willneed_pages``), the segments
++read (``willneed_reads``), the selected entries left to their faults
++(``willneed_noread``), and the calls stopped by an allocation or a charge that
++failed (``willneed_nomem``), by the memory bound (``willneed_budget``) and by
++the memory cgroup's room (``willneed_high``).
++
+ Debugfs interface (unstable)
+ ============================
+ 
+@@ -491,12 +569,18 @@ Other locks and waits
+   retry delay bookkeeping run, never an allocation, IO, another cpte lock or
+   a workqueue call, and it is never taken in IRQ context.  It may be taken
+   under ``cgroup_mutex`` (css offline) and from reclaim.
+-- The read-ahead has one leaf spinlock for the choice of a buffer, its key
+-  and its filling flag.  Under it only those fields and the segment's stamp
+-  change, never an allocation, IO, a sleep or another cpte lock; a chunk's
+-  segment lock is taken before it, never under it.  A copier takes no lock:
+-  its reference keeps the buffer's bytes, and its pin keeps the faulted
+-  object's segment allocated (L2, L7), so L1-L7 are unchanged.
++- The read-ahead has one leaf spinlock for the choice of a buffer, its key,
++  its filling flag and its read-back mark.  Under it only those fields and the
++  segment's stamp change, never an allocation, IO, a sleep or another cpte
++  lock; a chunk's segment lock is taken before it, never under it.  A copier
++  takes no lock: its reference keeps the buffer's bytes, and its pin keeps the
++  faulted object's segment allocated (L2, L7), so L1-L7 are unchanged.
++- The read-back on MADV_WILLNEED holds no cpte lock across a read.  It collects
++  its entries under the PTL or the mapping's ``xa_lock``, where the PTE's or
++  the slot's COUNT keeps each entry live (L1), drops the mmap lock before it
++  reads, and pins each entry under the PTL (or the ``xa_lock`` that shows the
++  slot still holds it) before its copy, rechecking the entry's word under the
++  pin (L2, L7).  L1-L7 are unchanged.
+ - The verify walk before an OOM kill runs in ``out_of_memory()`` under
+   ``oom_lock``.  It takes ``lruvec->lru_lock`` and drops it for each page it
+   offers to reclaim.  The offers take reclaim's locks under
+diff --git a/include/linux/cpte.h b/include/linux/cpte.h
+index fedbebb0d..cd31d5f39 100644
+--- a/include/linux/cpte.h
++++ b/include/linux/cpte.h
+@@ -3,6 +3,8 @@
+ #define _LINUX_CPTE_H
+ 
+ struct lruvec;
++struct mm_struct;
++struct vm_area_struct;
+ 
+ #include <linux/bug.h>
+ #include <linux/jiffies.h>
+@@ -99,7 +101,22 @@ void cpte_meminfo(unsigned long *ram_bytes, unsigned long *pages,
+  * it last.
+  */
+ bool cpte_tier_busy_now(int nid);
++/*
++ * MADV_WILLNEED's cpte part: reads back the disk entries of [@start, @end) of @vma that an app
++ * stored since its cgroup's last freeze began.  Called and returns with the mmap lock held for
++ * read; *@dropped when it dropped it.  0 (also when no memory or no budget was left: counted),
++ * -ESRCH (the target exited) or -EINTR.
++ */
++long cpte_willneed(struct mm_struct *mm, struct vm_area_struct *vma, unsigned long start,
++		   unsigned long end, bool *dropped);
+ #else
++static inline long cpte_willneed(struct mm_struct *mm, struct vm_area_struct *vma,
++				 unsigned long start, unsigned long end, bool *dropped)
++{
++	*dropped = false;
++	return 0;
++}
++
+ static inline unsigned long cpte_swap_count(softleaf_t entry)
+ {
+ 	return 1;
+diff --git a/mm/cpte.c b/mm/cpte.c
+index 97b519348..54ee60750 100644
+--- a/mm/cpte.c
++++ b/mm/cpte.c
+@@ -86,7 +86,9 @@
+ #include <linux/anon_backing.h>
+ #include <linux/scatterlist.h>
+ #include <linux/seq_file.h>
++#include <linux/shmem_fs.h>
+ #include <linux/shrinker.h>
++#include <linux/sort.h>
+ #include <linux/suspend.h>
+ #include <linux/sysfs.h>
+ #include <linux/string.h>
+@@ -2525,6 +2527,19 @@ void cpte_disk_refault(struct folio *folio)
+ 	count_memcg_folio_events(folio, CPTE_DISK_REFAULT, 1);
+ }
+ 
++/*
++ * The latch of a DISK entry whose read failed, by its fault (cpte_fault_disk) or by the
++ * read-back's copy (cpte_willneed_fill), both under the entry's pin (L2): the entry is live (L3).
++ * The bit is set by an atomic op on w1, so no COUNT, PIN, LOCK or MOVE update is lost.
++ */
++static void cpte_disk_err_latch(u32 cid, struct ctab_entry *e, int err)
++{
++	atomic_long_or(CW1_ERR, &e->w1);
++	cpte_spill_note_read_err();
++	cpte_count(CPTE_ST_FAULT_DECOMP_ERR, 1);
++	pr_err_ratelimited("cpte: DISK object for cid %u unreadable (%d)\n", cid, err);
++}
++
+ /*
+  * DISK state: the object is read and decoded by
+  * cpte_disk_load().  The pin keeps w0 stable (L7), so the re-read sees the same
+@@ -2556,10 +2571,7 @@ static vm_fault_t cpte_fault_disk(struct folio *folio, u32 cid,
+ 		return 0;
+ 	}
+ 	/* A failed read after the re-read, or a decode error: latched, until a read succeeds. */
+-	atomic_long_or(CW1_ERR, &e->w1);
+-	cpte_spill_note_read_err();
+-	cpte_count(CPTE_ST_FAULT_DECOMP_ERR, 1);
+-	pr_err_ratelimited("cpte: DISK object for cid %u unreadable (%d)\n", cid, err);
++	cpte_disk_err_latch(cid, e, err);
+ 	return VM_FAULT_SIGBUS;
+ }
+ 
+@@ -2637,10 +2649,14 @@ static vm_fault_t cpte_fault_fill(struct vm_fault *vmf, u32 cid,
+  * Install the filled folio (steps 5-8).  The folio is ours
+  * alone (exclusive), so the PTE is built as a fresh anon page would be.  The
+  * PTE's COUNT and our pin are dropped under the PTL, in that order.
++ *
++ * @ref NULL is the read-back's install (cpte_willneed).  Nothing accessed the page, so it
++ * gets no refault step (not active, not workingset), an old PTE, and none of the fault's
++ * counters; a lost step 6 sets *@lost instead of counting a fault dup.
+  */
+ static vm_fault_t cpte_fault_install(struct vm_fault *vmf, u32 cid,
+ 				     struct ctab_entry *e, struct folio *folio,
+-				     const struct cpte_refault *ref)
++				     const struct cpte_refault *ref, bool *lost)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	struct page *page = folio_page(folio, 0);
+@@ -2664,7 +2680,10 @@ static vm_fault_t cpte_fault_install(struct vm_fault *vmf, u32 cid,
+ 	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, vmf->address,
+ 				       &vmf->ptl);
+ 	if (unlikely(!vmf->pte || !pte_same(ptep_get(vmf->pte), vmf->orig_pte))) {
+-		cpte_count(CPTE_ST_FAULT_DUP, 1);
++		if (ref)
++			cpte_count(CPTE_ST_FAULT_DUP, 1);
++		else
++			*lost = true;
+ 		if (vmf->pte)
+ 			pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 		vmf->pte = NULL;
+@@ -2691,12 +2710,16 @@ static vm_fault_t cpte_fault_install(struct vm_fault *vmf, u32 cid,
+ 	 * to the entry's memcg (cpte_fault_fill), so the counters go there.
+ 	 * workingset_refault_cpte() does not sleep, so the PTL may be held.
+ 	 */
+-	workingset_refault_cpte(folio, ref);
++	if (ref)
++		workingset_refault_cpte(folio, ref);
+ 
+ 	/* Step 7: the same PTE builder as do_swap_page(), from the cpte PTE. */
+ 	arch_swap_restore(cpte_entry(cid), folio);
+ 	pte = swp_pte_to_present(vma, page, vmf->orig_pte, true, write,
+ 				 &rwp_restore);
++	/* The read-back's PTE is old: reclaim sees the page as unused until it is accessed. */
++	if (!ref)
++		pte = pte_mkold(pte);
+ 	folio_add_new_anon_rmap(folio, vma, vmf->address, RMAP_EXCLUSIVE);
+ 	folio_add_lru_vma(folio, vma);
+ 	inc_mm_counter(vma->vm_mm, MM_ANONPAGES);
+@@ -2724,8 +2747,10 @@ static vm_fault_t cpte_fault_install(struct vm_fault *vmf, u32 cid,
+ 		cpte_entry_free(cid, e);
+ 
+ 	folio_unlock(folio);
+-	cpte_count(CPTE_ST_FAULT_OK, 1);
+-	cpte_count(warm ? CPTE_ST_FAULT_OK_WARM : CPTE_ST_FAULT_OK_COLD, 1);
++	if (ref) {
++		cpte_count(CPTE_ST_FAULT_OK, 1);
++		cpte_count(warm ? CPTE_ST_FAULT_OK_WARM : CPTE_ST_FAULT_OK_COLD, 1);
++	}
+ 
+ 	/* Step 8: a write to a read-only result takes the COW path, as do_swap_page(). */
+ 	if (write && !pte_write(pte) && !rwp_restore) {
+@@ -2824,7 +2849,875 @@ vm_fault_t do_cpte_page(struct vm_fault *vmf)
+ 		cpte_fault_unpin(cid, e);
+ 		return ret;
+ 	}
+-	return cpte_fault_install(vmf, cid, e, folio, &ref);
++	return cpte_fault_install(vmf, cid, e, folio, &ref, NULL);
++}
++
++/*
++ * Read-back on MADV_WILLNEED.  On the range of an app whose cgroup is frozen, it reads back the
++ * DISK entries the app stored since the cgroup's last freeze began, so that the app's thaw does
++ * not fault them in one 64 KiB segment read at a time.  An entry of the range is read back when
++ * the willneed knob is on, the entry is DISK and not latched, its ctab chunk is charged to the
++ * mm's memcg, that memcg's cgroup has been frozen, the chunk began (hdr->birth) at or after the
++ * start of the cgroup's last freeze (cpte_freeze_start_j), and the budget is not used up.  The
++ * birth is the chunk's, so the selection errs at a chunk's granularity: the chunk that was open at
++ * the freeze holds entries stored before and after it, and none of them is taken.
++ *
++ * A call collects a table of up to CPTE_WILLNEED_TABLE entries under the mmap lock and their PTL
++ * (or the mapping's xa_lock), unpinned: the PTE's or the slot's COUNT keeps each entry live while
++ * that lock is held (L1), and the word read there is a hint.  It drops the mmap lock (never held
++ * across IO), sorts the table by segment, reads each segment that holds at least
++ * CPTE_WILLNEED_MIN_GROUP of its entries once into a read-ahead buffer (cpte_ra_willneed_get: the
++ * caller's context, synchronous, no lock held across the read; a FREE buffer only while
++ * CPTE_RA_WILLNEED_SPARE others stay FREE, and no read of a sparse segment), leaves a thinner group
++ * to its faults, and installs each entry as a fault would: under the VMA lock and the PTL, after
++ * pte_same(), the entry is pinned (L2), its state and word are checked against the collection (L7:
++ * a pinned DISK entry's word is stable, so a changed word is a move), and it is copied, checked and
++ * decoded with the PTL dropped (the acomp mutex sleeps, so it is never taken under the PTL).  The
++ * install is cpte_fault_install()'s, without the refault step.  The pages are charged to the
++ * chunk's objcg (the app's memcg), the table to the caller.
++ *
++ * The table holds the call's whole selection, so that each segment is read at most once per table
++ * however reclaim ordered the range.  Reclaim stores in LRU order, so pages that are neighbours in
++ * the address space can lie in as many segments as there are pages, and a segment read for one
++ * entry costs more than that entry's own fault.  A range of more selected entries than the table
++ * is taken table by table, in address order: a segment whose entries fall in two tables is read
++ * at most once per table.
++ *
++ * The budget, in pages, is the smaller of two bounds.  The memory bound (cpte_willneed_room) is
++ * read before the first table (below one table's worth, no table), at the start of each table
++ * (which it cuts) and after every CPTE_WILLNEED_BATCH pages the call installs, across tables: a
++ * table's size is not its interval, 2 MiB of installs are.  The memcg bound
++ * (cpte_willneed_memcg_room) is the memcg's room under memory.high and memory.max, its ancestors'
++ * included.  It is read before the first table, at the start of each table, and before each page,
++ * since the memcg's other tasks charge the same counters.  A table the budget cuts is the call's
++ * last.
++ */
++#define CPTE_WILLNEED_TABLE	16384	/* entries: 64 MiB of pages, a 640 KiB table */
++/* The memory bound's recheck, in installs. */
++#define CPTE_WILLNEED_BATCH	512
++/*
++ * A table is had without reclaim or the reserves, as the read-back's pages are
++ * (CPTE_WILLNEED_GFP).
++ */
++#define CPTE_WILLNEED_TABLE_GFP	\
++	((GFP_KERNEL_ACCOUNT | __GFP_NOWARN | __GFP_NOMEMALLOC) & ~__GFP_RECLAIM)
++/*
++ * The floor: one or two entries fault for one or two reads of their own objects, which cost less
++ * than the read of their whole 64 KiB segment.
++ */
++#define CPTE_WILLNEED_MIN_GROUP	3
++
++enum cpte_willneed_stat {
++	WILLNEED_CALLS, WILLNEED_SELECTED, WILLNEED_PAGES, WILLNEED_READS, WILLNEED_NOREAD,
++	WILLNEED_NOMEM, WILLNEED_BUDGET, WILLNEED_HIGH,
++	WILLNEED_NR
++};
++
++/*
++ * willneed_calls: the calls on a private anon or shmem range with the knob on; willneed_selected:
++ * the entries selected, after the budget's cut; willneed_pages: the entries installed;
++ * willneed_reads: the segments read; willneed_noread: selected entries left to their faults (a
++ * group thinner than CPTE_WILLNEED_MIN_GROUP, a segment that could not be had, the rest of a group
++ * after a copy that did not match, the rest of a table after the budget's stop); willneed_nomem:
++ * the calls stopped by an allocation or a charge that failed; willneed_budget: the calls stopped by
++ * the memory bound; willneed_high: the calls stopped by the memcg bound.
++ */
++static const char * const cpte_willneed_stat_name[WILLNEED_NR] = {
++	"willneed_calls", "willneed_selected", "willneed_pages", "willneed_reads",
++	"willneed_noread", "willneed_nomem", "willneed_budget", "willneed_high",
++};
++
++static atomic_long_t cpte_willneed_stat[WILLNEED_NR];
++/* /sys/kernel/mm/cpte/spill/willneed (cpte_file.c). */
++static bool cpte_willneed_on = true;
++
++static void cpte_willneed_count(enum cpte_willneed_stat s)
++{
++	atomic_long_inc(&cpte_willneed_stat[s]);
++}
++
++void cpte_willneed_on_set(bool on)
++{
++	WRITE_ONCE(cpte_willneed_on, on);
++}
++
++bool cpte_willneed_on_get(void)
++{
++	return READ_ONCE(cpte_willneed_on);
++}
++
++static void cpte_willneed_stats_show(struct seq_file *m)
++{
++	int i;
++
++	for (i = 0; i < WILLNEED_NR; i++)
++		seq_printf(m, "%s %ld\n", cpte_willneed_stat_name[i],
++			   atomic_long_read(&cpte_willneed_stat[i]));
++}
++
++struct cpte_willneed_ent {
++	unsigned long w0;		/* the word at the collection: a hint until pinned */
++	unsigned long addr;		/* the address (anon) or the page index (shmem) */
++	union {
++		pte_t pte;		/* anon: the PTE at the collection */
++		softleaf_t value;	/* shmem: the slot's value */
++	};
++	u32 cid, fchunk, seg, off;
++};
++
++struct cpte_willneed_call {
++	struct mm_struct *mm;
++	struct inode *inode;		/* shmem; NULL for anon */
++	struct mem_cgroup *memcg;	/* the mm's: its css reference is held for the call */
++	unsigned long t_freeze;		/* its cgroup's last freeze start, in jiffies */
++	struct cpte_willneed_ent *ent;
++	unsigned int n, cap;
++	bool full;			/* the collection stopped at next */
++	unsigned long next;
++	long room;			/* the memory bound left, in pages */
++	int nid;			/* the node of the buffers: the caller's */
++	unsigned long installs;		/* installs of the call: the memory bound's recheck clock */
++	bool over;			/* the budget stopped the call (cpte_willneed_batch) */
++	enum cpte_willneed_stat cut;		/* the bound that cut the table
++						 * (cpte_willneed_trim); WILLNEED_NR
++						 */
++};
++
++/*
++ * The memory bound: half of the free pages above the zones' floors, and no more than half of
++ * MemAvailable.  A zone's floor for CPTE_WILLNEED_GFP is its low watermark, plus the protection it
++ * keeps from an allocation whose highest zone is gfp_zone(CPTE_WILLNEED_GFP) (lowmem_reserve[]),
++ * plus its free highatomic pageblocks, which an allocation without ALLOC_RESERVES may not take:
++ * zone_watermark_fast() fails the zone at that floor, and __zone_watermark_unusable_free() is
++ * where the highatomic pages are left out.  Per zone, not the free pages' sum less the
++ * watermarks' sum: an allocation passes or fails the fast path zone by zone, and wakes kswapd
++ * only when every zone fails it, so the free pages of a zone inside its protection are nobody's
++ * room; in a sum they would let the read-back take the next zone under its low watermark.  Low,
++ * not high: CPTE_WILLNEED_GFP has neither __GFP_KSWAPD_RECLAIM nor __GFP_HIGH, so its allocations
++ * never wake kswapd and could take a zone down to its min watermark.  Half of the room keeps the
++ * sum above the floors, not each zone: pages come in zonelist order, so the first zone can be
++ * drained to its floor (never under it on the fast path) while another still holds room.
++ * MemAvailable counts page cache that only reclaim frees, which the read-back never does: the free
++ * pages bound it too.  Read without the zone lock, as the fast path reads them: a racing allocation
++ * moves the stop by its pages.  The sum is over all nodes: a caller whose cpuset or mempolicy
++ * allows only some of them can take those under their floors while the others still hold room.  So
++ * can a shmem mapping whose gfp mask leaves out a zone (a DMA32-only one): its bound counts the
++ * room of every zone, not only of those it can take.
++ */
++static long cpte_willneed_room(void)
++{
++	enum zone_type high = gfp_zone(CPTE_WILLNEED_GFP);
++	long usable = 0;
++	struct zone *zone;
++
++	for_each_populated_zone(zone) {
++		long floor = low_wmark_pages(zone) + zone->lowmem_reserve[high] +
++			     READ_ONCE(zone->nr_free_highatomic);
++
++		usable += max_t(long, (long)zone_page_state(zone, NR_FREE_PAGES) - floor, 0);
++	}
++	return min_t(long, si_mem_available(), usable) / 2;
++}
++
++/*
++ * The memcg bound: the pages @memcg may still be charged without taking it or an ancestor above
++ * memory.high or memory.max.  That is the minimum over @memcg and its ancestors of min(high, max)
++ * - usage, clamped at 0, less MEMCG_CHARGE_BATCH - 1, since a charge that the per-CPU stock cannot
++ * serve takes a whole batch from the counters.  CPTE_WILLNEED_GFP does not reclaim, so a charge
++ * above memory.max fails (willneed_nomem); but a charge above memory.high succeeds, and the task
++ * that made it then reclaims the memcg on its return to user and is throttled
++ * (mem_cgroup_handle_over_high()): the read-back must not push out the memcg's pages for its own.
++ * Read without a lock: a limit write or another task's charge racing the read moves the stop by
++ * the pages of that race.  memory.swap.high is not checked: a memcg above it is throttled after a
++ * charge that refills its stock, by the read-back as by a fault.
++ */
++static long cpte_willneed_memcg_room(struct mem_cgroup *memcg)
++{
++#ifdef CONFIG_MEMCG
++	long room = LONG_MAX;
++
++	for (; memcg && !mem_cgroup_is_root(memcg); memcg = parent_mem_cgroup(memcg)) {
++		unsigned long usage = page_counter_read(&memcg->memory);
++		unsigned long limit = min(READ_ONCE(memcg->memory.high),
++					  READ_ONCE(memcg->memory.max));
++
++		room = min_t(long, room, limit > usage ? limit - usage : 0);
++	}
++	return max_t(long, room - (MEMCG_CHARGE_BATCH - 1), 0);
++#else
++	return LONG_MAX;
++#endif
++}
++
++/*
++ * The start of the last freeze of @memcg's cgroup (cgroup.freeze), in the jiffies domain of
++ * hdr->birth, in *@tj; false when there is no memcg or the cgroup was never frozen (a thaw does
++ * not clear the start).  The clocks: birth is jiffies, the freeze start ktime_get_ns()
++ * (CLOCK_MONOTONIC), and jiffies advance from that clock (tick_do_update_jiffies64), so the start
++ * is converted once per call, as now minus its age, at a tick's precision; a chunk born in the
++ * tick of the freeze may fall on either side.  The test is made in jiffies, not as an age in
++ * nanoseconds: jiffies_to_nsecs() goes through jiffies_to_usecs()'s unsigned int, which wraps for a
++ * chunk born more than 2^32 us before the call.  A freeze racing the call only moves the start
++ * forward.  The caller holds @memcg.
++ */
++static bool cpte_freeze_start_j(struct mem_cgroup *memcg, unsigned long *tj)
++{
++#ifdef CONFIG_MEMCG
++	u64 start, now;
++
++	start = memcg ? cgroup_freeze_start_ns(memcg->css.cgroup) : 0;
++	if (!start)
++		return false;
++	now = ktime_get_ns();
++	*tj = jiffies - nsecs_to_jiffies(now > start ? now - start : 0);
++	return true;
++#else
++	return false;
++#endif
++}
++
++/* A ctab chunk born (hdr->birth) at @birth was stored since the freeze that began at @tj. */
++static bool cpte_freeze_born_since(unsigned long birth, unsigned long tj)
++{
++	return !time_before(birth, tj);
++}
++
++/*
++ * The selection without the budget, under the PTL or the xa_lock whose PTE or slot holds a COUNT
++ * (L1): the entry, its chunk and the chunk's objcg reference (the header's) are live while that
++ * lock is held.
++ */
++static bool cpte_willneed_select(struct cpte_willneed_call *w, u32 cid, unsigned long *w0)
++{
++	struct ctab_chunk_hdr *hdr = ctab_lookup_hdr(cid);
++	struct ctab_entry *e = ctab_lookup(cid);
++	unsigned long w1;
++	bool ours;
++
++	if (!e || !hdr)
++		return false;
++	w1 = atomic_long_read(&e->w1);
++	if (cw1_state(w1) != CST_DISK || (w1 & CW1_ERR))
++		return false;
++	if (!cpte_freeze_born_since(READ_ONCE(hdr->birth), w->t_freeze))
++		return false;
++	*w0 = READ_ONCE(e->w0);
++	if (!cpte_disk_word_ok(*w0))
++		return false;
++	/*
++	 * Only the memcg's own entries.  A shared mapping (a memfd, a shmem file) holds entries
++	 * other cgroups stored: their freeze and their charge are their own, so they are left to
++	 * their faults.  The objcg's memcg is read under RCU (obj_cgroup_memcg): the PTL's walk
++	 * holds it already (pte_offset_map), the xa_lock's does not.  w->memcg cannot go while it
++	 * is compared: cpte_willneed() holds its css reference.  Root's chunks have no objcg.
++	 */
++	rcu_read_lock();
++	ours = hdr->objcg && obj_cgroup_memcg(hdr->objcg) == w->memcg;
++	rcu_read_unlock();
++	return ours;
++}
++
++static struct cpte_willneed_ent *cpte_willneed_add(struct cpte_willneed_call *w, u32 cid,
++						   unsigned long w0, unsigned long addr)
++{
++	struct cpte_willneed_ent *t = &w->ent[w->n++];
++	struct cpte_disk_loc loc = cpte_disk_decode(w0);
++
++	t->w0 = w0;
++	t->addr = addr;
++	t->cid = cid;
++	t->fchunk = loc.fchunk;
++	t->seg = loc.segment;
++	t->off = loc.offset;
++	return t;
++}
++
++/*
++ * The budget at the start of a table: the table is cut to it, and a cut table is the call's last.
++ * -EAGAIN when none is left (willneed_budget for the memory bound, willneed_high for the memcg
++ * bound). Within a table, cpte_willneed_batch() rechecks the memory bound every CPTE_WILLNEED_BATCH
++ * installs of the call, and the memcg bound before each page.
++ */
++static int cpte_willneed_trim(struct cpte_willneed_call *w)
++{
++	long room;
++
++	w->room = min(w->room, cpte_willneed_room());
++	if (w->room <= 0) {
++		cpte_willneed_count(WILLNEED_BUDGET);
++		return -EAGAIN;
++	}
++	room = min(w->room, cpte_willneed_memcg_room(w->memcg));
++	if (room <= 0) {
++		cpte_willneed_count(WILLNEED_HIGH);
++		return -EAGAIN;
++	}
++	if (w->n > room) {
++		w->n = room;
++		w->next = w->ent[w->n].addr;
++		w->full = true;
++		/*
++		 * The entries of the table that are not installed (a thin group, a segment not
++		 * had) leave their room, and each further table would be cut to that room: as
++		 * few entries, often only thin groups, so it would install nothing, and the call
++		 * would walk the rest of the range a few entries a table, the budget never used
++		 * up nor its stop counted.  cpte_willneed_batch() ends the call after this table
++		 * and counts the bound that cut it.
++		 */
++		w->cut = room < w->room ? WILLNEED_HIGH : WILLNEED_BUDGET;
++	}
++	atomic_long_add(w->n, &cpte_willneed_stat[WILLNEED_SELECTED]);
++	return 0;
++}
++
++static int cpte_willneed_cmp(const void *a, const void *b)
++{
++	const struct cpte_willneed_ent *x = a, *y = b;
++
++	if (x->fchunk != y->fchunk)
++		return x->fchunk < y->fchunk ? -1 : 1;
++	if (x->seg != y->seg)
++		return x->seg < y->seg ? -1 : 1;
++	if (x->off != y->off)
++		return x->off < y->off ? -1 : 1;
++	return 0;
++}
++
++/*
++ * Under the pin: the entry is still the DISK object the collection saw.  Not DISK (or latched):
++ * -EEXIST, somebody read it.  Another word: -ESTALE, it moved (the GC or a promotion retargets
++ * only an unpinned entry, L7).
++ */
++int cpte_willneed_recheck(u32 cid, unsigned long w0)
++{
++	struct ctab_entry *e = ctab_lookup(cid);
++	unsigned long w1;
++
++	if (!e)
++		return -EEXIST;
++	w1 = atomic_long_read(&e->w1);
++	if (cw1_state(w1) != CST_DISK || (w1 & CW1_ERR))
++		return -EEXIST;
++	if (READ_ONCE(e->w0) != w0)
++		return -ESTALE;
++	return 0;
++}
++
++/*
++ * The object of the pinned entry @cid, word @w0 (rechecked under the pin), out of @b into @folio.
++ * No PTL is held: the acomp mutex sleeps.  0; -ESTALE: @b holds another allocation of the
++ * segment, or @w0 is out of an object's bounds (reported by cpte_ra_willneed_copy); -EBADMSG: the
++ * copy's header or crc did not match, which cpte_ra_copy() reported (ra_hdr_bad, @b retired) and
++ * which is latched here; -EIO: a decode error, reported, and the entry left to its fault.
++ */
++int cpte_willneed_fill(struct folio *folio, u32 cid, unsigned long w0, struct cpte_ra_buf *b)
++{
++	struct acomp_pcpu_ctx *ctx;
++	int len, err;
++
++	ctx = acomp_pcpu_lock(&cpte_acomp);
++	len = cpte_ra_willneed_copy(b, cid, w0, ctx->buffer);
++	if (len < 0)
++		err = len;
++	else if (cpte_disk_decode(w0).raw)
++		err = cpte_raw_copy(folio, ctx, len);
++	else
++		err = cpte_obj_decode(folio, ctx, ctx->buffer, len);
++	acomp_pcpu_unlock(ctx);
++	if (len == -EIO) {
++		/*
++		 * A copy that does not match is a symptom, never read past.  It is latched as
++		 * its fault latches it, under the caller's pin (L2: the entry is live, L3, and
++		 * its word the one the copy checked, L7); the entry's next fault reads it again
++		 * from disk and judges it.  -EBADMSG ends the group: @b is retired and gives no
++		 * more copies (cpte_willneed_batch).
++		 */
++		cpte_disk_err_latch(cid, ctab_lookup(cid), len);
++		return -EBADMSG;
++	}
++	/*
++	 * A copy that matched but does not decode is reported and not latched: the entry stays
++	 * DISK, and its fault reads the object itself and latches it if that read does not decode
++	 * either (cpte_fault_disk()).
++	 */
++	if (err == -EIO)
++		pr_err_ratelimited("cpte willneed: DISK object for cid %u does not decode\n", cid);
++	if (!err)
++		flush_dcache_folio(folio);
++	return err;
++}
++
++/*
++ * One anon entry, as do_cpte_page() and cpte_fault_fill() take it, with the VMA lock (or the mmap
++ * lock) held for it alone.  0 (installed), -EEXIST (faulted, zapped or no longer DISK), -ESTALE
++ * (moved, or LOCK held: a mover owns it, L6), -ENOMEM, -EBADMSG and -EIO (cpte_willneed_fill),
++ * -EINTR.
++ */
++static int cpte_willneed_anon_one(struct cpte_willneed_call *w, const struct cpte_willneed_ent *t,
++				  struct cpte_ra_buf *b)
++{
++	struct mm_struct *mm = w->mm;
++	struct vm_area_struct *vma;
++	struct ctab_entry *e = NULL;
++	struct folio *folio;
++	bool mmap_locked = false, lost = false;
++	unsigned long w1;
++	spinlock_t *ptl;	/* the PTE table's lock */
++	pmd_t *pmd;
++	pte_t *pte;
++	int ret;
++
++	vma = lock_vma_under_rcu(mm, t->addr);
++	if (!vma) {
++		if (mmap_read_lock_killable(mm))
++			return -EINTR;
++		mmap_locked = true;
++		vma = vma_lookup(mm, t->addr);
++	}
++	ret = -EEXIST;
++	if (!vma || vma->vm_file || !vma->anon_vma)
++		goto out;
++	pmd = mm_find_pmd(mm, t->addr);
++	if (!pmd)
++		goto out;
++	pte = pte_offset_map_lock(mm, pmd, t->addr, &ptl);
++	if (!pte)
++		goto out;
++	if (pte_same(ptep_get(pte), t->pte)) {
++		/* Live: the PTE under its PTL holds a COUNT (L1).  Pinned under that PTL (L2). */
++		e = ctab_lookup(t->cid);
++		if (e && !ctab_pin(e, &w1)) {
++			e = NULL;
++			ret = -ESTALE;
++		}
++		if (e) {
++			ret = cpte_willneed_recheck(t->cid, t->w0);
++			if (ret) {
++				pte_unmap_unlock(pte, ptl);
++				cpte_fault_unpin(t->cid, e);
++				goto out;
++			}
++		}
++	}
++	pte_unmap_unlock(pte, ptl);
++	if (!e)
++		goto out;
++
++	ret = -ENOMEM;
++	folio = vma_alloc_folio(CPTE_WILLNEED_GFP, 0, vma, t->addr);
++	if (!folio) {
++		cpte_fault_unpin(t->cid, e);
++		goto out;
++	}
++	/* The pin keeps the chunk, and so its objcg, alive across the fill (as cpte_fault_fill). */
++	if (mem_cgroup_cpte_charge_folio(folio, ctab_lookup_hdr(t->cid)->objcg, mm,
++					 CPTE_WILLNEED_GFP)) {
++		folio_put(folio);
++		cpte_fault_unpin(t->cid, e);
++		goto out;
++	}
++	ret = cpte_willneed_fill(folio, t->cid, t->w0, b);
++	if (ret) {
++		folio_put(folio);
++		cpte_fault_unpin(t->cid, e);
++		goto out;
++	}
++	{
++		struct vm_fault vmf = {
++			.vma = vma,
++			.gfp_mask = CPTE_WILLNEED_GFP,
++			.pgoff = linear_page_index(vma, t->addr),
++			.address = t->addr,
++			.real_address = t->addr,
++			.pmd = pmd,
++			.orig_pte = t->pte,
++		};
++
++		cpte_fault_install(&vmf, t->cid, e, folio, NULL, &lost);
++	}
++	ret = lost ? -EEXIST : 0;
++out:
++	if (mmap_locked)
++		mmap_read_unlock(mm);
++	else
++		vma_end_read(vma);
++	return ret;
++}
++
++/* The call stops for a fatal signal, or when the target has exited (process_madvise's mm alone). */
++static int cpte_willneed_stop(const struct cpte_willneed_call *w)
++{
++	if (fatal_signal_pending(current))
++		return -EINTR;
++	if (w->mm != current->mm && atomic_read(&w->mm->mm_users) <= 1)
++		return -ESRCH;
++	return 0;
++}
++
++/*
++ * The segment of group @g, read or found by cpte_ra_willneed_get().  The group is left to its
++ * faults when a fault is filling a buffer with the same segment (-EBUSY: the faults find that
++ * buffer), when the pool refuses a buffer (-ENOBUFS) and when the segment is sparse (-ENODATA, not
++ * read). A segment is read only when its group is reached, and the group is copied out of it at
++ * once under the caller's reference, then put: a buffer read here is never published without that
++ * reference, so no fill recycles it before its copies.
++ * *@filled: this call read the buffer (its put releases it).
++ */
++static struct cpte_ra_buf *cpte_willneed_buf(struct cpte_willneed_call *w,
++					     const struct cpte_willneed_ent *g, bool *filled)
++{
++	struct cpte_ra_buf *b;
++	bool read;
++
++	*filled = false;
++	b = cpte_ra_willneed_get(g->w0, w->nid, &read);
++	if (IS_ERR(b))
++		return NULL;
++	*filled = read;
++	if (read)
++		cpte_willneed_count(WILLNEED_READS);
++	return b;
++}
++
++/*
++ * A table, with the mmap lock dropped: each segment read once, each entry installed.  A group
++ * thinner than CPTE_WILLNEED_MIN_GROUP, or whose segment cannot be had (no FULL segment, no FREE
++ * buffer for the read-back, a failed or stale read), is left to its faults (willneed_noread), and
++ * so is the rest of a group after a copy that did not match.  The first allocation or charge
++ * failure stops the call (-ENOMEM).  So does the budget: the memory bound, rechecked every
++ * CPTE_WILLNEED_BATCH installs of the call (across tables), and the memcg bound, read before each
++ * page.  The rest of the table is then left to its faults (willneed_noread), w->over ends the call,
++ * and the return is 0 (a used-up budget is not an error of the advice).  A table the budget cut
++ * ends the call after it, the same way.
++ */
++static int cpte_willneed_batch(struct cpte_willneed_call *w)
++{
++	unsigned int i, j, k;
++	int ret = 0, r;
++
++	sort(w->ent, w->n, sizeof(*w->ent), cpte_willneed_cmp, NULL);
++	for (i = 0; i < w->n && !ret && !w->over; i = j) {
++		const struct cpte_willneed_ent *g = &w->ent[i];
++		struct cpte_ra_buf *b;
++		bool filled, bad = false;
++
++		for (j = i + 1; j < w->n; j++)
++			if (w->ent[j].fchunk != g->fchunk || w->ent[j].seg != g->seg)
++				break;
++		/*
++		 * The floor: the entries of a thinner group fault for less than its segment's
++		 * read.  The group is not read, its entries left as they are (unpinned, L1 only
++		 * at the collection: nothing to undo).
++		 */
++		if (j - i < CPTE_WILLNEED_MIN_GROUP) {
++			atomic_long_add(j - i, &cpte_willneed_stat[WILLNEED_NOREAD]);
++			continue;
++		}
++		b = cpte_willneed_buf(w, g, &filled);
++		if (!b)
++			atomic_long_add(j - i, &cpte_willneed_stat[WILLNEED_NOREAD]);
++		for (k = i; b && k < j && !ret && !bad && !w->over; k++) {
++			const struct cpte_willneed_ent *t = &w->ent[k];
++
++			/*
++			 * The page is charged to w->memcg.  Its bound is read before each page,
++			 * not every CPTE_WILLNEED_BATCH: the memcg's other tasks charge the same
++			 * counters.
++			 */
++			if (cpte_willneed_memcg_room(w->memcg) <= 0) {
++				cpte_willneed_count(WILLNEED_HIGH);
++				atomic_long_add(w->n - k, &cpte_willneed_stat[WILLNEED_NOREAD]);
++				w->over = true;
++				break;
++			}
++			if (w->inode)
++				r = shmem_cpte_prefetch(w->inode, t->addr, t->value, t->w0, w->mm,
++							b);
++			else
++				r = cpte_willneed_anon_one(w, t, b);
++			switch (r) {
++			case 0:
++				cpte_willneed_count(WILLNEED_PAGES);
++				w->room--;
++				/*
++				 * The memory bound's snapshot covers CPTE_WILLNEED_BATCH installs
++				 * (2 MiB), not a whole table (64 MiB): memory another task takes
++				 * meanwhile is seen at the next recheck.  Nothing left to stop:
++				 * no budget count.
++				 */
++				if (++w->installs % CPTE_WILLNEED_BATCH)
++					break;
++				w->room = min(w->room, cpte_willneed_room());
++				if (w->room > 0 || (k + 1 == w->n && !w->full))
++					break;
++				cpte_willneed_count(WILLNEED_BUDGET);
++				atomic_long_add(w->n - k - 1, &cpte_willneed_stat[WILLNEED_NOREAD]);
++				w->over = true;
++				break;
++			case -ENOMEM:
++				cpte_willneed_count(WILLNEED_NOMEM);
++				ret = -ENOMEM;
++				break;
++			case -EINTR:
++				ret = -EINTR;
++				break;
++			case -EBADMSG:
++				/*
++				 * The copy out of @b did not match and its entry is latched
++				 * (cpte_willneed_fill).  @b is retired (cpte_ra_copy) and gives no
++				 * more copies: the group's other entries are left to their faults.
++				 */
++				atomic_long_add(j - k - 1, &cpte_willneed_stat[WILLNEED_NOREAD]);
++				bad = true;
++				break;
++			default:
++				/*
++				 * -EEXIST (faulted, zapped or no longer DISK), -ESTALE (moved),
++				 * -EIO (a decode error, or a slot with no entry; both reported):
++				 * the entry is left to its fault.
++				 */
++				break;
++			}
++			if (!ret)
++				ret = cpte_willneed_stop(w);
++			cond_resched();
++		}
++		if (b)
++			cpte_ra_willneed_put(b, filled);
++	}
++	/*
++	 * A table cut to the budget ends the call (cpte_willneed_trim), its stop counted if none
++	 * was.
++	 */
++	if (w->cut != WILLNEED_NR && !ret && !w->over) {
++		cpte_willneed_count(w->cut);
++		w->over = true;
++	}
++	return ret;
++}
++
++static int cpte_willneed_pmd_entry(pmd_t *pmd, unsigned long start, unsigned long end,
++				   struct mm_walk *walk)
++{
++	struct cpte_willneed_call *w = walk->private;
++	unsigned long addr, w0;
++	pte_t *pte0, *ptep;
++	spinlock_t *ptl;	/* the PTE table's lock */
++
++	pte0 = pte_offset_map_lock(walk->mm, pmd, start, &ptl);
++	if (!pte0)
++		return 0;
++	for (addr = start, ptep = pte0; addr < end; addr += PAGE_SIZE, ptep++) {
++		pte_t pte = ptep_get(ptep);
++		softleaf_t entry;
++		u32 cid;
++
++		if (w->n == w->cap) {
++			w->next = addr;
++			w->full = true;
++			break;
++		}
++		if (pte_none(pte) || pte_present(pte))
++			continue;
++		entry = softleaf_from_pte(pte);
++		if (!softleaf_is_cpte(entry))
++			continue;
++		cid = cpte_to_cid(entry);
++		if (cpte_willneed_select(w, cid, &w0))
++			cpte_willneed_add(w, cid, w0, addr)->pte = pte;
++	}
++	pte_unmap_unlock(pte0, ptl);
++	return w->full;
++}
++
++static const struct mm_walk_ops cpte_willneed_walk_ops = {
++	.pmd_entry	= cpte_willneed_pmd_entry,
++	.walk_lock	= PGWALK_RDLOCK,
++};
++
++/* Private anon: the tables of [@start, @end), the mmap lock dropped around each. */
++static long cpte_willneed_anon(struct cpte_willneed_call *w, struct vm_area_struct *vma,
++			       unsigned long start, unsigned long end, bool *dropped)
++{
++	struct mm_struct *mm = w->mm;
++	long ret = 0;
++
++	while (start < end) {
++		w->n = 0;
++		w->full = false;
++		walk_page_range_vma(vma, start, end, &cpte_willneed_walk_ops, w);
++		if (!w->n)
++			break;
++		ret = cpte_willneed_trim(w);
++		if (ret)
++			break;
++		start = w->full ? w->next : end;
++		*dropped = true;
++		mmap_read_unlock(mm);
++		ret = cpte_willneed_batch(w);
++		if (!ret)
++			ret = cpte_willneed_stop(w);
++		mmap_read_lock(mm);
++		if (ret || w->over || start >= end)
++			break;
++		/* The mmap lock was dropped: the VMA may have changed or gone. */
++		vma = vma_lookup(mm, start);
++		if (!vma || vma->vm_file || !vma->anon_vma)
++			break;
++		end = min(end, vma->vm_end);
++	}
++	return ret;
++}
++
++/*
++ * Shmem: the cpte values of [@index, @last] under the xa_lock, which keeps each slot's COUNT and so
++ * its entry (L1); paused every XA_CHECK_SCHED slots.
++ */
++static void cpte_willneed_shmem_collect(struct cpte_willneed_call *w, struct address_space *mapping,
++					pgoff_t index, pgoff_t last)
++{
++	XA_STATE(xas, &mapping->i_pages, index);
++	unsigned int seen = 0;
++	unsigned long w0;
++	void *entry;
++
++	xas_lock_irq(&xas);
++	xas_for_each(&xas, entry, last) {
++		if (xa_is_value(entry)) {
++			softleaf_t value = radix_to_swp_entry(entry);
++			u32 cid;
++
++			if (softleaf_is_cpte(value)) {
++				if (w->n == w->cap) {
++					w->next = xas.xa_index;
++					w->full = true;
++					break;
++				}
++				cid = cpte_to_cid(value);
++				if (cpte_willneed_select(w, cid, &w0))
++					cpte_willneed_add(w, cid, w0, xas.xa_index)->value = value;
++			}
++		}
++		if (++seen % XA_CHECK_SCHED)
++			continue;
++		xas_pause(&xas);
++		xas_unlock_irq(&xas);
++		cond_resched();
++		xas_lock_irq(&xas);
++	}
++	xas_unlock_irq(&xas);
++}
++
++/*
++ * A shmem mapping: the file's pages behind [@start, @end), with the mmap lock dropped for the whole
++ * call (the file is held), as madvise_willneed() drops it for a file's fadvise.
++ */
++static long cpte_willneed_shmem(struct cpte_willneed_call *w, struct vm_area_struct *vma,
++				unsigned long start, unsigned long end, bool *dropped)
++{
++	struct file *file = get_file(vma->vm_file);
++	pgoff_t index = linear_page_index(vma, start);
++	pgoff_t last = linear_page_index(vma, end) - 1;
++	struct mm_struct *mm = w->mm;
++	long ret = 0;
++
++	w->inode = file_inode(file);
++	*dropped = true;
++	mmap_read_unlock(mm);
++	for (;;) {
++		w->n = 0;
++		w->full = false;
++		cpte_willneed_shmem_collect(w, file->f_mapping, index, last);
++		if (!w->n)
++			break;
++		ret = cpte_willneed_trim(w);
++		if (ret)
++			break;
++		index = w->next;
++		ret = cpte_willneed_batch(w);
++		if (!ret)
++			ret = cpte_willneed_stop(w);
++		if (ret || w->over || !w->full)
++			break;
++	}
++	fput(file);
++	mmap_read_lock(mm);
++	return ret;
++}
++
++/*
++ * madvise_willneed()'s cpte part, for a private anon VMA or a shmem mapping; called with the mmap
++ * lock held for read and returns with it held, *@dropped when it was dropped.  0, or the stop:
++ * -ESRCH (the target exited) or -EINTR.  The read-back is advice: an allocation or a charge that
++ * fails (willneed_nomem) and a budget that is used up (willneed_budget, willneed_high) stop it,
++ * counted, and the call still returns 0, so that process_madvise() reports the range advised.  No
++ * permission is checked here: madvise() and process_madvise() did.
++ */
++long cpte_willneed(struct mm_struct *mm, struct vm_area_struct *vma, unsigned long start,
++		   unsigned long end, bool *dropped)
++{
++	struct cpte_willneed_call w = { .mm = mm, .room = LONG_MAX, .cut = WILLNEED_NR };
++	struct file *file = vma->vm_file;
++	struct mem_cgroup *memcg;
++	long ret, room, budget, need;
++	bool shmem;
++
++	*dropped = false;
++	if (!READ_ONCE(cpte_willneed_on) || !cpte_ctab_enabled())
++		return 0;
++	shmem = file && shmem_mapping(file->f_mapping);
++	/* Not read back: the COW anon pages of a private file or shmem VMA. */
++	if (file ? !shmem : !vma->anon_vma)
++		return 0;
++	cpte_willneed_count(WILLNEED_CALLS);
++	/* The mm's memcg, kept to the end: the selection compares each entry's memcg with it. */
++	memcg = get_mem_cgroup_from_mm(mm);
++	if (!cpte_freeze_start_j(memcg, &w.t_freeze)) {
++		mem_cgroup_put(memcg);
++		return 0;
++	}
++	/*
++	 * The gate: need is the range's pages, up to one table.  A budget or a room below need
++	 * stops the call here, before any table or walk: it could read only a cut of the range,
++	 * a few entries or thin groups.  The table never reclaims (CPTE_WILLNEED_TABLE_GFP): the
++	 * call must not push memory out for its own table.  A table over two pages takes at most
++	 * 2 * need * sizeof(*w.ent) / PAGE_SIZE pages after the allocator's rounding (need / 51
++	 * for 40-byte entries; a vmalloc takes no more, its page tables aside), and the budget,
++	 * half of the zones' usable sum, is at least need: the table is under 1% of that sum.  A
++	 * smaller one is a kmalloc object, which may take a new slab of at most 8 pages (SLUB's
++	 * default order bound, 3).  A table may still be taken at the min mark from a zone that
++	 * has its block (a kmalloc's order, or a new slab's) but not the margin: at most
++	 * 2^order - 1 pages under that zone's floor, for the length of the call.
++	 */
++	need = clamp_t(long, (end - start) >> PAGE_SHIFT, 1, CPTE_WILLNEED_TABLE);
++	budget = cpte_willneed_room();
++	room = cpte_willneed_memcg_room(memcg);
++	if (budget < need || room < need) {
++		mem_cgroup_put(memcg);
++		cpte_willneed_count(budget < need ? WILLNEED_BUDGET : WILLNEED_HIGH);
++		return 0;
++	}
++	w.cap = need;
++	w.ent = kvmalloc_array(w.cap, sizeof(*w.ent), CPTE_WILLNEED_TABLE_GFP);
++	if (!w.ent) {
++		mem_cgroup_put(memcg);
++		cpte_willneed_count(WILLNEED_NOMEM);
++		return 0;
++	}
++	w.memcg = memcg;
++	w.nid = numa_node_id();
++	if (shmem)
++		ret = cpte_willneed_shmem(&w, vma, start, end, dropped);
++	else
++		ret = cpte_willneed_anon(&w, vma, start, end, dropped);
++	kvfree(w.ent);
++	mem_cgroup_put(memcg);
++	lru_add_drain();	/* the new pages onto the LRU now, as the swap read-ahead does */
++	/*
++	 * -ENOMEM and -EAGAIN were counted where they stopped it (willneed_nomem, _budget,
++	 * _high).
++	 */
++	return ret == -EINTR || ret == -ESRCH ? ret : 0;
+ }
+ 
+ 
+@@ -3000,6 +3893,7 @@ static int cpte_stats_show(struct seq_file *m, void *v)
+ 	seq_printf(m, "count_overflow %lu\n", cpte_ctab_count_overflow());
+ 	cpte_gc_stats_show(m);	/* the spill and GC counters */
+ 	cpte_promote_stats_show(m);
++	cpte_willneed_stats_show(m);
+ 	cpte_free_audit_stats_show(m);
+ 	seq_printf(m, "cpte_thp_split %ld\n", atomic_long_read(&cpte_thp_split));
+ 	/* Pages held by each node's object pool: 0 once every object is gone. */
+diff --git a/mm/cpte_file.c b/mm/cpte_file.c
+index 0288d7006..35cbd3553 100644
+--- a/mm/cpte_file.c
++++ b/mm/cpte_file.c
+@@ -2625,6 +2625,31 @@ static ssize_t readahead_store(struct kobject *kobj, struct kobj_attribute *attr
+ static struct kobj_attribute readahead_attr =
+ 	__ATTR(readahead, 0644, readahead_show, readahead_store);
+ 
++/*
++ * spill/willneed, writable: 1 (the default) lets MADV_WILLNEED read back the DISK entries an app
++ * stored since its cgroup's last freeze began (cpte_willneed), 0 leaves them to their faults.
++ * kstrtobool; anything else is -EINVAL and no change.
++ */
++static ssize_t willneed_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", cpte_willneed_on_get());
++}
++
++static ssize_t willneed_store(struct kobject *kobj, struct kobj_attribute *attr,
++			      const char *buf, size_t count)
++{
++	bool on;
++	int ret = kstrtobool(buf, &on);
++
++	if (ret)
++		return ret;
++	cpte_willneed_on_set(on);
++	return count;
++}
++
++static struct kobj_attribute willneed_attr =
++	__ATTR(willneed, 0644, willneed_show, willneed_store);
++
+ /* The sizing state, read-only.  The free and attached values are the
+  * last tick's (a second old at most).
+  */
+@@ -3299,6 +3324,8 @@ static int __init cpte_file_init(void)
+ 		ret = sysfs_create_file(spill, &consolidator_off_attr.attr);
+ 	if (!ret)
+ 		ret = sysfs_create_file(spill, &readahead_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &willneed_attr.attr);
+ 	return ret;
+ }
+ late_initcall_sync(cpte_file_init);
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+index 04e0514fb..0886da94f 100644
+--- a/mm/cpte_internal.h
++++ b/mm/cpte_internal.h
+@@ -1078,6 +1078,39 @@ struct cpte_ra_buf *cpte_ra_get(u32 cid, unsigned long w0, int nid, bool *filler
+ int cpte_ra_copy(struct cpte_ra_buf *b, bool filler, u32 cid, unsigned long w0, u8 *buf);
+ void cpte_ra_on_set(bool on);
+ bool cpte_ra_on_get(void);
++/*
++ * The read-back on MADV_WILLNEED (cpte_willneed, cpte.c) reads the segments a frozen cgroup's app
++ * stored into read-ahead buffers.  cpte_ra_willneed_get() returns the buffer that holds the segment
++ * of the DISK object @w0, read now (*@read, into a FREE buffer only) or found published, with the
++ * caller's reference, NULL, or ERR_PTR(-EBUSY / -ENOBUFS / -ENODATA); it needs no pin and sleeps.
++ * cpte_ra_willneed_copy() copies one object out of it under that object's pin (L2, L7) and checks
++ * the copy as cpte_ra_copy() does (-EIO: reported, never read again); -ESTALE: the buffer holds
++ * another allocation of the segment, or the word is out of an object's bounds (not copied, and
++ * reported).  cpte_ra_willneed_put() drops the caller's reference, and releases a buffer the caller
++ * read (@filled).
++ */
++struct inode;
++struct cpte_ra_buf *cpte_ra_willneed_get(unsigned long w0, int nid, bool *read);
++int cpte_ra_willneed_copy(struct cpte_ra_buf *b, u32 cid, unsigned long w0, u8 *buf);
++void cpte_ra_willneed_put(struct cpte_ra_buf *b, bool filled);
++/*
++ * The read-back's pages: no allocation or charge of theirs may reclaim, nor wake kswapd.  A
++ * read-back that pushed other pages out to make room would trade their faults for its own.  A
++ * charge above memory.high, which would reclaim on the return to user, is not made: the budget
++ * stops before it (cpte_willneed_memcg_room(), cpte.c).  cpte_promote_copy()'s GFP_NOWAIT is what
++ * is not done: it keeps __GFP_KSWAPD_RECLAIM.  Nor may they take the reserves below the min
++ * watermark that a caller in reclaim (PF_MEMALLOC) or an OOM victim would be granted
++ * (__GFP_NOMEMALLOC): those pages are for that task's exit or its reclaim, and a read-back is
++ * advice.
++ */
++#define CPTE_WILLNEED_GFP	\
++	((GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) | __GFP_NOWARN | __GFP_NOMEMALLOC)
++void cpte_willneed_on_set(bool on);
++bool cpte_willneed_on_get(void);
++int cpte_willneed_recheck(u32 cid, unsigned long w0);
++int cpte_willneed_fill(struct folio *folio, u32 cid, unsigned long w0, struct cpte_ra_buf *b);
++int shmem_cpte_prefetch(struct inode *inode, pgoff_t index, softleaf_t value, unsigned long w0,
++			struct mm_struct *mm, struct cpte_ra_buf *b);
+ /*
+  * The GC's identity helpers, shared with the promotion (cpte_spill.c).  cpte_seg_id_same():
+  * the generation and sequence of a segment at a check.  cpte_disk_loc_same(): a DISK word's
+diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
+index 87118f20c..641bd7a1c 100644
+--- a/mm/cpte_spill.c
++++ b/mm/cpte_spill.c
+@@ -1352,6 +1352,22 @@ static bool promote_can_move(bool raw, u32 clen)
+  */
+ #define CPTE_RA_NR		16	/* buffers per node */
+ #define CPTE_RA_IDLE_MS		10	/* a buffer copied within it is not recycled */
++/*
++ * The bounds of the read-back on MADV_WILLNEED on a node's pool.  It takes FREE buffers only and
++ * never recycles one, idle or not (ra_pick_willneed).  Its reads are not judged: a planned read is
++ * no fault's guess, so it has no pair to claim and no admission to pass (cpte_ra_willneed_get).
++ * CPTE_RA_WILLNEED_MAX: the buffers the node's read-backs hold at once, a quarter of the pool,
++ * counted from the pick to the put (the buffers marked b->willneed): the read in flight and the
++ * buffer published but not yet copied out.  CPTE_RA_WILLNEED_SPARE: the FREE buffers a read-back
++ * leaves to the faults: it takes one only while that many others stay FREE, so the pairs of a thaw
++ * that starts while a read-back reads still find FREE buffers.
++ * CPTE_RA_WILLNEED_MIN_OBJS: a segment with fewer units live than that many objects of the size in
++ * hand is not read: a 64 KiB read for one to three objects serves no more than their own faults'
++ * reads do (a read of 0 hits).
++ */
++#define CPTE_RA_WILLNEED_MAX		(CPTE_RA_NR / 4)
++#define CPTE_RA_WILLNEED_SPARE	(CPTE_RA_NR / 4)
++#define CPTE_RA_WILLNEED_MIN_OBJS	8
+ 
+ struct cpte_ra_buf {
+ 	u8 *mem;			/* CPTE_STAGE_BYTES: the segment as read */
+@@ -1359,6 +1375,7 @@ struct cpte_ra_buf {
+ 	atomic_t readers;		/* the pool's reference (own) and the copiers' */
+ 	atomic_t own;			/* 1 while the pool holds its reference */
+ 	bool filling;			/* under cpte_ra_lock */
++	bool willneed;			/* a read-back holds it, pick to put; cpte_ra_lock */
+ 	u32 fchunk, seg, seq, gen;	/* the key: set under cpte_ra_lock, at readers 0 */
+ 	u32 live;			/* the segment's live units at the fill */
+ 	u32 fill_units;			/* the filler's object's units (ra_unused) */
+@@ -5627,6 +5644,41 @@ static void ra_mark_bad(struct cpte_fchunk *fc, u32 seg, int gen0, u32 seq0)
+ 	spin_unlock(&fc->lock);
+ }
+ 
++/*
++ * Under cpte_ra_lock: a FREE buffer of @rn for a read-back, marked b->willneed, or NULL when the
++ * node's read-backs hold CPTE_RA_WILLNEED_MAX (the buffers marked) or taking one would leave fewer
++ * than CPTE_RA_WILLNEED_SPARE FREE.  Unlike ra_pick(), no published buffer is retired for it, idle
++ * or not: a fault's stream may still be on that buffer.  The FREE count is a floor: under the lock
++ * no FREE buffer is taken by another, and a copier's ra_put() only adds FREE ones.  The mark is set
++ * here and cleared under the same lock when the read-back puts the buffer or its read fails
++ * (cpte_ra_willneed_put, cpte_ra_willneed_get); a marked buffer is FILLING or holds the read-back's
++ * reference, so it is never FREE, and no pick of either kind takes it.  The acquire pairs with
++ * ra_put(), as in ra_pick().
++ */
++static struct cpte_ra_buf *ra_pick_willneed(struct cpte_ra_node *rn)
++{
++	struct cpte_ra_buf *pick = NULL;
++	int i, held = 0, nfree = 0;
++
++	for (i = 0; i < CPTE_RA_NR; i++) {
++		struct cpte_ra_buf *b = &rn->buf[i];
++
++		if (b->willneed) {
++			held++;
++			continue;
++		}
++		if (b->filling || atomic_read_acquire(&b->readers))
++			continue;
++		if (!pick)
++			pick = b;
++		nfree++;
++	}
++	if (held >= CPTE_RA_WILLNEED_MAX || nfree <= CPTE_RA_WILLNEED_SPARE)
++		return NULL;
++	pick->willneed = true;
++	return pick;
++}
++
+ /*
+  * RA(o) for a raw or big object whose segment is in no buffer: the read-ahead's conditions in
+  * order (on, the segment FULL, in no buffer and not marked or read ahead before, this fault the
+@@ -5730,6 +5782,19 @@ static struct cpte_ra_buf *ra_fill(struct cpte_fchunk *fc, const struct cpte_dis
+ 	return b;
+ }
+ 
++/*
++ * The bounds of an object a buffer copy may take (cpte_ra_copy): a clen no object has (longer
++ * than a compressed page, or a raw object that is not a page) or an object past its segment would
++ * run the copy past the buffer's 64 KiB and past the caller's @buf (8 + PAGE_SIZE + 2).  Every
++ * word is checked here before its copy: the fault's (cpte_ra_get), a read-back group's first
++ * (cpte_ra_willneed_get) and each of its others (cpte_ra_willneed_copy).
++ */
++static bool ra_obj_fits(struct cpte_disk_loc loc)
++{
++	return loc.clen <= PAGE_SIZE + 2 && (!loc.raw || loc.clen == PAGE_SIZE) &&
++	       loc.offset + CPTE_OBJ_HDR_BYTES + loc.clen <= CPTE_STAGE_BYTES;
++}
++
+ struct cpte_ra_buf *cpte_ra_get(u32 cid, unsigned long w0, int nid, bool *filler)
+ {
+ 	struct cpte_disk_loc loc;
+@@ -5742,8 +5807,7 @@ struct cpte_ra_buf *cpte_ra_get(u32 cid, unsigned long w0, int nid, bool *filler
+ 		return NULL;
+ 	loc = cpte_disk_decode(w0);
+ 	/* What cpte_disk_read() refuses is left to it: it reports a bad word. */
+-	if (loc.clen > PAGE_SIZE + 2 || (loc.raw && loc.clen != PAGE_SIZE) ||
+-	    loc.offset + CPTE_OBJ_HDR_BYTES + loc.clen > CPTE_STAGE_BYTES)
++	if (!ra_obj_fits(loc))
+ 		return NULL;
+ 	/* The pinned entry's object keeps its chunk attached (L7), so fc stays valid. */
+ 	fc = cpte_fchunk_lookup(loc.fchunk);
+@@ -5762,12 +5826,205 @@ struct cpte_ra_buf *cpte_ra_get(u32 cid, unsigned long w0, int nid, bool *filler
+ 	return ra_fill(fc, &loc, nid, filler);
+ }
+ 
++/*
++ * The segment of the DISK object @w0 of an app whose cgroup is frozen, for the read-back
++ * (cpte_willneed) that copies many objects of it.  A published buffer that holds the segment is
++ * taken (ra_lookup); else the segment is read into a FREE buffer of node @nid's pool
++ * (ra_pick_willneed: never a recycled one, at most CPTE_RA_WILLNEED_MAX per node, and
++ * CPTE_RA_WILLNEED_SPARE left FREE) as ra_fill() reads one, without the faults' stamp pair: the
++ * read is planned, not a guess, so nothing judges it.  A segment with fewer units live than
++ * CPTE_RA_WILLNEED_MIN_OBJS objects of @w0's size is not read (a published buffer is still taken:
++ * it costs no read).  Its waste is bounded by the selection, the sparse rule and the budget
++ * instead.  The readahead knob does not apply; spill/willneed is this caller's.
++ * *@read: this call read the segment, and its put releases the buffer (cpte_ra_willneed_put).
++ *
++ * The segment's marks (ra_in_buf: 3).  A failed read of this allocation (fc->ra_bad) is not read
++ * again: the objects are left to their own reads, and a read here that fails with -EIO sets the
++ * mark, as a fault's does (ra_mark_bad), since the failure is the disk's, whoever read.  A done
++ * one (fc->ra_done) is the faults' rule, one guess per allocation, and is neither obeyed nor set
++ * here.  Obeyed, it would leave to their faults the selected objects that a fault's read ahead,
++ * its buffer since retired or recycled, did not copy, one read each instead of one for the
++ * segment.  Set, it would deny the segment's next faults their read ahead: when the app faults the
++ * segment after the read-back's copies, what is left there is what the read-back did not take (a
++ * call stopped by its budget, or another cgroup's objects in a mixed segment), and those faults
++ * pair and read it ahead once, as with no read-back.
++ *
++ * The caller holds no pin here and takes none.  The chunk is looked up under RCU, as
++ * cpte_seg_full_id() looks it up (a detach frees it after a grace period); the read holds the
++ * chunk's file (cpte_seg_read's own reference: a detach waits for it), and the segment's identity
++ * (generation, sequence) is taken before the read and checked after it, as ra_fill() and the GC's
++ * victim read do.  A copy is made later under the pin of its own entry (L2, L7), which rechecks
++ * the identity (cpte_ra_willneed_copy).  The buffer returned holds the caller's reference (and,
++ * filled here, the pool's); the caller drops its own with cpte_ra_willneed_put().
++ * ERR_PTR(-EBUSY): another reader is filling a buffer with the segment (or published one since
++ * the lookup); the caller leaves the objects to their faults, which find it.  ERR_PTR(-ENOBUFS):
++ * the pool refused a buffer (ra_pick_willneed).  ERR_PTR(-ENODATA): the segment is FULL but sparse,
++ * and not read.  NULL: the segment is not FULL, a read of this allocation failed (fc->ra_bad), or
++ * the read failed or went stale.  Those objects are left to their faults.
++ * Sleeps (the read); no lock is held across it.
++ */
++struct cpte_ra_buf *cpte_ra_willneed_get(unsigned long w0, int nid, bool *read)
++{
++	struct cpte_ra_node *rn;
++	struct cpte_disk_loc loc;
++	struct cpte_fchunk *fc;
++	struct cpte_ra_buf *b = NULL;
++	bool busy = false, sparse = false, stale;
++	int gen0, gen1, ret, in;
++	u32 seq0, seq1, live = 0, need;
++
++	*read = false;
++	if (!cpte_disk_word_ok(w0) || nid < 0 || nid >= nr_node_ids)
++		return NULL;
++	loc = cpte_disk_decode(w0);
++	if (!ra_obj_fits(loc))
++		return NULL;
++	need = CPTE_RA_WILLNEED_MIN_OBJS *
++	       DIV_ROUND_UP(CPTE_OBJ_HDR_BYTES + loc.clen, CPTE_SEG_UNIT);
++	rcu_read_lock();
++	fc = xa_load(&cpte_fchunks, loc.fchunk);
++	if (fc && !xa_is_zero(fc) && loc.segment < fc->nr_segs) {
++		b = ra_lookup(fc, &loc, &busy);
++		/* Judged before the FULL check: a FULL segment's live units only fall. */
++		sparse = seg_live(READ_ONCE(fc->segtab[loc.segment])) < need;
++	}
++	rcu_read_unlock();
++	if (b)
++		return b;
++	if (busy)
++		return ERR_PTR(-EBUSY);
++
++	rn = ra_node(nid);
++	if (!rn)
++		return NULL;
++	gen0 = cpte_seg_full_id(loc.fchunk, loc.segment, &seq0);
++	if (gen0 < 0)
++		return NULL;
++	if (sparse)
++		return ERR_PTR(-ENODATA);
++	/* The chunk's marks are read under RCU, as the lookup above: no pin keeps the chunk. */
++	rcu_read_lock();
++	fc = xa_load(&cpte_fchunks, loc.fchunk);
++	if (!fc || xa_is_zero(fc)) {
++		rcu_read_unlock();
++		return NULL;
++	}
++	spin_lock(&cpte_ra_lock);
++	in = ra_in_buf(fc, &loc, gen0, seq0);
++	if (in == 3 && !test_bit(loc.segment, fc->ra_bad))
++		in = 0;		/* fc->ra_done alone: the faults' rule, not this one's */
++	if (!in)
++		b = ra_pick_willneed(rn);
++	if (b) {
++		WRITE_ONCE(b->fchunk, loc.fchunk);
++		WRITE_ONCE(b->seg, loc.segment);
++		WRITE_ONCE(b->seq, seq0);
++		WRITE_ONCE(b->gen, gen0);
++		WRITE_ONCE(b->filling, true);
++	}
++	spin_unlock(&cpte_ra_lock);
++	rcu_read_unlock();
++	if (in == 3)
++		return NULL;
++	if (in)
++		return ERR_PTR(-EBUSY);
++	if (!b)
++		return ERR_PTR(-ENOBUFS);
++
++	ret = cpte_seg_read(loc.fchunk, loc.segment, b->pages, NULL);
++	gen1 = cpte_seg_full_id(loc.fchunk, loc.segment, &seq1);
++	stale = !ret && !cpte_seg_id_same(gen1, seq1, gen0, seq0, false);
++	rcu_read_lock();
++	fc = xa_load(&cpte_fchunks, loc.fchunk);
++	if (fc && !xa_is_zero(fc)) {
++		if (!ret && !stale)
++			live = seg_live(READ_ONCE(fc->segtab[loc.segment]));
++		/* Before the buffer is FREE, as in ra_fill(): who finds it so finds the mark. */
++		if (ret == -EIO)
++			ra_mark_bad(fc, loc.segment, gen0, seq0);
++	}
++	rcu_read_unlock();
++	if (ret || stale || !live) {
++		spin_lock(&cpte_ra_lock);
++		b->willneed = false;
++		WRITE_ONCE(b->filling, false);	/* FREE again: readers is still 0 */
++		spin_unlock(&cpte_ra_lock);
++		return NULL;
++	}
++	b->live = live;
++	/* No object is the read-back's own: ra_unused counts its buffer only if none was copied. */
++	b->fill_units = 0;
++	atomic_set(&b->served, 0);
++	WRITE_ONCE(b->used, jiffies);
++	atomic_set(&b->own, 1);
++	spin_lock(&cpte_ra_lock);
++	/* The bytes and the fields above, then the references: inc_not_zero's success sees them. */
++	atomic_set_release(&b->readers, 2);
++	WRITE_ONCE(b->filling, false);
++	spin_unlock(&cpte_ra_lock);
++	*read = true;
++	return b;
++}
++
++/*
++ * The object of entry @cid, word @w0, out of @b (cpte_ra_willneed_get() for its segment) into @buf,
++ * checked as a fault's copy is: cpte_ra_copy() checks the header on the copy, and a mismatch is
++ * ra_hdr_bad and -EIO, never a second read.  The caller pins @cid and has rechecked @w0 under the
++ * pin (L2, L7), so the segment's allocation cannot change while it copies; the identity of the
++ * buffer is checked as a fault's is (the key, then ra_stale against that allocation).
++ * -ESTALE: @b holds another allocation of the segment, or @w0 is out of an object's bounds
++ * (ra_obj_fits), and the object is left to its fault.  The copy's reference is taken under the
++ * caller's (readers > 0, so the buffer cannot be refilled); cpte_ra_copy() drops it.
++ */
++int cpte_ra_willneed_copy(struct cpte_ra_buf *b, u32 cid, unsigned long w0, u8 *buf)
++{
++	struct cpte_disk_loc loc = cpte_disk_decode(w0);
++	struct cpte_fchunk *fc;
++
++	/*
++	 * cpte_ra_willneed_get() bounded only the group's first word, and this word is another
++	 * object's.  Out of bounds it is a corrupt word: not copied (the copy would overrun
++	 * @b and @buf), reported and left to its fault, whose cpte_disk_read() reports it
++	 * (spill_read_badlen, -EIO) and latches it.
++	 */
++	if (!ra_obj_fits(loc)) {
++		pr_err_ratelimited("cpte willneed: DISK word of cid %u has off %u clen %u raw %d, not copied\n",
++				   cid, loc.offset, loc.clen, loc.raw);
++		return -ESTALE;
++	}
++	fc = cpte_fchunk_lookup(loc.fchunk);
++	if (!fc || !ra_key_is(b, &loc) || ra_stale(fc, loc.segment, b))
++		return -ESTALE;
++	atomic_inc(&b->readers);
++	return cpte_ra_copy(b, true, cid, w0, buf);
++}
++
++/*
++ * The read-back's reference to @b is dropped (ra_put).  @filled: this caller's
++ * cpte_ra_willneed_get() read the buffer.  Its read-back is done with the segment, so the buffer
++ * leaves the node's read-back count (b->willneed) and is retired: FREE once its last copier leaves,
++ * so a read-back that takes FREE buffers only does not fill the pool with its own.
++ */
++void cpte_ra_willneed_put(struct cpte_ra_buf *b, bool filled)
++{
++	if (filled) {
++		spin_lock(&cpte_ra_lock);
++		b->willneed = false;
++		spin_unlock(&cpte_ra_lock);
++		ra_retire(b);
++	}
++	ra_put(b);
++}
++
+ int cpte_ra_copy(struct cpte_ra_buf *b, bool filler, u32 cid, unsigned long w0, u8 *buf)
+ {
+ 	struct cpte_disk_loc loc = cpte_disk_decode(w0);
+ 	u32 total = CPTE_OBJ_HDR_BYTES + loc.clen;
+ 
+-	/* cpte_ra_get() bounded the object within the segment; @buf takes 8 + PAGE_SIZE + 2. */
++	/*
++	 * The caller bounded the object within the segment (ra_obj_fits: cpte_ra_get(), or
++	 * cpte_ra_willneed_copy() for each word of a read-back); @buf takes 8 + PAGE_SIZE + 2.
++	 */
+ 	memcpy(buf, b->mem + loc.offset, total);
+ 	/*
+ 	 * The check runs on the copy, and before the reference is dropped: a copy that does not
+diff --git a/mm/madvise.c b/mm/madvise.c
+index b29524a99..ec8ce359d 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -29,6 +29,7 @@
+ #include <linux/backing-dev.h>
+ #include <linux/pagewalk.h>
+ #include <linux/swap.h>
++#include <linux/cpte.h>
+ #include <linux/leafops.h>
+ #include <linux/shmem_fs.h>
+ #include <linux/mmu_notifier.h>
+@@ -284,6 +285,25 @@ static void mark_mmap_lock_dropped(struct madvise_behavior *madv_behavior)
+ 	madv_behavior->lock_dropped = true;
+ }
+ 
++#ifdef CONFIG_SWAP
++/*
++ * cpte: the disk entries an app stored since its cgroup's last freeze began are read back,
++ * synchronously, in the caller's context (cpte_willneed); it may drop the mmap lock, as a file's
++ * fadvise does below.  Its only callers are madvise_willneed()'s CONFIG_SWAP branches.
++ */
++static long madvise_cpte_willneed(struct madvise_behavior *madv_behavior)
++{
++	bool dropped;
++	long ret;
++
++	ret = cpte_willneed(madv_behavior->mm, madv_behavior->vma, madv_behavior->range.start,
++			    madv_behavior->range.end, &dropped);
++	if (dropped)
++		mark_mmap_lock_dropped(madv_behavior);
++	return ret;
++}
++#endif		/* CONFIG_SWAP */
++
+ /*
+  * Schedule all required I/O operations.  Do not wait for completion.
+  */
+@@ -302,12 +322,12 @@ static long madvise_willneed(struct madvise_behavior *madv_behavior)
+ 		lru_add_drain(); /* Push any new pages onto the LRU now */
+ 	}
+ 	if (!file)
+-		return 0;
++		return madvise_cpte_willneed(madv_behavior);
+ 
+ 	if (shmem_mapping(file->f_mapping)) {
+ 		shmem_swapin_range(vma, start, end, file->f_mapping);
+ 		lru_add_drain(); /* Push any new pages onto the LRU now */
+-		return 0;
++		return madvise_cpte_willneed(madv_behavior);
+ 	}
+ #else
+ 	if (!file)
+diff --git a/mm/shmem.c b/mm/shmem.c
+index fcc2381e2..00bd4836f 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -3006,6 +3006,73 @@ static int shmem_cpte_swapin(struct inode *inode, pgoff_t index, softleaf_t valu
+ 	return 0;
+ }
+ 
++/*
++ * The read-back on MADV_WILLNEED (cpte_willneed): the DISK entry @value at @index, selected with
++ * word @w0, copied out of @b (its segment's buffer) into a new page-cache folio, as
++ * shmem_cpte_swapin() loads it, but as advice: a busy pin is not waited for, nothing reclaims (the
++ * mapping's mask without __GFP_RECLAIM, as CPTE_WILLNEED_GFP), and the folio gets no refault step
++ * (not active, not workingset) and no promotion note.  A copy that does not match is latched under
++ * the pin, as a load latches a failed read (cpte_willneed_fill: -EBADMSG), and the entry's next
++ * load reads it again from disk.  The slot's COUNT is dropped once the folio replaced the value
++ * (cpte_shmem_consume), then the pin (L1, L2), as the load does.
++ * 0, -EEXIST (the slot changed, or the entry is no longer DISK), -ESTALE (LOCK held, a new word,
++ * @b holds another allocation, or a word out of bounds), -ENOMEM, -EBADMSG (a copy that did not
++ * match: reported and latched), -EIO (a decode error, or a slot without its entry: reported).
++ */
++int shmem_cpte_prefetch(struct inode *inode, pgoff_t index, softleaf_t value, unsigned long w0,
++			struct mm_struct *mm, struct cpte_ra_buf *b)
++{
++	struct address_space *mapping = inode->i_mapping;
++	/* The mapping's own mask (its zones), without reclaim, as CPTE_WILLNEED_GFP. */
++	gfp_t gfp = (mapping_gfp_mask(mapping) & ~__GFP_RECLAIM) | __GFP_NOWARN | __GFP_NOMEMALLOC;
++	unsigned long shadow;
++	struct folio *folio;
++	int error;
++
++	error = cpte_shmem_pin(mapping, index, value, &shadow);
++	if (error)
++		return error == -EAGAIN ? -ESTALE : error;
++	error = cpte_willneed_recheck(cpte_to_cid(value), w0);
++	if (error)
++		goto unpin;
++	error = -ENOMEM;
++	folio = shmem_alloc_folio(gfp, 0, SHMEM_I(inode), index);
++	if (!folio)
++		goto unpin;
++	error = cpte_willneed_fill(folio, cpte_to_cid(value), w0, b);
++	if (error) {
++		folio_put(folio);
++		goto unpin;
++	}
++	__folio_set_locked(folio);
++	__folio_set_swapbacked(folio);
++	folio_mark_uptodate(folio);
++	error = -ENOMEM;
++	if (cpte_shmem_charge(folio, value, mm, gfp))
++		goto put;
++	error = shmem_add_to_page_cache(folio, mapping, index, swp_to_radix_entry(value), gfp);
++	if (error) {
++		mem_cgroup_uncharge(folio);
++		if (error != -EEXIST)
++			error = -ENOMEM;
++		goto put;
++	}
++	folio_add_lru(folio);
++	shmem_recalc_inode(inode, 0, -1);
++	cpte_shmem_consume(value);
++	cpte_shmem_unpin(value);
++	folio_mark_dirty(folio);
++	folio_unlock(folio);
++	folio_put(folio);
++	return 0;
++put:
++	folio_unlock(folio);
++	folio_put(folio);
++unpin:
++	cpte_shmem_unpin(value);
++	return error;
++}
++
+ #endif /* CONFIG_CPTE */
+ 
+ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
+-- 
+2.98.0
+

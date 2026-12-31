@@ -1,0 +1,36 @@
+HOST=benchhost
+PUBBENCH-REMOTE run=pb-smoke-b0-a4-20261224-000656-smoke arm=4 case=smoke block=0 seed=20261223 timeout=7200 host=benchhost 2026-12-24T00:08:00Z
+PUBBENCH-SHA bzImage 9d99f8e19314844d4c048345545a180d36ef9e8f7f98ec1b60f03ad408545696
+PUBBENCH-SHA cpte-provisioner edef7f11b5d45da6e3f8b569eba3475f70c836e81ffd82d24c92da416f2012c8
+PUBBENCH-SHA template eb6cde24ec2ab2d044f5f1ede71756c49c580203f28db202a6c33aa65f0ecfcb
+PUBBENCH-VER host_kernel LINUX-HOST
+PUBBENCH-VER host_thp madvise
+PUBBENCH-VER host_thp_defrag madvise
+PUBBENCH-VER host_io_sched bfq
+PUBBENCH-VER harness_sha 0123456789abcdef0123456789abcdef01234567
+PUBBENCH-CMDLINE cpte=on zswap.enabled=0 pub_arm=4 pub_case=smoke pub_seed=20261223 pub_block=0 pub_mem=512 pub_appmb=64 pub_phases=1,5
+PUBBENCH-HOST MemAvailable_kB 15096624 load1 1.88
+PUBBENCH-JOB group 51
+PUBBENCH-HOSTCPU t_ns=1534626409944317 cpu=256344,427747889,22900236,1960162532,39519311,0,7450125,0 qemu=none hz=100
+PUBBENCH-HOSTCPU t_ns=1534636582121437 cpu=256345,427747928,22900479,1960177057,39519912,0,7450134,0 qemu=99 hz=100
+PUBBENCH-HOSTCPU t_ns=1534646770451718 cpu=256345,427747930,22900814,1960191949,39520025,0,7450135,0 qemu=1118 hz=100
+PUBBENCH-HOSTCPU t_ns=1534657008436626 cpu=256345,427747933,22901090,1960207125,39520137,0,7450135,0 qemu=2141 hz=100
+PUBBENCH-HOSTCPU t_ns=1534667632168232 cpu=256347,427748117,22901412,1960222595,39520276,0,7450139,0 qemu=2996 hz=100
+PUBBENCH-HOSTCPU t_ns=1534677652304210 cpu=256347,427748670,22901592,1960236665,39521345,0,7450145,0 qemu=3826 hz=100
+PUBBENCH-HOSTCPU t_ns=1534687672147568 cpu=256348,427749049,22901945,1960250439,39522823,0,7450154,0 qemu=4510 hz=100
+PUBBENCH-HOSTCPU t_ns=1534697692678866 cpu=256348,427749260,22902126,1960264352,39524459,0,7450160,0 qemu=4937 hz=100
+PUBBENCH-HOSTCPU t_ns=1534707761322686 cpu=256350,427749536,22902365,1960278299,39525936,0,7450164,0 qemu=5526 hz=100
+PUBBENCH-HOSTCPU t_ns=1534717794031393 cpu=256350,427749728,22902511,1960292254,39527551,0,7450170,0 qemu=5944 hz=100
+PUBBENCH-HOSTCPU t_ns=1534727813335019 cpu=256350,427749799,22902555,1960306320,39529330,0,7450172,0 qemu=6104 hz=100
+PUBBENCH-HOSTCPU t_ns=1534737832749271 cpu=256351,427749904,22902670,1960320284,39531029,0,7450176,0 qemu=6416 hz=100
+PUBBENCH-HOSTCPU t_ns=1534744849743121 cpu=256352,427750291,22902899,1960330181,39531862,0,7450190,0 qemu=none hz=100
+runsh: run.sh: run dir /bench-root/scratch/pubbench-scratch-pb-smoke-b0-a4-20261224-000656-smoke/run.ALBQrIxj (pid 51 in this PID namespace)
+runsh: mkinitramfs: wrote /bench-root/scratch/pubbench-scratch-pb-smoke-b0-a4-20261224-000656-smoke/run.ALBQrIxj/initramfs.cpio (5089792 bytes)
+runsh: run.sh: booting pubbench-old (mem=512 cpus=2, log=/bench-root/out/pubbench-pb-smoke-b0-a4-20261224-000656-smoke-20261223-161200-sjBEZ2fS.log)
+runsh: PUBBENCH-VER qemu QEMU emulator version 10.2.2 (qemu-10.2.2-1.fc44)
+runsh: PUBBENCH-VER gcc gcc (GCC) 16.2.1 20261029 (Red Hat 16.2.1-3)
+runsh: PUBBENCH-VER busybox BusyBox v1.38.0 (2026-11-18 00:00:00 UTC) multi-call binary.
+runsh: PUBBENCH-SHA initramfs b1b04c718e13ad0657481d5074066cccc95a3e39e0b5d4246e435c2fbce71352
+runsh: PUBBENCH-QEMU qemu-system-x86_64 -enable-kvm -cpu host -machine mem-merge=off -m 512 -mem-prealloc -smp 2 -nographic -no-reboot -drive file=/bench-root/scratch/pubbench-scratch-pb-smoke-b0-a4-20261224-000656-smoke/run.ALBQrIxj/spill.img,format=raw,if=virtio,cache=none,aio=threads,discard=unmap -kernel /bench-root/build/pubbench-old/arch/x86/boot/bzImage -initrd /bench-root/scratch/pubbench-scratch-pb-smoke-b0-a4-20261224-000656-smoke/run.ALBQrIxj/initramfs.cpio -append console=ttyS0 panic=-1 oops=panic cpte=on zswap.enabled=0 pub_arm=4 pub_case=smoke pub_seed=20261223 pub_block=0 pub_mem=512 pub_appmb=64 pub_phases=1,5 -pidfile /bench-root/out/pubbench-pb-smoke-b0-a4-20261224-000656-smoke-qemu.pid
+runsh: PUBBENCH-QEMU-RC 124
+PUBBENCH-JOB ended after 7200 s (box-time only)

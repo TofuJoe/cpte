@@ -1,0 +1,122 @@
+From f332cf0e64627a8c4342adc0c1c26bb0de39611a Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:55:49 +0000
+Subject: [PATCH 26/29] mm/cpte: do not queue promotion for an object that
+ cannot move
+
+Two DISK refaults on one FULL segment within the promotion window queue
+the segment for promotion: the node worker reads the whole 64 KiB
+segment and moves its live compressed objects back to the RAM tier.
+promote_one() refuses a raw object (a whole page, which zsmalloc cannot
+hold) and a compressed object over 3/4 page (every RAM reader refuses
+it).  A segment of incompressible pages therefore bought a 64 KiB read
+per pair of refaults, and the walk moved nothing.
+
+Put the rule in one helper, promote_can_move().  promote_one() uses it
+for its two refusals (same order, same two counters), and
+cpte_promote_note() checks it before it reads or writes the segment's
+stamp, so a refault of an object that cannot move neither starts nor
+completes a pair.  debugfs cpte/stats counts those refaults in
+promote_note_skip.  Raw refaults no longer pull their small neighbours
+in; two small refaults of a segment still do.
+
+Measured in a QEMU/KVM guest with KASAN and lockdep, with the debugfs
+cpte/stats counters, on the development tree this patch was taken from:
+before it on an earlier development kernel, with it on a later one.  256
+refaults of incompressible pages stored on disk, at most 15 to a segment:
+before this patch promote_trigger +119 and promote_walked +1695 with
+promote_moved +0; with it promote_trigger +0 and promote_note_skip +256.
+16 refaults of compressible pages in 8 segments still promote:
+promote_trigger +8 and promote_moved +346.
+
+The helper reads only the faulting task's decoded word and the counter
+is one atomic, so no lock rule changes.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ mm/cpte_spill.c | 44 +++++++++++++++++++++++++++++++-------------
+ 1 file changed, 31 insertions(+), 13 deletions(-)
+
+diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
+index 951323442..fb642735c 100644
+--- a/mm/cpte_spill.c
++++ b/mm/cpte_spill.c
+@@ -1303,6 +1303,19 @@ bool cpte_disk_loc_same(const struct cpte_disk_loc *a, const struct cpte_disk_lo
+ static atomic_long_t cpte_promote_trigger = ATOMIC_LONG_INIT(0);
+ static atomic_long_t cpte_promote_queue_full = ATOMIC_LONG_INIT(0);
+ static atomic_long_t cpte_promote_popped = ATOMIC_LONG_INIT(0);
++/* Faults the trigger ignored because promote_one() would refuse their object. */
++static atomic_long_t cpte_promote_note_skip = ATOMIC_LONG_INIT(0);
++
++/*
++ * Whether the promotion can move an object at all: not a raw one (a whole page, which zsmalloc
++ * cannot hold), and not one over 3/4 page (every RAM reader refuses it).  promote_one() refuses
++ * by this rule and cpte_promote_note() triggers by it, so a fault on an object that cannot move
++ * never starts a segment read.
++ */
++static bool promote_can_move(bool raw, u32 clen)
++{
++	return !raw && clen <= CPTE_RAM_DLEN_MAX + 2;
++}
+ 
+ /*
+  * The stamp of now: jiffies + 1, so that 0 stays "no stamp".  The one value that would
+@@ -1325,6 +1338,15 @@ void cpte_promote_note(unsigned long w0, int nid, u64 memcg_id)
+ 
+ 	if (nid < 0 || nid >= MAX_NUMNODES)
+ 		return;
++	/*
++	 * A fault on an object promote_one() refuses must not buy a 64 KiB segment read: it
++	 * neither stamps nor completes a pair.  @loc is this fault's decoded word, so no lock
++	 * rule is involved.
++	 */
++	if (!promote_can_move(loc.raw, loc.clen)) {
++		atomic_long_inc(&cpte_promote_note_skip);
++		return;
++	}
+ 	n = READ_ONCE(cpte_stage_tab[nid]);
+ 	if (!fc || !n || !fc->promote_stamp || loc.segment >= fc->nr_segs)
+ 		return;
+@@ -1445,19 +1467,14 @@ static bool promote_one(u32 cid, u32 off, u32 clen, bool raw, const u8 *payload,
+ 	int gen;
+ 
+ 	promote_count(PS_WALKED);
+-	/* A raw object is a whole page: zsmalloc cannot hold PAGE_SIZE + 2 bytes. */
+-	if (raw) {
+-		promote_count(PS_SKIP_RAW);
+-		return true;
+-	}
+ 	/*
+-	 * A compressed object over 3/4 page is on disk (the store sends it there), and
+-	 * every RAM reader refuses it (dlen > CPTE_RAM_DLEN_MAX), so it must stay on disk.  The
+-	 * check precedes the state checks, as the raw check does: the walk counts every such
+-	 * object.
++	 * A raw object is a whole page: zsmalloc cannot hold PAGE_SIZE + 2 bytes.  A
++	 * compressed object over 3/4 page is on disk (the store sends it there), and every RAM
++	 * reader refuses it (dlen > CPTE_RAM_DLEN_MAX), so it must stay on disk.  The checks
++	 * precede the state checks: the walk counts every such object.
+ 	 */
+-	if (clen > CPTE_RAM_DLEN_MAX + 2) {
+-		promote_count(PS_SKIP_BIG);
++	if (!promote_can_move(raw, clen)) {
++		promote_count(raw ? PS_SKIP_RAW : PS_SKIP_BIG);
+ 		return true;
+ 	}
+ 
+@@ -1696,10 +1713,11 @@ void cpte_promote_stats_show(struct seq_file *m)
+ 	long moved, skip = 0, abandon, dead, walked;
+ 	int i;
+ 
+-	seq_printf(m, "promote_trigger %ld\npromote_queue_full %ld\npromote_popped %ld\n",
++	seq_printf(m, "promote_trigger %ld\npromote_queue_full %ld\npromote_popped %ld\npromote_note_skip %ld\n",
+ 		   atomic_long_read(&cpte_promote_trigger),
+ 		   atomic_long_read(&cpte_promote_queue_full),
+-		   atomic_long_read(&cpte_promote_popped));
++		   atomic_long_read(&cpte_promote_popped),
++		   atomic_long_read(&cpte_promote_note_skip));
+ 	for (i = 0; i < PS_NR; i++)
+ 		seq_printf(m, "%s %ld\n", cpte_promote_stat_name[i],
+ 			   atomic_long_read(&cpte_promote_stat[i]));
+-- 
+2.98.0
+

@@ -1,0 +1,90 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# cpte-enable: the install's boot check.  It runs at every
+# start of its unit (cpte-enable.service has RemainAfterExit=no), so a later `systemctl start cpte-enable` checks again.
+# cpte=off can never be enabled later (cpte_store_init skips the store path), so the install boots cpte=on.
+#
+# State at the start: E = /sys/kernel/mm/cpte/enabled, L = /sys/kernel/mm/cpte/drain_left.
+#   E=1: the check (a) below.  Pass: exit 0, nothing written.  Refuse: the drain, then exit 1.
+#   E=0, L=0: cpte is off (cpte=off boot or an earlier refusal) and nothing is stored: nothing written, exit 1.
+#   E=0, L>0: an earlier drain did not finish while cpte was already off (a failed drain restores the store mode
+#     that was in force before the write of 0: from off it stays off with pages still stored).  The drain
+#     is run again, exit 1.
+# A drain that cannot finish (the write of 0 keeps failing, or drain_left does not reach 0): FAILED, exit 2,
+# with the values read at that moment.  Nothing else is retried.  No override flag.
+set -u
+
+ENABLED=/sys/kernel/mm/cpte/enabled
+DRAIN_LEFT=/sys/kernel/mm/cpte/drain_left
+
+# say PRIORITY TEXT: to stderr and to the kernel log.
+say() { echo "cpte-enable: $2" >&2; printf '<%s>cpte-enable: %s\n' "$1" "$2" > /dev/kmsg 2>/dev/null; }
+
+# failed ERRTEXT: the FAILED line, with the state read now.  Exit 2.
+failed() {
+	e=$(cat "$ENABLED" 2>/dev/null); l=$(cat "$DRAIN_LEFT" 2>/dev/null)
+	msg="FAILED to drain cpte: ${1:-write of 0 failed}; enabled $e, drain_left $l"
+	if [ "$e" = 0 ]; then
+		msg="$msg; stores are off; the $l stored pages stay readable"
+	elif [ "$e" = 1 ]; then
+		msg="$msg; cpte is still on (the failed drain restored stores); the $l undrained pages stay stored and readable"
+	fi
+	say 3 "$msg"
+	exit 2
+}
+
+# drain MSG: writes 0 (the drain; a write of 0 always runs cpte_drain again, so a second one resumes) and waits
+# until enabled and drain_left both read 0.  Success: say MSG, exit 1.  Otherwise failed(), exit 2.
+# A failed write is retried: EBUSY clears (another write to enabled, such as a drain in progress, or to the debugfs
+# store_mode holds cpte_enable_lock; the provisioner never takes it).  dd prints the errno text.
+drain() {
+	n=0
+	while :; do
+		err=$(printf '0\n' | dd of="$ENABLED" 2>&1 >/dev/null); rc=$?
+		[ "$rc" -eq 0 ] && break
+		n=$((n + 1))
+		[ "$n" -ge 10 ] && failed "$(printf '%s\n' "$err" | sed -n 's/.*error writing .*: //p' | head -1)"
+		sleep 1
+	done
+	i=0
+	while [ "$(cat "$ENABLED")" != 0 ] || [ "$(cat "$DRAIN_LEFT")" != 0 ]; do
+		i=$((i + 1))
+		[ "$i" -gt 60 ] && failed "drain did not finish"
+		sleep 1
+	done
+	say 3 "$1"
+	exit 1
+}
+
+# refuse REASON: a refusal of an enabled cpte: the drain, then REFUSED.
+refuse() { drain "REFUSED: $1; cpte turned off"; }
+
+# off_state: E reads 0 at the start.  L=0 is nothing to check; L>0 is an unfinished drain, finished now.
+off_state() {
+	left=$(cat "$DRAIN_LEFT" 2>/dev/null)
+	if [ "$left" = 0 ]; then
+		say 3 "cpte is off (cpte=off boot or an earlier refusal); nothing to check"
+		exit 1
+	fi
+	drain "REFUSED: cpte is off with $left pages still stored; drain finished"
+}
+
+# (c) the knob, and its reading: 1 is cpte on (cpte=on), 0 is cpte off.
+[ -e "$ENABLED" ] || { say 3 "REFUSED: no cpte sysfs knob ($ENABLED); nothing to turn off"; exit 1; }
+on=$(cat "$ENABLED" 2>/dev/null)
+case "$on" in
+	1) ;;
+	0) off_state ;;
+	*) refuse "cannot read $ENABLED (reads '$on')" ;;
+esac
+
+# (a) four hex digits after 0x, the last one odd: bit 0x0001 is set.
+lru=$(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null) || lru=unreadable
+case "$lru" in
+	0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][13579bBdDfF]) ;;
+	*) refuse "lru_gen is off ($lru)" ;;
+esac
+
+echo "cpte-enable: enabled"
+printf '<6>cpte-enable: enabled\n' > /dev/kmsg 2>/dev/null
+exit 0

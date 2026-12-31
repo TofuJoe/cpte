@@ -1,0 +1,1597 @@
+From 405221a3a1ecd2ff11dcca399d98c0bace8642d3 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:30 +0000
+Subject: [PATCH 21/29] mm/cpte: wait for the disk tier to grow, and hold kills
+ while it does
+
+A grow takes time: the provisioner has to create and attach a file.
+Without a wait, a burst that runs the disk tier short of free segments
+fails its stores, reclaim makes no progress, and the OOM killer kills a
+task a few seconds before the new chunk would have made room.  Let the
+work that would fail wait for the attach instead, within a bounded
+window.
+
+The window belongs to one grow.  It opens at the grow's brink, the first
+moment some party would be held for it, and lasts grow_wait_ms (30
+seconds by default, in debugfs); a read that only classes a kill or
+reports state does not open it.  A grow can hold anything only while it
+can actually come: a grow is coming, the provisioner is registered and
+has reported its room, no swap device has free space, stores are on, and
+the wait has not been switched off (grow_wait_off in debugfs).  The disk
+state added earlier in this series (GROWING while all of this holds, the
+tier refuses stores for want of segments, and the window is open) is the
+one predicate every party reads.  The state reads AT_LIMIT, which
+holds nothing, when the tier refuses stores but no grow can come: the
+ceiling leaves no room for another chunk, the provisioner is gone, or
+the wait is switched off.
+
+While the state is GROWING:
+
+- out_of_memory() holds a page allocator request instead of killing,
+  after the dying-task step, so a dying task still gets its victim's
+  exit.  The held allocation sleeps one jiffy outside oom_lock and
+  retries.  Each allocation's hold is bounded by its own budget, the
+  window plus 10 seconds from its first held pass, kept across the slow
+  path's restarts, and by the force clock, which ends the window plus
+  10 seconds after the first force since the last attach.
+- A held request that may hold what a filesystem commit waits for
+  (!__GFP_FS, or a journal handle open, and not __GFP_NOFAIL) gets one
+  attempt per held pass at the min reserve, without direct reclaim, so
+  nothing sleeps under oom_lock.
+- The provisioner's registered thread may use the memory reserves for
+  orders up to PAGE_ALLOC_COSTLY_ORDER, outside interrupt context, while
+  the disk state is CATCHUP or GROWING and the force clock has not run
+  out, up to 1386 pages per grow.  A __GFP_NOMEMALLOC request that this
+  grant would serve fails fast after its first failed reclaim pass,
+  without a kill, so that its caller's fallback reaches the reserve
+  test.  __gfp_pfmemalloc_flags() becomes a wrapper of the new
+  __gfp_reserve_flags(), which takes the order and reports the grant.
+- Every OOM kill is counted once by its class against the pending
+  grow: a kill at a wait site that a grow should have held, one whose
+  killer could not wait (by reason: NOFS, freezing, no swap room for its
+  memcg, the provisioner, a kill from no wait site, reclaim's own
+  charge, a dying task), one after the grow's window ran out, the
+  provisioner's own, or none.  The counts are in debugfs.
+  mem_cgroup_out_of_memory() and mem_cgroup_oom() pass the kill site
+  and whether the window or the force clock ran out through new
+  oom_control fields; the memcg charge that sets it comes in the next
+  patch.
+
+The window and the waits are documented in
+Documentation/admin-guide/mm/cpte.rst ("Disk tier": "Waiting for a
+grow"), added later in this series.
+
+With CONFIG_CPTE=n, every new branch reads a stub that returns false
+or "no grant", so the allocator, the OOM killer and the memcg charge
+behave as before.  mem_cgroup_out_of_memory() and mem_cgroup_oom() take
+the kill's site and an expired flag, which only a CONFIG_CPTE build
+stores in the oom_control.  try_charge_memcg() sets a new memsw_over
+flag here that only the next patch reads.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ include/linux/cpte.h |  65 ++++
+ include/linux/oom.h  |  39 +++
+ mm/cpte_file.c       | 730 +++++++++++++++++++++++++++++++++++++++++++
+ mm/cpte_internal.h   |  96 ++++++
+ mm/cpte_spill.c      |  34 ++
+ mm/internal.h        |  14 +
+ mm/memcontrol.c      |  32 +-
+ mm/oom_kill.c        |  22 ++
+ mm/page_alloc.c      | 141 ++++++++-
+ 9 files changed, 1163 insertions(+), 10 deletions(-)
+
+diff --git a/include/linux/cpte.h b/include/linux/cpte.h
+index d500e3ee0..e4ade789e 100644
+--- a/include/linux/cpte.h
++++ b/include/linux/cpte.h
+@@ -120,10 +120,75 @@ static inline unsigned long cpte_avail_pages(unsigned long nr_anon_lru)
+ 	return 0;
+ }
+ #endif
++struct oom_control;
++
++/*
++ * GR: the provisioner's grow reserve, decided by cpte_gr() for the
++ * allocator's reserve test (__gfp_reserve_flags, mm/page_alloc.c).  GRANT: the request may use
++ * the reserves (ALLOC_NO_WATERMARKS).  CAP: it would be granted, but this grow's grant is spent;
++ * it takes the allocator's own path.  NONE: GR does not apply.
++ */
++enum cpte_gr {
++	CPTE_GR_NONE,
++	CPTE_GR_GRANT,
++	CPTE_GR_CAP,
++};
+ 
+ #if IS_ENABLED(CONFIG_CPTE_FILE)
++bool cpte_oom_grow_hold(struct oom_control *oc);
++void cpte_oom_hr_note(bool ok);
+ bool cpte_grow_is_prov(void);
++bool cpte_gr_is_task(void);
++void cpte_grow_count_kill(const struct oom_control *oc);
++enum cpte_gr cpte_gr(bool count, unsigned int order);
++bool cpte_gr_nomem(void);
++void cpte_gr_charge(unsigned int order);
++void cpte_gr_oom(void);
+ #else
++/* No file tier, no grow: the kill goes on as without cpte. */
++static inline bool cpte_oom_grow_hold(struct oom_control *oc)
++{
++	return false;
++}
++
++/* Never reached: no hold, so oc->cpte_hr stays false. */
++static inline void cpte_oom_hr_note(bool ok)
++{
++}
++
++static inline void cpte_grow_count_kill(const struct oom_control *oc)
++{
++}
++
++static inline bool cpte_grow_is_prov(void)
++{
++	return false;
++}
++
++static inline bool cpte_gr_is_task(void)
++{
++	return false;
++}
++
++/* No file tier, no provisioner: the reserve test answers as without cpte. */
++static inline enum cpte_gr cpte_gr(bool count, unsigned int order)
++{
++	return CPTE_GR_NONE;
++}
++
++/* Never reached: cpte_gr() answers NONE, so the NOMEMALLOC exit is the allocator's own path. */
++static inline bool cpte_gr_nomem(void)
++{
++	return false;
++}
++
++static inline void cpte_gr_charge(unsigned int order)
++{
++}
++
++static inline void cpte_gr_oom(void)
++{
++}
+ #endif
+ 
+ #endif /* _LINUX_CPTE_H */
+diff --git a/include/linux/oom.h b/include/linux/oom.h
+index 00da05d22..e75234408 100644
+--- a/include/linux/oom.h
++++ b/include/linux/oom.h
+@@ -21,6 +21,20 @@ enum oom_constraint {
+ 	CONSTRAINT_MEMCG,
+ };
+ 
++/*
++ * cpte: the kill point an OOM kill came from, for the
++ * class a pending grow gives the kill (cpte_grow_count_kill).  Only the two sites where a task may
++ * have waited for the grow set it: __alloc_pages_may_oom (ALLOC) and mem_cgroup_oom from a charge
++ * (CHARGE).  Every other caller leaves it zero, NONE: sysrq-f, a memory.max write, the MGLRU
++ * min_ttl kill have no wait in front of them.  Defined in every build: mem_cgroup_out_of_memory
++ * takes it as an argument.
++ */
++enum cpte_oom_site {
++	CPTE_OOM_SITE_NONE,
++	CPTE_OOM_SITE_ALLOC,
++	CPTE_OOM_SITE_CHARGE,
++};
++
+ /*
+  * Details of the page allocation that triggered the oom killer that are used to
+  * determine what should be killed.
+@@ -51,6 +65,31 @@ struct oom_control {
+ 
+ 	/* Used to print the constraint info. */
+ 	enum oom_constraint constraint;
++
++#ifdef CONFIG_CPTE
++	/* cpte: the kill point, for the kill's class against a pending grow. */
++	enum cpte_oom_site cpte_site;
++	/*
++	 * cpte: the killer's grow budget or the force clock had run out (the grow hold,
++	 * cpte_oom_grow_hold), so its kill is the late kill of its own allocation, classed expired
++	 * (cpte_grow_count_kill).  The force clock is started by the first force since an attach
++	 * and ends T_grow + 10 s later (cpte_force_clock() in mm/cpte_file.c).
++	 */
++	bool cpte_budget_out;
++	/*
++	 * cpte: the allocation's grow budget, the slowpath's deadline, set by
++	 * __alloc_pages_may_oom only; NULL at every other site, where the grow hold is off.
++	 */
++	unsigned long *cpte_budget;
++	/* cpte: the grow hold held this pass (no kill; the caller sleeps a jiffy). */
++	bool cpte_grow_held;
++	/*
++	 * cpte: the grow hold held a request that may hold what frees memory
++	 * (!__GFP_FS or current->journal_info, never __GFP_NOFAIL), so __alloc_pages_may_oom
++	 * makes one min-reserve attempt for it this pass (cpte_hr_eligible).
++	 */
++	bool cpte_hr;
++#endif
+ };
+ 
+ extern struct mutex oom_lock;
+diff --git a/mm/cpte_file.c b/mm/cpte_file.c
+index 19cf9ff92..661e39a35 100644
+--- a/mm/cpte_file.c
++++ b/mm/cpte_file.c
+@@ -366,6 +366,22 @@ static bool cpte_grow_brink_get(u64 key, unsigned long *brink)
+ 	return set;
+ }
+ 
++/*
++ * A party at the brink of grow @key at @now: the first one sets the pair (latch and brink), every
++ * later one leaves it.  The current key is read again under the lock: a stale @key (an attach or
++ * a new grow since the caller read it) sets nothing, so it cannot undo a newer grow's pair.
++ */
++static void cpte_grow_brink_mark(u64 key, unsigned long now)
++{
++	spin_lock(&cpte_grow_brink_lock);
++	if (cpte_grow_brink_key != key && key == cpte_grow_latch_key()) {
++		cpte_grow_brink_key = key;
++		cpte_grow_brink = now;
++		strscpy(cpte_grow_brink_comm, current->comm);
++	}
++	spin_unlock(&cpte_grow_brink_lock);
++}
++
+ /*
+  * The comm of the current grow's first party into @buf ("-" when its brink is not set), with
+  * blanks made '_' so the stats line stays "key value" pairs.
+@@ -406,6 +422,11 @@ static unsigned long cpte_grow_left_key(u64 key, unsigned long now, bool *latche
+ 	return cpte_grow_left_at(now, set, brink, t);
+ }
+ 
++static unsigned long cpte_grow_left(void)
++{
++	return cpte_grow_left_key(cpte_grow_latch_key(), jiffies, NULL);
++}
++
+ /*
+  * The age of the current grow's brink and of its start, in ms, -1 when no grow is coming
+  * (and the brink's when no party has reached it yet).  Kernel jiffies, so the tests judge the
+@@ -552,6 +573,139 @@ enum cpte_ds cpte_disk_state(int nid, struct cpte_ds_in *in)
+ 	return cpte_ds_of(in);
+ }
+ 
++/*
++ * The one predicate for "a grow is pending and may hold the kill off on
++ * @nid": cpte_grow_base(), the deadline has not passed, and the cause on @nid is FLOOR or NOCHUNK
++ * (what a grow lifts: a routine grow with room does not hold a kill) or was so earlier in this
++ * grow (the latch above).  The kill's class (cpte_grow_count_kill) uses it.  Without the cause
++ * test, every routine grow (the tick asks for one at free_segs below a chunk) would give the
++ * provisioner the kill's deferral with nobody at the brink.  The latch does not reopen that: it
++ * is set only by a FLOOR or NOCHUNK reading, and an attach ends it.
++ *
++ * The key is read before the cause: an attach between the two leaves a key that is stale at
++ * once, so a FLOOR seen before an attach never latches the grow after it.
++ *
++ * The deadline is the grow's brink + T_grow, and a true answer
++ * is a party at the brink: the first one for the key sets the brink (cpte_grow_brink_mark).  The
++ * window is read with the key and jiffies the latch uses, so the deadline test and the latch see
++ * the same grow.  Before the brink the window is all of T_grow, and only a FLOOR or NOCHUNK
++ * reading (which sets the brink) can answer true, so every hold and wait still ends by brink +
++ * T_grow (or at an attach, a cleared want, a gone provisioner).
++ *
++ * The cause is the capacity cause (cpte_spill_cap_cause).
++ *
++ *   holds_kill = base && left > 0 &&
++ *                (cap in {FLOOR, NOCHUNK} (sets the brink) || latched)
++ *
++ * @mark is true only for a party at the
++ * brink: the grow hold's held
++ * pass (cpte_oom_grow_hold) and the marking
++ * debugfs read.  A non-party (the kill's class, the provisioner's probe, the plain debugfs read)
++ * passes false: the same answer, the latch read but never set (cpte_grow_left_key, with the
++ * window's key), so it cannot start the window.  Otherwise a kill nobody held (a swap-room-0
++ * memcg's) would set the brink, and the grow's first real waiter would get only what was left of
++ * T_grow.
++ *
++ * The predicate is the disk state's, from one evaluation:
++ *
++ *   holds_kill = base && cpte_disk_state() == GROWING
++ *
++ * GROWING is FLOOR or NOCHUNK with a grow that can come (can_grow) inside its window, or OK
++ * with the room under the pace mark on a latched grow inside its window.  A latch does not
++ * hold at any room and at any ceiling: an OK cause holds only under P, and a ceiling that
++ * cannot take a chunk (AT_LIMIT) or an unknown room (NONE) holds nothing.  EXPIRED (the window
++ * spent) holds nothing, as the window test did.  The brink is marked as before: by a party
++ * (@mark) whose read saw FLOOR or NOCHUNK, never by an OK read.
++ */
++static bool cpte_grow_holds_kill_in(int nid, bool mark, struct cpte_ds_in *in, enum cpte_ds *st)
++{
++	bool provcause = false;
++	bool holds;
++
++	*st = cpte_disk_state(nid, in);
++	holds = cpte_ds_holds(in, *st, provcause);
++	if (holds && mark &&
++	    (provcause || in->cap == CPTE_NOROOM_FLOOR || in->cap == CPTE_NOROOM_NOCHUNK))
++		cpte_grow_brink_mark(in->key, in->now);
++	return holds;
++}
++
++static bool cpte_grow_holds_kill(int nid, bool mark)
++{
++	struct cpte_ds_in in;
++	enum cpte_ds st;
++
++	return cpte_grow_holds_kill_in(nid, mark, &in, &st);
++}
++
++/*
++ * Is current a kernel thread for the grow's
++ * rules?  PF_KTHREAD: kthreadd, every kworker, every kthread.  Not PF_USER_WORKER (io-wq, vhost):
++ * those belong to a killable process and wait as its tasks do.  The kill point has no
++ * kernel-thread switch (the grow hold holds every task alike); the contexts and the
++ * kill's class still name kernel threads (cpte_grow_ctx).
++ */
++static bool cpte_grow_ktask(void)
++{
++	return current->flags & PF_KTHREAD;
++}
++
++/*
++ * Does @memcg's chain have swap room 0, so that no page its reclaim
++ * could store is accepted whatever a grow brings?
++ * NULL (the global site) is never tested.
++ */
++static bool cpte_grow_nostore(struct mem_cgroup *memcg)
++{
++	return memcg && !READ_ONCE(cpte_grow_wait_nostore_off) &&
++	       mem_cgroup_cpte_swap_room(memcg) == 0;
++}
++
++/*
++ * The class of the killer's context at an OOM
++ * kill with @gfp, whose memcg's swap room answer is @nostore (cpte_grow_nostore, read once by
++ * the caller).  Its one caller is cpte_grow_count_kill, where current is the killer.  In order
++ * (enum cpte_grow_ctx): the provisioner or a kernel thread the freezer wants (freezing() or a
++ * suspend's pm_freezing) is FREEZE, tested first: its kill is the
++ * freezer's (nowait, why freeze), not one it was held for.  Then the provisioner, a kernel
++ * thread, the memcg's swap room 0 (cpte_grow_nostore), a context that may not block: no
++ * __GFP_FS or __GFP_IO, or NOFS (it may hold the locks or the journal handle the provisioner's
++ * fallocate and attach need), reclaim's own charges (PF_MEMALLOC), a dying task, and a user task
++ * the freezer wants.  Any other killer is OK: it could have waited for the grow.  The
++ * provisioner and kernel-thread tests come before the swap room, so the class of a kernel
++ * thread's kill does not depend on its memcg's swap room.  Pure reads.
++ */
++static enum cpte_grow_ctx cpte_grow_ctx(gfp_t gfp, bool nostore)
++{
++	gfp_t gctx = current_gfp_context(gfp);
++	bool is_prov = cpte_grow_is_prov(), ktask = cpte_grow_ktask();
++
++	if (is_prov || ktask) {
++		bool frz = freezing(current);
++
++#ifdef CONFIG_FREEZER
++		frz = frz || READ_ONCE(pm_freezing);
++#endif
++		if (frz)
++			return CPTE_GCTX_FREEZE;
++	}
++	if (is_prov)
++		return CPTE_GCTX_PROV;
++	if (ktask)
++		return CPTE_GCTX_KTHREAD;
++	if (nostore)
++		return CPTE_GCTX_NOSTORE;
++	if (!(gctx & __GFP_FS) || !(gctx & __GFP_IO) || !gfpflags_allow_blocking(gctx))
++		return CPTE_GCTX_NOFS;
++	if (current->flags & PF_MEMALLOC)
++		return CPTE_GCTX_MEMALLOC;
++	if (fatal_signal_pending(current))
++		return CPTE_GCTX_DYING;
++	if (freezing(current))
++		return CPTE_GCTX_FREEZE;
++	return CPTE_GCTX_OK;
++}
++
+ /*
+  * The length of a budget, T_grow + 10 s in jiffies (one allocation's holds, and the memcg forces
+  * between two attaches, stay under 40 s).  The knob is u32, so knob + 10000 wraps near 2^32
+@@ -566,6 +720,35 @@ static unsigned long cpte_grow_budget_len(void)
+ 	return msecs_to_jiffies(ms + 10000);
+ }
+ 
++/*
++ * The force clock's end for a force at @now: the start of the current attach count's clock +
++ * T_grow + 10 s.  The first force since an attach (the clock belongs to another attach count, or
++ * has no start) starts it at @now.  The attach count is read under the lock, so the clock's count
++ * never goes back: of two forces racing an attach, the later to take the lock reads the newer
++ * count.
++ *
++ * The clock's start goes into *@startp when it is not NULL (the return-to-user wait's "room" end
++ * compares it).  The pair is written with WRITE_ONCE under the lock, so the Q mark may read it
++ * without the lock (cpte_force_clock_spent_lockfree).
++ */
++static unsigned long cpte_force_clock(unsigned long now, unsigned long *startp)
++{
++	unsigned long len = cpte_grow_budget_len(), start;
++	int seq;
++
++	spin_lock(&cpte_grow_brink_lock);
++	seq = atomic_read(&cpte_attach_seq);
++	if (cpte_force_seq != seq || !cpte_force_start) {
++		WRITE_ONCE(cpte_force_seq, seq);
++		WRITE_ONCE(cpte_force_start, now ?: 1);
++	}
++	start = cpte_force_start;
++	spin_unlock(&cpte_grow_brink_lock);
++	if (startp)
++		*startp = start;
++	return start + len;
++}
++
+ /*
+  * Has the force clock of the current attach count run out at @now?  For the Q mark, which runs
+  * at the allocator's entry and takes no lock:
+@@ -776,6 +959,139 @@ void cpte_q_hint(int nid, bool store)
+ 	WRITE_ONCE(cpte_q_until, now + HZ);
+ }
+ 
++/*
++ * HR, the handle-holder reserve.  A request the grow hold
++ * holds may be what a btrfs commit, and so the grow's chunk, waits for: a task inside a
++ * transaction handle, or a NOFS request (an fs worker's).  Such a request gets one
++ * ALLOC_MIN_RESERVE attempt per held pass (__alloc_pages_may_oom, oc->cpte_hr), the band
++ * the allocator gives a NOFAIL request at nopage:
++ *
++ *   eligible <=> !__GFP_NOFAIL && (!__GFP_FS || current->journal_info)
++ *
++ * __GFP_NOFAIL is left out: it has its own ALLOC_NO_WATERMARKS attempt at the same place.
++ * journal_info and not the gfp mask alone: btrfs sets current->journal_info for every handle
++ * (fs/btrfs/transaction.c:802-803) and no NOFS scope at its start, so a holder's GFP_KERNEL
++ * request carries __GFP_FS.  The test is an approximation.  It over-includes: ext4, gfs2,
++ * nilfs2, ceph and jbd2 users set journal_info for their own handles, which no btrfs commit waits
++ * for.  It under-includes: a commit also waits for the previous commit, a fast fsync's ordered
++ * extents and, under FLUSHONCOMMIT, the delalloc flush, none of which holds a handle.
++ *
++ * Locks: none here.  The attempt runs in the caller under oom_lock and takes only the zone locks
++ * the allocator's own NOFAIL attempt takes there; no new lock and no L-rule (L1-L7 are the
++ * ctab entry's rules, and nothing here is an entry).
++ */
++static bool cpte_hr_eligible(gfp_t gfp)
++{
++	bool nofs = !(gfp & __GFP_FS), jinfo = current->journal_info;
++
++	if (gfp & __GFP_NOFAIL)
++		return false;
++	return nofs || jinfo;
++}
++
++/* HR's attempt's outcome, from __alloc_pages_may_oom (oom_lock held), counted and traced. */
++void cpte_oom_hr_note(bool ok)
++{
++	atomic_long_inc(&cpte_grow_stat[ok ? CPTE_GROW_HR_OK : CPTE_GROW_HR_FAIL]);
++}
++
++/*
++ * The grow hold: the GROWING branch at the global kill point.  From
++ * out_of_memory(), under oom_lock, for the request that won the trylock in __alloc_pages_may_oom,
++ * after out_of_memory()'s own oom_killer_disabled, notifier chain and dying task steps.  It runs
++ * before its !__GFP_FS return, so a NOFS request is held too and
++ * gets HR's attempt (cpte_hr_eligible); a NOFS request the branch lets go is answered by that
++ * return (no kill), so its budget or clock end is neither counted nor traced here.
++ * True holds the pass: no kill, out_of_memory() returns true, the allocator counts progress and,
++ * after dropping oom_lock, sleeps one jiffy and retries (a __GFP_NOFAIL request first gets its
++ * ALLOC_NO_WATERMARKS attempt there; an HR-eligible one its ALLOC_MIN_RESERVE attempt).
++ * False ("go on" below) lets out_of_memory() go on: its kill, or for !__GFP_FS its NOFS
++ * return.  The rule:
++ *
++ *   site   <=> oc->cpte_site == ALLOC && oc->cpte_budget   (the page allocator's site only: not a
++ *                                                         memcg, sysrq or MGLRU min_ttl kill)
++ *   holds  <=> base && disk state == GROWING               (cpte_grow_holds_kill_in; the pass is a
++ *                                                         party at the brink, so it marks it)
++ *   nofs   <=> !(oc->gfp_mask & __GFP_FS)
++ *   !site || provisioner       -> go on
++ *   !holds                     -> go on (ROOM, CATCHUP, AT_LIMIT, NONE, EXPIRED); a ROOM read
++ *                                 with P free restarts the force clock (cpte_force_clock_room);
++ *                                 an HR-eligible request counts grow_hr_nohold
++ *   budget == 0                -> budget = now + T_grow + 10 s (from the first held pass)
++ *   now >= budget              -> nofs: the NOFS return; else go on, budget_out (the kill is
++ *                                 classed expired)
++ *   now >= force clock's end   -> nofs: the NOFS return; else go on, budget_out
++ *   otherwise                  -> hold, oc->cpte_hr = eligible
++ *
++ * Locks: oom_lock is held by the caller; the evaluation and the clock take only
++ * cpte_grow_brink_lock, a leaf spinlock (nothing is taken under it), and the capacity read's RCU
++ * and leaf cpte_fenced_lock.  No new lock and no L-rule: L1-L7 are the ctab
++ * entry's rules, and nothing here is an entry.  Nothing sleeps here: the jiffy sleep is the
++ * caller's, after mutex_unlock(&oom_lock).
++ *
++ * No freezer exit: a held user task loops in the kernel and a suspend fails at the freezer's
++ * timeout; the loop is bounded by the budget and the clock.
++ *
++ * The grow hold and Q: a user task that Q marked in this kernel entry
++ * (__cpte_q_alloc_mark) may be held here too.  The mark only sets current->cpte_uwait; whether the
++ * task waits is decided at its return to user by the return-to-user wait's own predicate
++ * (__cpte_user_return_wait), after the hold has ended.  A hold that ends at an attach leaves the
++ * return-to-user wait nothing (the attach count moved).  One that ends at the force clock leaves it
++ * nothing (the return-to-user wait reads the same clock, spent), and so does one that ends at the
++ * budget with no attach since its first pass (the budget began at a clock read, so that clock ends
++ * no later).  So one grow costs a task one hold or one wait, never both, and no branch is added
++ * here.  A hold the state let go (EXPIRED: out_of_memory()'s kill) is followed by a wait only
++ * when that kill brings the state back to CATCHUP with no attach; the return-to-user wait then
++ * ends at the same clock.
++ */
++bool cpte_oom_grow_hold(struct oom_control *oc)
++{
++	bool nofs = !(oc->gfp_mask & __GFP_FS);
++	unsigned long now, end, budget;
++	struct cpte_ds_in in;
++	enum cpte_ds st;
++	bool holds, first = false;
++
++	if (oc->cpte_site != CPTE_OOM_SITE_ALLOC || !oc->cpte_budget || cpte_grow_is_prov())
++		return false;
++	holds = cpte_grow_holds_kill_in(numa_node_id(), true, &in, &st);
++	if (!holds) {
++		cpte_force_clock_room(&in, st);
++		if (cpte_hr_eligible(oc->gfp_mask))
++			atomic_long_inc(&cpte_grow_stat[CPTE_GROW_HR_NOHOLD]);
++		return false;
++	}
++	now = in.now;
++	if (!*oc->cpte_budget) {
++		*oc->cpte_budget = (now + cpte_grow_budget_len()) ?: 1;
++		first = true;
++	}
++	budget = *oc->cpte_budget;
++	end = cpte_force_clock(now, NULL);
++	/*
++	 * A NOFS request let
++	 * go here takes the NOFS return, no kill, so neither out is counted or traced for it.
++	 */
++	if (!time_before(now, budget)) {
++		if (nofs)
++			return false;
++		oc->cpte_budget_out = true;
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_N3_BUDGET_OUT]);
++		return false;
++	}
++	if (!time_before(now, end)) {
++		if (nofs)
++			return false;
++		oc->cpte_budget_out = true;
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_N3_CLOCK_OUT]);
++		return false;
++	}
++	atomic_long_inc(&cpte_grow_stat[CPTE_GROW_N3_HOLD]);
++	oc->cpte_grow_held = true;
++	oc->cpte_hr = cpte_hr_eligible(oc->gfp_mask);
++	return true;
++}
++
+ /*
+  * Is current a thread of the registered provisioner's process (cpte_prov_tgid)?  It exempts the
+  * provisioner from the grow hold and Q, and gives the provisioner's kill class.  The provisioner
+@@ -788,6 +1104,258 @@ bool cpte_grow_is_prov(void)
+ 	return tgid && current->tgid == tgid;
+ }
+ 
++/*
++ * One class per OOM kill, counted at the victim's kill (oom_kill_process,
++ * after the already-dying exit, so both the global and the memcg kill count once).  No lock of
++ * its own: the OOM path holds oom_lock, and the predicate takes only leaf spinlocks (the room
++ * cause's cpte_fenced_lock, the brink's cpte_grow_brink_lock), never a sleeping lock.  The node is
++ * numa_node_id(): a memcg kill has no zonelist, and the wait uses the same node.
++ *
++ * The class is the killer's, not only the predicate's.  The kills of killers that may not wait
++ * (a NOFS memcg charge, a freezing task, a swap-room-0 memcg, the provisioner's own memcg
++ * charge, a memory.max write, sysrq-f, the MGLRU min_ttl kill) are not kills a waiter should
++ * have averted, and a read that marked the brink would make such a kill start the grow's
++ * window with no party at it.  Now the predicate is read without marking (the peek), @oc's
++ * cpte_site says whether the kill came from a wait site (ALLOC: __alloc_pages_may_oom; CHARGE:
++ * mem_cgroup_oom from a charge) or from none, and the killer's context (cpte_grow_ctx; current
++ * is the killer at both wait sites) says whether it could have waited.  The rule is
++ * cpte_grow_kill_class (cpte_internal.h), pure and KUnit-tested:
++ *
++ *   held     <=> peek && site != NONE && (ctx OK || ctx KTHREAD ||
++ *                                         the provisioner at ALLOC with __GFP_FS)
++ *                (a kernel thread with a fatal signal pending is DYING here,
++ *                not KTHREAD, so it is not held)
++ *   nowait   <=> peek && !held, counted by reason (cpte_grow_nowait_why)
++ *   prov     <=> !peek && coming && current is the provisioner && left > 0
++ *                (counted as grow_kill_agent)
++ *   expired  <=> !peek && coming && provisioner alive && left == 0 (the provisioner included)
++ *   none     otherwise
++ *
++ * A kernel thread's kill while the predicate holds is held: both kill points refuse it, so such
++ * a kill is a kill-point bug.  The held rule's provisioner term names a hold of the provisioner
++ * at may_oom, and nothing holds the provisioner there.  GR serves the registered
++ * provisioner thread instead (cpte_gr), and the provisioner's tasks are exempt from the grow
++ * hold, so a provisioner request that GR does not serve (past the cap, another thread)
++ * passes the kill point to out_of_memory()'s kill.  prov_fs can still be true: it is
++ * the request's __GFP_FS and no fatal signal, nothing else.  So such a kill at the ALLOC site
++ * with __GFP_FS is still classed held (a provisioner refill, gfp GFP_KERNEL|__GFP_NOMEMALLOC,
++ * that kills the filler counts grow_kill_held), though no rule broke.
++ * The class is left as it is (cpte_grow_kill_class is KUnit-tested); read a provisioner kill's
++ * held count as GR's leg, not as a kill-point bug.
++ */
++void cpte_grow_count_kill(const struct oom_control *oc)
++{
++	bool coming = cpte_size_grow_coming();
++	bool peek = cpte_grow_holds_kill(numa_node_id(), false);
++	enum cpte_oom_site site = oc->cpte_site;
++	enum cpte_grow_ctx ctx = cpte_grow_ctx(oc->gfp_mask, cpte_grow_nostore(oc->memcg));
++	bool prov_fs = (oc->gfp_mask & __GFP_FS) && !fatal_signal_pending(current);
++	enum cpte_grow_kill_class class;
++	unsigned long left = 0;
++
++	/*
++	 * A kernel thread with a fatal signal pending is dying.  The provisioner's
++	 * hold excludes a fatal signal (prov_fs), so such a kernel thread is classed the same
++	 * way: not held.  Its context reads as DYING, the context of any other dying task.
++	 */
++	if (ctx == CPTE_GCTX_KTHREAD && fatal_signal_pending(current))
++		ctx = CPTE_GCTX_DYING;
++	/*
++	 * A killer whose own wait budget ran out gets the class of a kill after its
++	 * window: its budget is its window (the grow hold, cpte_oom_grow_hold), so left is 0
++	 * for it, expired.
++	 */
++	if (oc->cpte_budget_out)
++		peek = false;
++	/* A pure read of the brink: nothing is marked here. */
++	else if (!peek && coming)
++		left = cpte_grow_left();
++	class = cpte_grow_kill_class(peek, site, ctx, prov_fs, coming,
++				     atomic_read(&cpte_prov_alive), left);
++	switch (class) {
++	case CPTE_KILL_HELD:
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_KILL_HELD]);
++		break;
++	case CPTE_KILL_NOWAIT:
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_KILL_NOWAIT]);
++		atomic_long_inc(&cpte_grow_nowait_stat[cpte_grow_nowait_why(site, ctx)]);
++		break;
++	case CPTE_KILL_PROV:
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_KILL_PROV]);
++		break;
++	case CPTE_KILL_EXPIRED:
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_KILL_EXPIRED]);
++		break;
++	case CPTE_KILL_NONE:
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_KILL_NONE]);
++		break;
++	}
++}
++
++/*
++ * GR, the
++ * provisioner's grow reserve.  The thread that registered (CPTE_PROV_HOLD) makes the grow: its
++ * fallocate, its attach, its own faults.  At the floor those requests meet the same empty free
++ * lists as everyone's, and the grow hold does not hold them (the provisioner's process is
++ * exempt), so they would go to a kill.  Holding the provisioner at may_oom without a kill would
++ * keep it alive, with no memory: it would wait for reclaim like those it is to rescue.  GR gives
++ * that one thread the reserves instead, for a bounded number of pages per grow, only while the
++ * grow is coming, and never past the force clock:
++ *
++ *   gr(current, order)  (the reserve test, after its own grants, outside interrupt context)
++ *     t = cpte_gr_task;  current != t          -> NONE  (task)
++ *     interrupts off                           -> the lock-free answer (below)
++ *     force clock spent                        -> NONE  (clock; irq_seq := -1, below)
++ *     st = cpte_disk_state() not in {CATCHUP, GROWING} -> NONE (state; irq_seq := -1)
++ *     order > PAGE_ALLOC_COSTLY_ORDER          -> NONE  (order)
++ *     pages granted in this grow >= cap        -> CAP   (cap)
++ *     otherwise                                -> GRANT: ALLOC_NO_WATERMARKS (and
++ *                                                 cpte_gr_irq_seq := the attach count read
++ *                                                 before the state test; an acquire
++ *                                                 read, paired with the attach)
++ *
++ * The order: one grant is one request, so without a limit one order-9 request could
++ * take 512 reserve pages, a third of the cap, under one answer.  Above the costly order GR
++ * answers NONE and the request takes the allocator's own path (one reclaim and compaction round,
++ * then its own fallback).  Example: GROWING, gr_pages 0, the provisioner's 64 KiB kmalloc (order
++ * 4, kmalloc_large with GFP_KERNEL): NONE; its 8 KiB kmalloc (order 1): GRANT, 2 pages charged.
++ * A THP fault never reaches GR: THP's gfp carries __GFP_NOMEMALLOC (GFP_TRANSHUGE_LIGHT), so the
++ * reserve test returns before GR, and a costly order leaves the slowpath before the exit below.
++ *
++ * The NOMEMALLOC exit: the reserve test returns 0 for __GFP_NOMEMALLOC before GR,
++ * as it does without cpte, and GR never ignores that flag itself: slub's sheaf refill adds it to
++ * the caller's gfp, and a granted refill would fill shared sheaves with reserve pages for every
++ * task.  But at the floor such a refill of the registered thread reclaims, reaches may_oom and
++ * kills (gfp GFP_KERNEL|__GFP_NOMEMALLOC from vm_area_alloc: the filler is killed at
++ * gr_pages 0).  So the slowpath, after reclaim failed and before may_oom, asks GR once more for
++ * a !NOFAIL __GFP_NOMEMALLOC request, as if the flag were not set (cpte_gr with the slowpath's
++ * count and order):
++ *
++ *   GRANT -> grow_reserve_nomem +1 (cpte_gr_nomem) and fail the request: no kill
++ *   CAP   -> counted grow_reserve_oom, the OOM kill (past the cap, as any request)
++ *   NONE  -> the allocator's own path, unchanged
++ *
++ * It mirrors the allocator's victim exit (an OOM victim's __GFP_NOMEMALLOC request fails after
++ * may_oom instead of looping) and the rule "a __GFP_NOMEMALLOC request without NOFAIL
++ * fails at once", with no provisioner hold.  The caller's fallback then reaches the reserve test
++ * with its own gfp and gets GR: slub's ___slab_alloc with GFP_KERNEL takes a pfmemalloc slab,
++ * charged.  Example: GROWING, the provisioner's mmap finds every vm_area_struct sheaf empty; the
++ * refill (GFP_KERNEL|__GFP_NOMEMALLOC) reclaims, reaches the exit, GR would grant: nopage,
++ * grow_reserve_nomem +1; ___slab_alloc's GFP_KERNEL try gets GRANT and a slab, its pages
++ * charged to gr_pages; no kill.  Reclaim still runs first, so a refill that reclaim can serve
++ * is served there, as without cpte.
++ *
++ * The fail-fast: the slowpath asks the same question (uncounted, cpte_gr(false, ...))
++ * right after the first failed reclaim round, before should_reclaim_retry, and a GRANT fails the
++ * request there (grow_reserve_nomem +1): one reclaim round instead of the whole retry budget per
++ * refill.  The exit above stays
++ * for the requests that go on: CAP is counted and killed there, NONE takes the allocator's
++ * own path.
++ *
++ * "This grow" is the attach count: gr_pages is reset when cpte_attach_seq moves.  The cap is
++ * CPTE_GR_CAP_PAGES, 1386 pages per grow.  CAP and NONE take the allocator's own path, the
++ * OOM killer included; a CAP or a GRANT request that still reaches __alloc_pages_may_oom is
++ * counted (grow_reserve_oom).  A stopped, frozen or blocked provisioner consumes nothing (it
++ * allocates nothing), and once the force clock is spent GR is off, so the system is back to
++ * the allocator's own answers at the clock's end.
++ *
++ * The task, not the process: only the registered thread is granted (another thread of its
++ * process gets the allocator's own answer).
++ *
++ * Locks: no new lock.  With interrupts on, cpte_gr takes only what cpte_disk_state takes (the
++ * leaf cpte_grow_brink_lock, RCU for the room scan, the leaf cpte_fenced_lock in
++ * cpte_spill_cap_read), and only for the recorded task, after the cheap task test.  Nothing
++ * allocates under either leaf lock (cpte_grow_brink_get, cpte_grow_brink_mark, the force clock's
++ * start, clear and room test, the brink comm read; cpte_spill.c's fenced-list sections: list
++ * moves and reads), so the reserve test cannot recurse into itself.  Interrupts: slub calls
++ * gfp_pfmemalloc_allowed() under the node's list_lock (spin_lock_irqsave, IRQ-safe); the brink
++ * lock is IRQ-unsafe (plain spin_lock, process context only), so taking it there is the
++ * IRQ-safe -> IRQ-unsafe order lockdep reports, and a deadlock when an interrupt on the brink
++ * holder's CPU frees into that list_lock.  So with interrupts off GR never reads the state (the
++ * lock-free answer below): the caller tests !in_interrupt() (no hard or soft interrupt, no
++ * BH-disabled section), and with interrupts on as well no IRQ-safe or softirq-safe lock can be
++ * held.  GR assumes !PREEMPT_RT: irqs_disabled() does not cover preempt-off or raw-spinlock
++ * sections.  cpte_gr takes the same at its other call site
++ * (the NOMEMALLOC exit) with the same context: the slowpath after direct reclaim, so process
++ * context, interrupts on, may sleep.  No L-rule: L1-L7 are the ctab entry's
++ * rules, and nothing here is an entry.
++ *
++ * The lock-free answer with interrupts off.  Were GR to answer NONE there, the
++ * registered thread would never take an object from its own pfmemalloc slabs (slub's
++ * pfmemalloc_match asks under list_lock), and each object after a fail-fast would cost a new slab
++ * against the cap.  With interrupts off t reuses the answer of
++ * its last interrupts-on GRANT while that GRANT's grow lasts:
++ *
++ *   irq_grant <=> current == t && !count && irq_seq == attach_seq && !spent_lockfree(jiffies) &&
++ *                 order <= PAGE_ALLOC_COSTLY_ORDER && pages_this_grow < cap
++ *
++ * irq_seq (cpte_gr_irq_seq) is the attach count an interrupts-on GRANT read before its state
++ * test, written at that GRANT; -1, never an attach count, until the first and after t's
++ * interrupts-on refusal (the reset below).  Otherwise the answer is NONE (irqoff), or CAP
++ * past the cap.  @count true (the slowpath) stays NONE: a reserve page is drawn only under an
++ * interrupts-on GRANT, which read the state and the cap and is charged (cpte_gr_charge).  A
++ * @count false GRANT only lets t take reserve objects: slub matches a pfmemalloc slab that
++ * exists; its prefill and skbuff allocate, and a new page goes through the slowpath's own test.
++ * So the cap bound is unchanged: at most the cap + one request (order <= 3, 8 pages) + the
++ * lost-charge race (one charge, cpte_gr_pages_this_grow).  Objects: race 4.  The branch calls
++ * only atomics, READ_ONCE and jiffies: cpte_force_clock_spent_lockfree,
++ * cpte_gr_pages_this_grow, cpte_gr_cap.  cpte_gr_pages_this_grow does not reset
++ * there (but in race 2): irq_seq == attach_seq means that t's GRANT at this count ran the cap
++ * test, which moved cpte_gr_seq to it.
++ *
++ * The ordering.  Every write the answer reads besides the attach count and the clock
++ * pair is made by t itself (irq_seq at its GRANTs and refusals, cpte_gr_seq and gr_pages at its
++ * tests and charges): one task's program order, and a migration is a full barrier.  The attach
++ * count comes from the attach (cpte_file_attach), which publishes the chunk and draws the want
++ * down, then increments the count after smp_mb__before_atomic(); t's interrupts-on test reads the
++ * count with atomic_read_acquire() (seq0) before cpte_disk_state() reads those inputs.  Message
++ * passing (LKMM):
++ *
++ *   P0 (attach): WRITE_ONCE(st, ROOM inputs); smp_mb__before_atomic(); atomic_inc(&seq);  7 -> 8
++ *   P1 (t, interrupts on): r0 = atomic_read_acquire(&seq); r1 = READ_ONCE(st) (cpte_disk_state)
++ *   exists (r0 == 8 && r1 == the pre-attach GROWING): forbidden with both, allowed with either
++ *   one missing
++ *
++ * Example: count 7, GROWING; the attach (want to 0: ROOM) moves the count to 8.  t's slab miss:
++ * seq0 8, so its state loads see ROOM: NONE (state).  seq0 7: it may still read GROWING: GRANT,
++ * irq_seq 7, and the next interrupts-off test answers NONE (7 != 8).  Without the pair (arm64,
++ * POWER) seq0 8 could meet GROWING: GRANT, irq_seq 8, and t would grant with interrupts off in
++ * ROOM until the next attach.  The lock sections in cpte_disk_state() do not order it (a load
++ * before spin_lock may be satisfied inside the section).  On x86 (TSO) both are compiler
++ * barriers.  The interrupts-off reads of the count and the clock pair stay relaxed.  Races, each
++ * tolerated:
++ *   1. an attach between seq0 and the state read: by the pair, a seq0 of the new count sees the
++ *      new state, and an older seq0 leaves irq_seq behind the count, so the next interrupts-off
++ *      test answers NONE: irq_seq never certifies a count whose state it did not read;
++ *   2. an attach between the interrupts-off count read and the cap test: one stale GRANT, no
++ *      page (the cap test may reset gr_pages from interrupts-off context: atomics only);
++ *   3. the clock pair torn: one extra GRANT or NONE, as the Q mark's read
++ *      (cpte_force_clock_spent_lockfree);
++ *   4. the state leaves CATCHUP/GROWING with no attach (a room report of 0, the deadline, a
++ *      cleared want, the provisioner gone, wait_off): GRANT until t's next interrupts-on test,
++ *      which refuses (state or clock) and resets irq_seq (the reset below).  No time
++ *      bound, only that test; meanwhile t may take free objects from any pfmemalloc slab on the
++ *      node, and their owners (kswapd, PF_MEMALLOC, __GFP_MEMALLOC) may draw reserve pages GR
++ *      does not charge (GR is too broad at object level);
++ *   5. a new registration inherits irq_seq at the same count, until an attach or its first
++ *      interrupts-on refusal;
++ *   6. an unregistration by another thread (fd release, exit): one GRANT after
++ *      WRITE_ONCE(cpte_gr_task, NULL); current == t is alive, so harmless.
++ *
++ * The reset at t's interrupts-on refusal:
++ *
++ *   reset <=> !irqoff && current == t && answer in {clock, state, off}  ->  irq_seq := -1
++ *
++ * at any @count (the slowpath, the fail-fast, the probe).  Not at task (another thread's
++ * refusal), order (per request: the state passed) or CAP (the interrupts-off answer tests the cap
++ * itself).  The writer and the interrupts-off reader are both t: program order, no barrier.
++ * Example: count 7, GROWING, t's GRANT: irq_seq 7.  The provisioner reports room 0: AT_LIMIT,
++ * the count still 7.  t's interrupts-off test: 7 == 7: GRANT (race 4).  t's next slowpath test,
++ * interrupts on: AT_LIMIT: NONE (state), irq_seq := -1.  The next interrupts-off test: -1 != 7:
++ * NONE (irqoff).  A later GRANT at 7 (GROWING again) writes 7 back.
++ */
++#define CPTE_GR_CAP_PAGES	1386
++
+ /*
+  * The registered thread (cpte_prov_hold), with a task_struct reference.  Written with WRITE_ONCE
+  * under cpte_file_lock by the registration and the holder's release; cpte_gr reads it with
+@@ -798,6 +1366,168 @@ bool cpte_grow_is_prov(void)
+  * the fd leaves GR to no one (current never equals a dead task) until the next registration.
+  */
+ static struct task_struct *cpte_gr_task;
++static atomic_t cpte_gr_seq = ATOMIC_INIT(0);		/* the attach count gr_pages is for */
++static atomic_long_t cpte_gr_pages = ATOMIC_LONG_INIT(0);	/* pages granted in that grow */
++/*
++ * The attach count of the last interrupts-on GRANT, read before its state test; the
++ * lock-free answer reuses that GRANT while the count is the same (the rule above).  A long, so
++ * that the initial -1 never equals an attach count, (long)(unsigned int)cpte_attach_seq.  It is
++ * -1 again after the registered thread's interrupts-on refusal (cpte_gr_irq_refused).
++ */
++static atomic_long_t cpte_gr_irq_seq = ATOMIC_LONG_INIT(-1);
++
++/*
++ * Is current the registered thread (cpte_gr_task)?  The one provisioner thread
++ * cpte_oom_lost_wait (mm/vmscan.c) lets keep the allocator's jiffy loop: it makes the chunk
++ * and the attach that calls a pass's kill off.  Its other threads (the log drainer) do
++ * neither, so they wait for the pass like any task.  A compare with current, as in cpte_gr:
++ * no dereference, no lock.
++ */
++bool cpte_gr_is_task(void)
++{
++	return current == READ_ONCE(cpte_gr_task);
++}
++
++enum cpte_gr_stat {
++	CPTE_GR_STATE_REFUSED,
++	CPTE_GR_CLOCK_REFUSED,
++	CPTE_GR_OFF_REFUSED,
++	CPTE_GR_OTHER_SLOW,	/* another thread of the provisioner's process at the test */
++	CPTE_GR_OTHER_PAGES,	/* pages charged to a thread that is not the registered one */
++	CPTE_GR_ORDER_HI,	/* slowpath tests above PAGE_ALLOC_COSTLY_ORDER */
++	CPTE_GR_ORDER_GRANT,	/* grants among them */
++	CPTE_GR_IRQOFF,		/* the registered thread's tests with interrupts off */
++	CPTE_GR_IRQOFF_GRANT,	/* the GRANTs among them (the lock-free answer) */
++	CPTE_GR_STAT_NR,
++};
++
++static long cpte_gr_cap(void)
++{
++	return CPTE_GR_CAP_PAGES;
++}
++
++/*
++ * The pages GR granted in this grow, after a reset when cpte_attach_seq moved.  Two resetters
++ * racing on one move reset once (the cmpxchg); a charge between the cmpxchg and the reset is
++ * lost, so the cap may be passed by one charge's pages.  Atomics only, so the lock-free answer
++ * may call it with interrupts off.
++ */
++static long cpte_gr_pages_this_grow(void)
++{
++	int seq = atomic_read(&cpte_attach_seq), old = atomic_read(&cpte_gr_seq);
++
++	if (old != seq && atomic_cmpxchg(&cpte_gr_seq, old, seq) == old)
++		atomic_long_set(&cpte_gr_pages, 0);
++	return atomic_long_read(&cpte_gr_pages);
++}
++
++/*
++ * The registered thread's refusal with interrupts on (clock, state, off) ends the
++ * lock-free answer's grant (the reset of the rule above): irq_seq := -1, never an attach count.
++ * The writer and the interrupts-off reader are both t: program order, no barrier.
++ */
++static void cpte_gr_irq_refused(bool irqoff, struct task_struct *t)
++{
++	if (!irqoff && current == t)
++		atomic_long_set(&cpte_gr_irq_seq, -1);
++}
++
++/*
++ * The reserve test's GR answer for current (the rule above).  @count: the allocator's slowpath
++ * (counted); false for gfp_pfmemalloc_allowed().  @order: the request's
++ * order (0 from gfp_pfmemalloc_allowed()).
++ * Context: the caller's !in_interrupt(), any gfp; with interrupts off, the lock-free answer.
++ */
++enum cpte_gr cpte_gr(bool count, unsigned int order)
++{
++	struct task_struct *t = READ_ONCE(cpte_gr_task);
++	enum cpte_gr ret = CPTE_GR_NONE;
++	bool irqoff = irqs_disabled();
++	unsigned int seq0 = 0;
++	struct cpte_ds_in in;
++	enum cpte_ds st;
++
++	if (current != t)
++		goto out;
++	/*
++	 * The lock-free answer (the rule above): with interrupts off only a @count false
++	 * test whose attach count is the last interrupts-on GRANT's goes on, and the state is not
++	 * read.  The reads of the count here are relaxed: race 2 of the rule.
++	 */
++	if (irqoff) {
++		if (count || atomic_long_read(&cpte_gr_irq_seq) !=
++		    (unsigned int)atomic_read(&cpte_attach_seq))
++			goto out;
++	}
++	if (cpte_force_clock_spent_lockfree(jiffies)) {
++		cpte_gr_irq_refused(irqoff, t);
++		goto out;
++	}
++	if (!irqoff) {
++		/*
++		 * The count a GRANT certifies is read before the state, so an attach after
++		 * this read leaves irq_seq behind the count (race 1 of the rule).  The read is an
++		 * acquire, paired with the smp_mb__before_atomic() before the attach's increment
++		 * (cpte_file_attach): a seq0 of the new count sees that attach's state inputs.
++		 */
++		seq0 = atomic_read_acquire(&cpte_attach_seq);
++		st = cpte_disk_state(numa_node_id(), &in);
++		if (st != CPTE_DS_CATCHUP && st != CPTE_DS_GROWING) {
++			cpte_gr_irq_refused(irqoff, t);
++			goto out;
++		}
++	}
++	/* No grant above the costly order. */
++	if (order > PAGE_ALLOC_COSTLY_ORDER)
++		goto out;
++	if (cpte_gr_pages_this_grow() >= cpte_gr_cap()) {
++		if (count)
++			atomic_long_inc(&cpte_grow_stat[CPTE_GROW_RESERVE_CAP]);
++		ret = CPTE_GR_CAP;
++		goto out;
++	}
++	/* An interrupts-on GRANT certifies its count for the lock-free answer. */
++	if (!irqoff)
++		atomic_long_set(&cpte_gr_irq_seq, seq0);
++	ret = CPTE_GR_GRANT;
++out:
++	return ret;
++}
++
++/*
++ * A !NOFAIL __GFP_NOMEMALLOC request that GR would grant reached the slowpath's exit
++ * before may_oom (mm/page_alloc.c; the rule above).  Counted; true: the request fails, no kill.
++ */
++bool cpte_gr_nomem(void)
++{
++	atomic_long_inc(&cpte_grow_stat[CPTE_GROW_RESERVE_NOMEM]);
++	return true;
++}
++
++/* A page of 2^@order the slowpath took under a GR grant (got_pg, mm/page_alloc.c). */
++void cpte_gr_charge(unsigned int order)
++{
++	long n = 1L << order;
++
++	cpte_gr_pages_this_grow();
++	atomic_long_add(n, &cpte_gr_pages);
++	atomic_long_add(n, &cpte_grow_stat[CPTE_GROW_RESERVE_PAGES]);
++}
++
++/* A GR-answered request (GRANT or CAP) reached __alloc_pages_may_oom (mm/page_alloc.c). */
++void cpte_gr_oom(void)
++{
++	atomic_long_inc(&cpte_grow_stat[CPTE_GROW_RESERVE_OOM]);
++}
++
++/*
++ * The attaches so far, read without a lock.  A verify pass reads it at its start
++ * and its end: a moved count means an attach is new room, and the kill is called off.
++ */
++unsigned int cpte_attach_count(void)
++{
++	return atomic_read(&cpte_attach_seq);
++}
+ 
+ /*
+  * The want goes to @new under cpte_file_lock, and the store
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+index a81778167..015e3cb5f 100644
+--- a/mm/cpte_internal.h
++++ b/mm/cpte_internal.h
+@@ -1133,10 +1133,12 @@ static inline enum cpte_room cpte_room_cap(bool attached, bool room, long free,
+ 
+ enum cpte_room cpte_spill_room_cause(int nid);
+ enum cpte_room cpte_spill_cap_read(int nid, long *room, long *floor);
++enum cpte_room cpte_spill_cap_cause(int nid);
+ bool cpte_spill_offer_now(int nid);
+ void cpte_spill_note_noroom(int nid, enum cpte_room cause);
+ unsigned long cpte_noroom_grow_refusals(void);
+ void cpte_spill_note_mover_noroom(enum cpte_room cause, unsigned long nr);
++unsigned long cpte_tier_wake_count(void);
+ 
+ int cpte_spill_scan(int nid, struct mem_cgroup *memcg, unsigned long nr);
+ unsigned long cpte_spill_ram_count(int nid, struct mem_cgroup *memcg);
+@@ -1500,6 +1502,34 @@ static inline enum cpte_ds cpte_disk_state(int nid, struct cpte_ds_in *in)
+ }
+ #endif
+ 
++/* The class of a grow kill (cpte_grow_count_kill, cpte_file.c): the counter it is counted in. */
++enum cpte_grow_kill_class {
++	CPTE_KILL_HELD,
++	CPTE_KILL_NOWAIT,
++	CPTE_KILL_PROV,
++	CPTE_KILL_EXPIRED,
++	CPTE_KILL_NONE,
++};
++
++/*
++ * The verdict on the killing task's context, from
++ * cpte_grow_ctx (cpte_file.c), in the order it tests them: the provisioner or a kernel thread the
++ * freezer wants (FREEZE), the provisioner (it never waits for its own grow), a kernel thread, the
++ * memcg's swap room 0 (no grow serves it), a context that may not block (no __GFP_FS or
++ * __GFP_IO, or NOFS), reclaim's own charges (PF_MEMALLOC), a dying task, a user task the freezer
++ * wants; OK could have waited.
++ */
++enum cpte_grow_ctx {
++	CPTE_GCTX_OK,
++	CPTE_GCTX_KTHREAD,
++	CPTE_GCTX_NOFS,
++	CPTE_GCTX_MEMALLOC,
++	CPTE_GCTX_DYING,
++	CPTE_GCTX_FREEZE,
++	CPTE_GCTX_NOSTORE,
++	CPTE_GCTX_PROV,
++};
++
+ /* Why a kill was classed nowait (grow_kill_nowait_why in cpte/spill). */
+ enum cpte_nowait_why {
+ 	CPTE_NOWAIT_NOFS,
+@@ -1512,6 +1542,72 @@ enum cpte_nowait_why {
+ 	CPTE_NOWAIT_NR,
+ };
+ 
++/*
++ * The kill's class.  @peek is the kill-hold
++ * predicate read without marking the brink (cpte_grow_holds_kill(nid, false)), @site the kill point
++ * (enum cpte_oom_site: ALLOC, CHARGE, or NONE where no wait exists), @ctx the killer's context
++ * (enum cpte_grow_ctx, evaluated at the kill: the killer is current at both wait sites), @prov_fs
++ * the kill's request has __GFP_FS and is not one of may_oom's exempt exits (the provisioner's
++ * hold covers it there), @coming a grow is pending, @alive the provisioner is alive, @left the
++ * grow's window (cpte_grow_left_at; read only when not @peek):
++ *
++ *   held     <=> peek && site != NONE && (ctx OK || ctx KTHREAD || prov_hold)
++ *                prov_hold = ctx PROV && site ALLOC && prov_fs
++ *                (a kill that should have waited, or been held: a failure of the hold; a kernel
++ *                thread's is refused at both kill points)
++ *   nowait   <=> peek && !held   (a killer that may not wait: cpte_grow_nowait_why)
++ *   prov     <=> !peek && coming && ctx PROV && left > 0
++ *   expired  <=> !peek && coming && alive && left == 0 (the provisioner included)
++ *   none     otherwise
++ *
++ * Pure, so KUnit tests every row (cpte_spill_kunit.c).
++ */
++static inline enum cpte_grow_kill_class
++cpte_grow_kill_class(bool peek, enum cpte_oom_site site, enum cpte_grow_ctx ctx, bool prov_fs,
++		     bool coming, bool alive, unsigned long left)
++{
++	bool may_hold = ctx == CPTE_GCTX_OK || ctx == CPTE_GCTX_KTHREAD ||
++			(ctx == CPTE_GCTX_PROV && site == CPTE_OOM_SITE_ALLOC && prov_fs);
++
++	if (peek)
++		return site != CPTE_OOM_SITE_NONE && may_hold ? CPTE_KILL_HELD : CPTE_KILL_NOWAIT;
++	if (!coming)
++		return CPTE_KILL_NONE;
++	if (ctx == CPTE_GCTX_PROV && left > 0)
++		return CPTE_KILL_PROV;
++	if (alive && left == 0)
++		return CPTE_KILL_EXPIRED;
++	return CPTE_KILL_NONE;
++}
++
++/*
++ * The reason of a nowait kill: no wait site (@site NONE) first, else the killer's context
++ * (@ctx).  The provisioner's own kill (any site but a held ALLOC one) is "agent".  OK and KTHREAD
++ * at a wait site are never nowait; they map to "site" only for completeness.  Pure (KUnit).
++ */
++static inline enum cpte_nowait_why cpte_grow_nowait_why(enum cpte_oom_site site,
++							enum cpte_grow_ctx ctx)
++{
++	if (site == CPTE_OOM_SITE_NONE)
++		return CPTE_NOWAIT_SITE;
++	switch (ctx) {
++	case CPTE_GCTX_NOFS:
++		return CPTE_NOWAIT_NOFS;
++	case CPTE_GCTX_MEMALLOC:
++		return CPTE_NOWAIT_MEMALLOC;
++	case CPTE_GCTX_DYING:
++		return CPTE_NOWAIT_DYING;
++	case CPTE_GCTX_FREEZE:
++		return CPTE_NOWAIT_FREEZE;
++	case CPTE_GCTX_NOSTORE:
++		return CPTE_NOWAIT_NOSTORE;
++	case CPTE_GCTX_PROV:
++		return CPTE_NOWAIT_PROV;
++	default:
++		return CPTE_NOWAIT_SITE;
++	}
++}
++
+ #if IS_ENABLED(CONFIG_CPTE_FILE)
+ bool cpte_file_grow_pending(void);
+ bool cpte_size_grow_coming(void);
+diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
+index 90359e940..951323442 100644
+--- a/mm/cpte_spill.c
++++ b/mm/cpte_spill.c
+@@ -1011,6 +1011,11 @@ static atomic_long_t cpte_tier_busy_pages;
+ /* Store buffers that went FREE while a reclaimer of their node was throttled (tier_wake). */
+ static atomic_long_t cpte_tier_wake;
+ 
++unsigned long cpte_tier_wake_count(void)
++{
++	return atomic_long_read(&cpte_tier_wake);
++}
++
+ /*
+  * Only BUSY throttles.  BUSY (no store buffer of the node FREE or OPEN with
+  * room) is the one cause a completion ends; FLOOR and NOCHUNK need GC or an attach.
+@@ -3527,6 +3532,28 @@ static bool cpte_seg_room_scan(bool *attached)
+ 	return room;
+ }
+ 
++/*
++ * Diagnostic: why cpte_spill_room() is false for node @nid, one counter per
++ * reason.  A refusal counts every reason that holds, so the counters need not sum to the
++ * refusals.  open_full: an OPEN buffer has no room for an object of a page.  in_flight:
++ * an IN_FLIGHT buffer whose write is not done.  commit_wait: an IN_FLIGHT buffer with
++ * readers beyond its writer's reference, or commits still pending.  kept: a failed direct
++ * write's buffer, kept for its re-append.  no_segment: a FREE buffer is there, but no
++ * attached chunk has a free segment.  rescue: an OPEN rescue buffer has room, but a store
++ * passes over it; it counts only when no other buffer has room, that is, when
++ * the refusal is its doing.
++ */
++enum cpte_room_why {
++	ROOM_OPEN_FULL,
++	ROOM_IN_FLIGHT,
++	ROOM_COMMIT_WAIT,
++	ROOM_KEPT,
++	ROOM_NO_SEGMENT,
++	ROOM_RESCUE,
++	ROOM_FLOOR,	/* Free segments (less fenced) at or below the GC's reserve */
++	ROOM_NR,
++};
++
+ /* Whether @nid has a staging node, that is, a disk tier is attached there. */
+ bool cpte_spill_has_stage(int nid)
+ {
+@@ -3612,6 +3639,13 @@ enum cpte_room cpte_spill_cap_read(int nid, long *room, long *floor)
+ 	return cpte_room_cap(attached, scan, *room, *floor);
+ }
+ 
++enum cpte_room cpte_spill_cap_cause(int nid)
++{
++	long room, floor;
++
++	return cpte_spill_cap_read(nid, &room, &floor);
++}
++
+ /*
+  * The offer half of the closed rule: reclaim's question, "may a store open
+  * another segment on @nid now?", where cpte_spill_room_cause() answers "can a store take one
+diff --git a/mm/internal.h b/mm/internal.h
+index 591f95a71..c284e0f23 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -344,10 +344,24 @@ bool cpte_disk_growing(int nid);
+ bool cpte_rprime_pass(int nid);
+ /* Storage suspended: no cpte write or discard may be submitted.  Defined in mm/cpte.c. */
+ bool cpte_storage_off(void);
++/* The attaches so far (cpte_file.c); no file tier, no attach. */
++#if IS_ENABLED(CONFIG_CPTE_FILE)
++unsigned int cpte_attach_count(void);
++#else
++static inline unsigned int cpte_attach_count(void)
++{
++	return 0;
++}
++#endif
+ #else
+ static inline void cpte_attempted_mark(struct folio *folio) { }
+ static inline void cpte_attempted_drop(struct folio *folio) { }
+ 
++static inline bool cpte_disk_growing(int nid)
++{
++	return false;
++}
++
+ static inline bool cpte_rprime_pass(int nid)
+ {
+ 	return false;
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index 281a06a01..e31097318 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -1989,8 +1989,18 @@ void __memcg_memory_event(struct mem_cgroup *memcg,
+ }
+ EXPORT_SYMBOL_GPL(__memcg_memory_event);
+ 
++/*
++ * cpte: @site is the kill point for the class a pending
++ * grow gives the kill: CPTE_OOM_SITE_CHARGE from a charge (mem_cgroup_oom), where the charging
++ * task may have waited for the grow; CPTE_OOM_SITE_NONE from a memory.max write, which has no
++ * wait in front of it.  @budget_out is the force clock's end: try_charge_memcg's
++ * grow_expired, set by cpte_memcg_force when the state read EXPIRED (the window spent) or the
++ * clock had run out, so the kill is classed expired (oom_control.cpte_budget_out).  The force
++ * clock is started by the first force since an attach and ends T_grow + 10 s later
++ * (cpte_force_clock() in mm/cpte_file.c).
++ */
+ static bool mem_cgroup_out_of_memory(struct mem_cgroup *memcg, gfp_t gfp_mask,
+-				     int order)
++				     int order, enum cpte_oom_site site, bool budget_out)
+ {
+ 	struct oom_control oc = {
+ 		.zonelist = NULL,
+@@ -1998,6 +2008,10 @@ static bool mem_cgroup_out_of_memory(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 		.memcg = memcg,
+ 		.gfp_mask = gfp_mask,
+ 		.order = order,
++#ifdef CONFIG_CPTE
++		.cpte_site = site,
++		.cpte_budget_out = budget_out,
++#endif
+ 	};
+ 	bool ret = true;
+ 
+@@ -2022,7 +2036,7 @@ static bool mem_cgroup_out_of_memory(struct mem_cgroup *memcg, gfp_t gfp_mask,
+  * Returns true if successfully killed one or more processes. Though in some
+  * corner cases it can return true even without killing any process.
+  */
+-static bool mem_cgroup_oom(struct mem_cgroup *memcg, gfp_t mask, int order)
++static bool mem_cgroup_oom(struct mem_cgroup *memcg, gfp_t mask, int order, bool budget_out)
+ {
+ 	bool locked, ret;
+ 
+@@ -2034,7 +2048,7 @@ static bool mem_cgroup_oom(struct mem_cgroup *memcg, gfp_t mask, int order)
+ 	if (!memcg1_oom_prepare(memcg, &locked))
+ 		return false;
+ 
+-	ret = mem_cgroup_out_of_memory(memcg, mask, order);
++	ret = mem_cgroup_out_of_memory(memcg, mask, order, CPTE_OOM_SITE_CHARGE, budget_out);
+ 
+ 	memcg1_oom_finish(memcg, locked);
+ 
+@@ -2771,6 +2785,10 @@ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 	bool raised_max_event = false;
+ 	unsigned long pflags;
+ 	bool allow_spinning = gfpflags_allow_spinning(gfp_mask);
++	/* cpte: the grow's window had passed at the limit, so the OOM is classed expired */
++	bool grow_expired = false;
++	/* cpte: the memsw counter (v1 memory+swap), not the memory counter, is at its limit */
++	bool memsw_over = false;
+ 	int ret = 0;
+ 
+ retry:
+@@ -2789,9 +2807,11 @@ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 		if (do_memsw_account())
+ 			page_counter_uncharge(&memcg->memsw, batch);
+ 		mem_over_limit = mem_cgroup_from_counter(counter, memory);
++		memsw_over = false;
+ 	} else {
+ 		mem_over_limit = mem_cgroup_from_counter(counter, memsw);
+ 		reclaim_options &= ~MEMCG_RECLAIM_MAY_SWAP;
++		memsw_over = true;
+ 	}
+ 
+ 	if (batch > nr_pages) {
+@@ -2873,8 +2893,8 @@ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 	 * a forward progress or bypass the charge if the oom killer
+ 	 * couldn't make any progress.
+ 	 */
+-	if (mem_cgroup_oom(mem_over_limit, gfp_mask,
+-			   get_order(nr_pages * PAGE_SIZE))) {
++	if (mem_cgroup_oom(mem_over_limit, gfp_mask, get_order(nr_pages * PAGE_SIZE),
++			   grow_expired)) {
+ 		passed_oom = true;
+ 		nr_retries = MAX_RECLAIM_RETRIES;
+ 		goto retry;
+@@ -5136,7 +5156,7 @@ static ssize_t memory_max_write(struct kernfs_open_file *of,
+ 		}
+ 
+ 		memcg_memory_event(memcg, MEMCG_OOM);
+-		if (!mem_cgroup_out_of_memory(memcg, GFP_KERNEL, 0))
++		if (!mem_cgroup_out_of_memory(memcg, GFP_KERNEL, 0, CPTE_OOM_SITE_NONE, false))
+ 			break;
+ 		cond_resched();
+ 	}
+diff --git a/mm/oom_kill.c b/mm/oom_kill.c
+index 2b9bbc84b..19ea47150 100644
+--- a/mm/oom_kill.c
++++ b/mm/oom_kill.c
+@@ -1022,6 +1022,9 @@ static void oom_kill_process(struct oom_control *oc, const char *message)
+ 	}
+ 	task_unlock(victim);
+ 
++	/* cpte: the kill's class against the pending grow, once per kill. */
++	cpte_grow_count_kill(oc);
++
+ 	if (__ratelimit(&oom_rs)) {
+ 		dump_header(oc);
+ 		dump_oom_victim(oc, victim);
+@@ -1120,6 +1123,25 @@ bool out_of_memory(struct oom_control *oc)
+ 		return true;
+ 	}
+ 
++	/*
++	 * cpte (the grow hold): while the disk tier grows (GROWING: a grow is coming, the
++	 * provisioner is registered, no swap device has free space and stores are on), a page
++	 * allocator request is held instead of killing.  The grow's attach brings the room a kill
++	 * would make, so the request waits for it rather than kill early ("Waiting for a grow" in
++	 * Documentation/admin-guide/mm/cpte.rst).  A held pass kills nothing and returns true; the
++	 * allocator drops oom_lock, sleeps a jiffy and retries.  The hold ends at the attach or
++	 * when the grow's window closes (the state reads EXPIRED), and at the latest at either of
++	 * two ends (cpte_oom_grow_hold): the request's grow budget, T_grow + 10 s from its first
++	 * held pass, and the force clock's, T_grow + 10 s after the first force since an attach (a
++	 * held pass is one).  After the dying step, so a dying task still gets its victim's exit.
++	 * Before the !__GFP_FS return: a NOFS request is held too, so __alloc_pages_may_oom() can
++	 * give it HR's min-reserve attempt (HR, the handle-holder reserve: cpte_hr_eligible() in
++	 * mm/cpte_file.c; oc->cpte_hr); when the branch does not hold it (not GROWING, or out of
++	 * its budget or the clock), it reaches the !__GFP_FS return below, the answer without cpte.
++	 */
++	if (cpte_oom_grow_hold(oc))
++		return true;
++
+ 	/*
+ 	 * The OOM killer does not compensate for IO-less reclaim.
+ 	 * But mem_cgroup_oom() has to invoke the OOM killer even
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 2fef4092c..80c5b4fb8 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -48,6 +48,8 @@
+ #include <linux/page_owner.h>
+ #include <linux/page_table_check.h>
+ #include <linux/memcontrol.h>
++#include <linux/cpte.h>
++#include <linux/debugfs.h>
+ #include <linux/ftrace.h>
+ #include <linux/lockdep.h>
+ #include <linux/psi.h>
+@@ -4060,9 +4062,33 @@ __alloc_pages_cpuset_fallback(gfp_t gfp_mask, unsigned int order,
+ 	return page;
+ }
+ 
++/* Was this pass of out_of_memory() held by the grow hold (cpte_oom_grow_hold)? */
++static inline bool oom_grow_held(const struct oom_control *oc)
++{
++#ifdef CONFIG_CPTE
++	return oc->cpte_grow_held;
++#else
++	return false;
++#endif
++}
++
++/*
++ * Does this pass get HR's min-reserve attempt (HR, the handle-holder reserve:
++ * cpte_oom_grow_hold, cpte_hr_eligible() in mm/cpte_file.c)?
++ */
++static inline bool oom_grow_hr(const struct oom_control *oc)
++{
++#ifdef CONFIG_CPTE
++	return oc->cpte_hr;
++#else
++	return false;
++#endif
++}
++
+ static inline struct page *
+ __alloc_pages_may_oom(gfp_t gfp_mask, unsigned int order,
+-	const struct alloc_context *ac, unsigned long *did_some_progress)
++	const struct alloc_context *ac, unsigned long *did_some_progress,
++	unsigned long *grow_budget)
+ {
+ 	struct oom_control oc = {
+ 		.zonelist = ac->zonelist,
+@@ -4070,6 +4096,12 @@ __alloc_pages_may_oom(gfp_t gfp_mask, unsigned int order,
+ 		.memcg = NULL,
+ 		.gfp_mask = gfp_mask,
+ 		.order = order,
++#ifdef CONFIG_CPTE
++		/* A kill from here is at a wait site (its class: cpte_grow_count_kill). */
++		.cpte_site = CPTE_OOM_SITE_ALLOC,
++		/* The allocation's grow budget, for cpte_oom_grow_hold (the grow hold). */
++		.cpte_budget = grow_budget,
++#endif
+ 	};
+ 	struct page *page;
+ 
+@@ -4137,13 +4169,37 @@ __alloc_pages_may_oom(gfp_t gfp_mask, unsigned int order,
+ 		/*
+ 		 * Help non-failing allocations by giving them access to memory
+ 		 * reserves
++		 *
++		 * cpte: a request the grow hold held gets this
++		 * attempt too.
+ 		 */
+ 		if (gfp_mask & __GFP_NOFAIL)
+ 			page = __alloc_pages_cpuset_fallback(gfp_mask, order,
+ 					ac->alloc_flags|ALLOC_NO_WATERMARKS, ac);
++		/*
++		 * cpte (HR): a request the grow hold held that may hold
++		 * what a commit waits for (!__GFP_FS or current->journal_info; cpte_hr_eligible,
++		 * mm/cpte_file.c) gets one attempt per held pass at min/2, the band NOFAIL gets at
++		 * nopage.  Without __GFP_DIRECT_RECLAIM, so nothing reclaims or sleeps under
++		 * oom_lock; it takes only the zone locks the NOFAIL attempt above takes.  No new
++		 * lock (L1-L7 are the ctab entry's rules).
++		 */
++		if (!page && oom_grow_hr(&oc)) {
++			gfp_t hr_gfp = gfp_mask & ~__GFP_DIRECT_RECLAIM;
++			unsigned int hr_flags = ac->alloc_flags | ALLOC_MIN_RESERVE;
++
++			page = __alloc_pages_cpuset_fallback(hr_gfp, order, hr_flags, ac);
++			cpte_oom_hr_note(!!page);
++		}
+ 	}
+ out:
+ 	mutex_unlock(&oom_lock);
++	/*
++	 * oc->cpte_grow_held: a held pass sleeps one jiffy, as a lost trylock does, after oom_lock
++	 * is dropped so nothing sleeps under it; the slowpath retries (did_some_progress).
++	 */
++	if (oom_grow_held(&oc) && !page)
++		schedule_timeout_uninterruptible(1);
+ 	return page;
+ }
+ 
+@@ -4608,9 +4664,20 @@ static bool oom_reserves_allowed(struct task_struct *tsk)
+ /*
+  * Distinguish requests which really need access to full memory
+  * reserves from oom victims which can live with a portion of it
++ *
++ * cpte (GR, the provisioner's grow reserve; cpte_gr() in mm/cpte_file.c): after the
++ * allocator's own grants, outside interrupt context, the registered provisioner thread may
++ * use the reserves while its grow is coming (cpte_gr, mm/cpte_file.c: the rule, its cap and
++ * its locks).  @order: the request's order (no GR
++ * above PAGE_ALLOC_COSTLY_ORDER); 0 for gfp_pfmemalloc_allowed().  @gr: the slowpath's GR
++ * answer, counted there; NULL for gfp_pfmemalloc_allowed() (no count, no answer kept).
+  */
+-static inline int __gfp_pfmemalloc_flags(gfp_t gfp_mask)
++static inline int __gfp_reserve_flags(gfp_t gfp_mask, unsigned int order, enum cpte_gr *gr)
+ {
++	enum cpte_gr g;
++
++	if (gr)
++		*gr = CPTE_GR_NONE;
+ 	if (unlikely(gfp_mask & __GFP_NOMEMALLOC))
+ 		return 0;
+ 	if (gfp_mask & __GFP_MEMALLOC)
+@@ -4622,11 +4689,21 @@ static inline int __gfp_pfmemalloc_flags(gfp_t gfp_mask)
+ 			return ALLOC_NO_WATERMARKS;
+ 		else if (oom_reserves_allowed(current))
+ 			return ALLOC_OOM;
++		g = cpte_gr(!!gr, order);
++		if (gr)
++			*gr = g;
++		if (g == CPTE_GR_GRANT)
++			return ALLOC_NO_WATERMARKS;
+ 	}
+ 
+ 	return 0;
+ }
+ 
++static inline int __gfp_pfmemalloc_flags(gfp_t gfp_mask)
++{
++	return __gfp_reserve_flags(gfp_mask, 0, NULL);
++}
++
+ bool gfp_pfmemalloc_allowed(gfp_t gfp_mask)
+ {
+ 	return !!__gfp_pfmemalloc_flags(gfp_mask);
+@@ -4809,6 +4886,13 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
+ 	int reserve_flags;
+ 	bool compact_first = false;
+ 	bool can_retry_reserves;
++	/*
++	 * cpte: the allocation's grow budget, kept across restart and
++	 * retry; the grow hold sets it at its first held pass (cpte_oom_grow_hold).
++	 */
++	unsigned long grow_budget = 0;
++	/* cpte: the reserve test's last GR answer (__gfp_reserve_flags), and the one before. */
++	enum cpte_gr gr = CPTE_GR_NONE, gr_was;
+ 	unsigned long alloc_start_time = jiffies;
+ 
+ 	/*
+@@ -4907,10 +4991,18 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
+ 	if (page)
+ 		goto got_pg;
+ 
+-	reserve_flags = __gfp_pfmemalloc_flags(gfp_mask);
++	/*
++	 * cpte (GR): gr keeps the last answer, for the charge at got_pg and the count before
++	 * may_oom.  A GR grant that ends (the cap, the state, the clock) gives its flags back, so
++	 * the request takes the allocator's own path again, with the flags restart computes.
++	 */
++	gr_was = gr;
++	reserve_flags = __gfp_reserve_flags(gfp_mask, order, &gr);
+ 	if (reserve_flags)
+ 		alloc_flags = alloc_flags_cma(gfp_mask) | reserve_flags |
+ 				ac->alloc_flags | (alloc_flags & ALLOC_KSWAPD);
++	else if (gr_was == CPTE_GR_GRANT)
++		alloc_flags = ac->alloc_flags | alloc_flags_slowpath(gfp_mask, order);
+ 
+ 	/*
+ 	 * Reset the nodemask and zonelist iterators if memory policies can be
+@@ -5037,6 +5129,20 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
+ 	    check_retry_zonelist(zonelist_iter_cookie))
+ 		goto restart;
+ 
++	/*
++	 * cpte (GR): fail fast a !NOFAIL __GFP_NOMEMALLOC request that GR would grant, after its
++	 * first failed reclaim round, instead of at the __GFP_NOMEMALLOC exit below.
++	 * slub's sheaf refill carries the flag and asks a whole sheaf, so at the floor each
++	 * refill of the registered thread paid every no-progress retry (MAX_RECLAIM_RETRIES)
++	 * before failing to the fallback that GR serves.  The answer is that exit's: GRANT ->
++	 * counted grow_reserve_nomem, nopage, no kill.  count false: a request that goes on
++	 * (NONE, CAP) is counted once, at that exit.  Example: the GR thread at the floor, an
++	 * order-0 refill: one try_to_free_pages() call, then nopage.
++	 */
++	if ((gfp_mask & __GFP_NOMEMALLOC) && !nofail &&
++	    cpte_gr(false, order) == CPTE_GR_GRANT && cpte_gr_nomem())
++		goto nopage;
++
+ 	if (should_reclaim_retry(gfp_mask, order, ac, alloc_flags,
+ 				 did_some_progress > 0, &no_progress_loops))
+ 		goto retry;
+@@ -5072,8 +5178,32 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
+ 	    check_retry_zonelist(zonelist_iter_cookie))
+ 		goto restart;
+ 
++	/*
++	 * cpte (mm/cpte_file.c's GR rule): reclaim failed a __GFP_NOMEMALLOC request,
++	 * whose reserve test never asked GR.  Ask now, as if the flag were not set: a request GR
++	 * would grant fails here without a kill, as the allocator's victim exit below fails a
++	 * victim's, and its caller's fallback (slub's ___slab_alloc with the caller's gfp) reaches
++	 * the reserve test and gets GR.  GR itself never ignores the flag: slub's refills carry it
++	 * so that no task fills shared sheaves with reserve pages.  CAP: counted
++	 * (grow_reserve_oom), the OOM kill.  Never for NOFAIL, which must not fail.  Process
++	 * context, interrupts on: this is after reclaim.  The answer stays local: gr is NONE for
++	 * this request (its reserve test returned before GR), and got_pg must not charge a page no
++	 * grant gave.
++	 */
++	if ((gfp_mask & __GFP_NOMEMALLOC) && !nofail) {
++		enum cpte_gr g = cpte_gr(true, order);
++
++		if (g == CPTE_GR_GRANT && cpte_gr_nomem())
++			goto nopage;
++		/* CAP: GR-answered, and it reaches may_oom. */
++		if (g != CPTE_GR_NONE)
++			cpte_gr_oom();
++	}
++
+ 	/* Reclaim has failed us, start killing things */
+-	page = __alloc_pages_may_oom(gfp_mask, order, ac, &did_some_progress);
++	if (gr != CPTE_GR_NONE)
++		cpte_gr_oom();
++	page = __alloc_pages_may_oom(gfp_mask, order, ac, &did_some_progress, &grow_budget);
+ 	if (page)
+ 		goto got_pg;
+ 
+@@ -5137,6 +5267,9 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
+ 		page = NULL;
+ 		goto restart;
+ 	}
++	/* cpte (GR): a page taken under a GR grant counts against this grow's cap. */
++	if (page && gr == CPTE_GR_GRANT)
++		cpte_gr_charge(order);
+ 	return page;
+ }
+ 
+-- 
+2.98.0
+

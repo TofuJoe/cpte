@@ -1,0 +1,56 @@
+[    7.895555] pubgen: page allocation failure: order:1, mode:0xc0de0(GFP_KERNEL|__GFP_HIGH|__GFP_ZERO|__GFP_COMP|__GFP_NOMEMALLOC), nodemask=(null),cpuset=/,mems_allowed=0
+[    7.895588] CPU: 0 UID: 0 PID: 228 Comm: pubgen Not tainted 7.4.0-rc3-g6ce8463d5df7 #1 PREEMPT(lazy) 
+[    7.895596] Hardware name: QEMU Standard PC (i440FX + PIIX, 1996), BIOS 1.17.0-10.fc44 06/10/2025
+[    7.895613] Call Trace:
+[    7.895625]  <TASK>
+[    7.895626]  dump_stack_lvl+0x5d/0x80
+[    7.895666]  warn_alloc+0x171/0x1c0
+[    7.895710]  __alloc_pages_slowpath.constprop.0+0x971/0xe10
+[    7.895715]  __alloc_frozen_pages_noprof+0x42f/0x4e0
+[    7.895716]  ? srso_return_thunk+0x5/0x5f
+[    7.895780]  alloc_pages_mpol+0xb8/0x190
+[    7.895803]  folio_alloc_noprof+0x4f/0xf0
+[    7.895804]  ? srso_return_thunk+0x5/0x5f
+[    7.895806]  ? srso_return_thunk+0x5/0x5f
+[    7.895807]  swap_cluster_alloc_table.part.0+0x1c/0xb0
+[    7.895825]  isolate_lock_cluster+0x1b7/0x1d0
+[    7.895827]  ? srso_return_thunk+0x5/0x5f
+[    7.895828]  cluster_alloc_swap_entry+0x7f/0x4e0
+[    7.895831]  ? srso_return_thunk+0x5/0x5f
+[    7.895832]  folio_alloc_swap+0x27f/0x3f0
+[    7.895834]  shrink_folio_list+0x911/0x13e0
+[    7.895857]  ? mod_lruvec_state+0x24/0x40
+[    7.895890]  evict_folios+0x195/0x6e0
+[    7.895895]  try_to_shrink_lruvec+0xd9/0x430
+[    7.895899]  shrink_one+0xd4/0x1c0
+[    7.895900]  ? should_abort_scan+0x74/0x160
+[    7.895902]  shrink_many+0x13b/0x2a0
+[    7.895906]  shrink_node+0x5ee/0x6e0
+[    7.895908]  ? srso_return_thunk+0x5/0x5f
+[    7.895911]  do_try_to_free_pages+0xa9/0x470
+[    7.895913]  try_to_free_pages+0xf4/0x220
+[    7.895917]  __alloc_pages_slowpath.constprop.0+0x576/0xe10
+[    7.895922]  __alloc_frozen_pages_noprof+0x42f/0x4e0
+[    7.895925]  alloc_pages_mpol+0xb8/0x190
+[    7.895928]  vma_alloc_folio_noprof+0x6a/0xd0
+[    7.895930]  alloc_anon_folio+0x1ad/0x470
+[    7.895943]  ? __pte_offset_map+0x1b/0x100
+[    7.895951]  do_anonymous_page+0xf8/0x5a0
+[    7.895953]  ? handle_pte_fault+0x175/0x270
+[    7.895955]  __handle_mm_fault+0x47c/0x6e0
+[    7.895957]  ? srso_return_thunk+0x5/0x5f
+[    7.895961]  handle_mm_fault+0x10d/0x370
+[    7.895963]  do_user_addr_fault+0x2c7/0x850
+[    7.895978]  exc_page_fault+0x90/0x1e0
+[    7.895985]  ? ret_from_fork+0x5b/0x270
+[    7.896003]  asm_exc_page_fault+0x26/0x30
+[    7.896024] RIP: 0033:0x40246a
+[    7.896032] Code: 4b 8d 04 92 4c 89 d3 4c 31 c1 4c 31 d2 48 c1 c0 07 48 c1 e3 11 48 83 c6 08 49 31 ca 48 8d 04 c0 49 31 d0 48 31 d9 48 c1 ca 13 <48> 89 46 f8 49 39 f3 75 cd 48 81 c7 00 10 00 00 66 0f 1f 44 00 00
+[    7.896040] RSP: 002b:00007ffff1ba5890 EFLAGS: 00010a06
+[    7.896047] RAX: 1e92c2595437014b RBX: f099cf0d2cb60000 RCX: 2a4a1db1546715e8
+[    7.896053] RDX: 5573899380ebef98 RSI: 00007faeded47008 RDI: 00007faeded47000
+[    7.896054] RBP: 9e3779b97f4a7c15 R08: 219ceba626fff925 R09: 00007ffff1ba5930
+[    7.896055] R10: 9d1baaf09f5783b3 R11: 00007faeded47600 R12: 94d049bb133111eb
+[    7.896055] R13: bf58476d1ce4e5b9 R14: 9e3779b97f4a7c15 R15: 94d049bb133111eb
+[    7.896059]  </TASK>
+[  900.000000] HARNESS-RESULT: PASS

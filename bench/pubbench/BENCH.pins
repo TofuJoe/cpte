@@ -1,0 +1,29 @@
+# The pins of the benchmark set (PUBBENCH_HOST=local reads this file).
+# Kernel keys: the benchmark kernel (tree 137f506021ee1f645deb286fc74e570b78af3f35 = the 29 patches on mainline commit 4843f6873f7c, 921 commits after v7.4-rc3).
+# bench_node: the NUMA node reserved for the benchmark.
+# disk_extents_sha256: the extents of the data disk image after the template's first write (benchdisk.sh).
+# qemu_sha256: sha256 of the qemu-system-x86_64 binary on PATH, symlinks resolved.
+# initramfs_content, pubgen, template, kunit_*: measured on the bench host.
+# vcpu_slice_ns: the custom EEVDF slice (ns) of QEMU's vCPU and iothread threads in the arm runs (PUBBENCH_SLICE_NS must equal it
+# when set); optional key.
+# Three values differ from the file that ran (see bench/README.md): provisioner_src, kernel_source, kbuild (directory names of the
+# bench host).
+kernel_commit=9b9ec9ccb6f9b5c906b70585d7cf3e8a13819fdf
+kernel_tree=137f506021ee1f645deb286fc74e570b78af3f35
+kernel_source=linux-bench
+release=7.4.0-rc3-g9b9ec9ccb6f9
+kbuild=bench-pub
+bzimage_sha256=ba18cf6e69c81c94f733c811b9eff90c9ec347970e32315ff65fcf65b320ecd9
+config_sha256=9e0e14755d6bdf5e7ea1ab537875446e0dd2a9a685ee0200599ba4565c121ab2
+initramfs_content_sha256=d790b96fe5b52c9536cc8e3987c05f645a526396725ca5d43f3383bdff037ddf
+provisioner_sha256=e9aad2f319c5ffa7cf9c63469aa7779e59a0bcabe4853925aaac9655593a5fbe
+provisioner_src=tools/cpte-provisioner/cpte-provisioner
+pubgen_sha256=c4b01fe5498bd642ba2d7c9ac3a0a0317d00b292bfbea979f2f7c589075dbc76
+template_sha256=b24f6aeee455874b041d73446be29d36a7e3e5eb215029251e485a3bd678d62d
+kunit_zsmalloc_slot=2/2
+kunit_cpte_ctab=16/16
+kunit_cpte_spill=41/99
+bench_node=2
+disk_extents_sha256=92b6bab08092c88b4137d3b52b085d5ec9b3fd8033b2230a143db2e35ac10a3a
+qemu_sha256=27cd395848940fc6482256d85096fc64bc4fe3f3e909824d51c202f8314cd9e9
+vcpu_slice_ns=100000

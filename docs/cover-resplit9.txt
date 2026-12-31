@@ -1,0 +1,470 @@
+From: TofuJoe
+Subject: [PATCH 00/29] mm: cpte, compressed-page PTE entries
+
+How this series was made.  AI models wrote it.  AI agent sessions
+wrote the code, the tests, the documentation and the commit messages.
+Other AI sessions, not the ones that wrote a change, reviewed it.
+Further AI sessions checked each round's report.  One person, the
+owner, is behind the work.  The owner set the goals and made the
+decisions marked as theirs; AI supervisor sessions planned the work,
+set priorities between rounds and approved rules and test plans,
+within the owner's goals.  The models were Anthropic's Claude models
+(Haiku, Opus, Sonnet and Fable), plus DeepSeek for a few early
+commits.  The
+development history is not published; the series and these tools are
+the release.  The commits of that history name their model in an
+Assisted-by: trailer.  These 25 patches are a new split of that
+history's final tree, and each carries the trailer of the session that
+made the split.  Patches 26 to 29 were added later: they are taken from
+that history as well, and carry the same trailer.  checkpatch reports
+that trailer as an error ("Unrecognized email address").
+
+The series is large: 76 files, 31525 lines added and 414 removed.
+21547 of the added lines are in 11 new cpte files (7538 of them are
+comment lines), and 4788 are changes to 56 existing files.  The rest
+are new KUnit tests (3959), new documentation (872) and three new
+helper files (359).
+
+Risks.  This series is experimental and not meant for merging.  It is
+posted so that the design and the code can be read and discussed.  A
+kernel with cpte on keeps reclaimed anonymous and shmem pages only in
+its compressed RAM tier or its spill files; a bug in it can lose those
+pages or return them wrong, and a lost page gets SIGBUS.  It has run
+only in QEMU guests: not on real hardware, not on any architecture but
+x86_64, and not under the waits described below.  Testing lists what
+was run.
+
+Patches 1 to 4 fix the base tree and do not depend on cpte:
+
+- patch 1: reclaim of a non-root memcg takes the thresholded stats
+  flush, instead of only the ratelimited one, before it decides about
+  deactivating anon;
+- patch 2: MGLRU's try to raise max_seq waits, bounded and ended by a
+  fatal signal, for a pending aging publish, where it returned at once;
+- patch 3: reparenting a memcg's deferred shrinker counts also sets the
+  parent's shrinker bits;
+- patch 4: the i915 shmem writeback unlocks the folio that
+  shmem_write_folio() returns locked with AOP_WRITEPAGE_ACTIVATE.
+
+cpte does not need patches 1, 3 and 4 (patch 1 acts on the classic
+LRU only, patch 3 has no user in this series, and patch 4 changes code
+that is not reached today); their messages say why.  The next release
+drops them.
+
+Patches 26 to 29 follow the cpte patches.  The functional runs below
+are of patch 25 and earlier ones; none of them includes patches 26 to
+29.  The benchmark below ran all 29 (tree 137f5060).  Patches 26 to 29:
+
+- patch 26: two DISK refaults on one full segment within the promotion
+  window queue the segment for promotion, but promote_one() refuses a
+  raw object and a compressed object over 3/4 page.  A new helper,
+  promote_can_move(), holds that rule; cpte_promote_note() checks it
+  first, so a refault of an object that cannot move neither starts nor
+  completes a pair, and debugfs cpte/stats counts it in
+  promote_note_skip;
+- patch 27: when a DISK fault of a raw or big object is the second on
+  its full segment within the promotion window, the whole 64 KiB segment
+  is read into one of 16 buffers of the faulting node, and the segment's
+  later faults copy their objects out of it.  spill/readahead (default
+  1) turns it off.  The commit message gives the bounds, the locking
+  (a new leaf spinlock, cpte_ra_lock, with no change to rules L1 to L7)
+  and the memory cost (1 MiB per node);
+- patch 28: cgroup_freeze_start_ns(), an accessor for the time a
+  cgroup's last freeze began, next to cgroup_task_frozen(), with a stub
+  returning 0 without CONFIG_CGROUPS.  Nothing uses it until patch 29;
+- patch 29: MADV_WILLNEED (and process_madvise()) on a private anonymous
+  or shmem range reads back the disk entries that the range's cgroup
+  stored since its last freeze began, by segment, each segment with at
+  least three of them once, and installs their pages as a fault would,
+  without a refault step.  The call is synchronous and is advice: its
+  allocations do not reclaim or wake kswapd, and it stops at a memory
+  bound or at the room under memory.high and memory.max, counting the
+  stop in willneed_budget or willneed_high.  spill/willneed (default 1)
+  turns it off, and debugfs stats gains eight willneed_* counters.
+
+cpte lets reclaim store anonymous and shmem pages compressed without a
+fixed-size swap device.  It reserves one swap type outside the range of
+real swap devices; the offset of such an entry is a 32-bit compressed
+object id (cid).  The page table entry of a stored anonymous page, or the
+page cache slot of a stored shmem page, holds that entry, and a fault on
+it decompresses the page back.
+
+Each cid names a 16-byte entry in the compressed object table (the
+ctab), which records where the object is, its state and its reference
+counts.  An object lives in one of two tiers:
+
+- the RAM tier: zstd or lz4 objects in one zsmalloc pool per node; a
+  page of one repeated word needs no object;
+- the disk tier (CONFIG_CPTE_FILE): file chunks that a userspace
+  provisioner attaches through /dev/cpte-ctl, cut into 64 KiB segments.
+  The spill shrinker moves objects there under pressure, a garbage
+  collector and a consolidator keep the chunks dense so the tier can
+  shrink, and refaulting objects are promoted back to RAM.
+
+Each stored page is charged to its memory cgroup as one page of
+memory.swap.  When memory runs out while the disk tier is growing, the
+kernel holds OOM kills for a bounded window (30 seconds by default),
+and a task whose charge was forced over memory.max while the tier grows
+waits at its return to user mode, for at most the window plus 10
+seconds.  A folio that the store refused is marked so that reclaim does
+not pay its compression on every pass, and before an OOM kill a verify
+walk checks the marked folios once more.
+Documentation/admin-guide/mm/cpte.rst (added in patch 24) describes the
+interfaces, the disk tier and the locking rules L1 to L7 that the
+commit messages refer to.
+
+Why this exists.  Linux can already keep anonymous memory compressed:
+zram is a block device of a size fixed when it is set up, used as swap,
+and zswap is a compressed cache in front of a swap device, which must
+exist and has a size of its own.  Both reach disk only through swap
+space sized in advance.  cpte has no device to size.  Its RAM tier is
+bounded by memory, and its disk tier grows and shrinks in files as the
+kernel asks, above a free-space floor that the provisioner keeps and
+under an optional limit.  This posting makes no claim that cpte is
+faster or uses less memory than zram or zswap.  One synthetic
+benchmark of the series ran on one host, with 3 runs per arm: README.md
+("Benchmark") has its summary, and docs/BENCH-METHOD.md the method,
+every run and the limits.
+
+Requirements: CONFIG_64BIT, CONFIG_SWAP, CONFIG_ZSMALLOC=y and
+CONFIG_LRU_GEN (MGLRU); not sparc64, not KMSAN, not ARM64_MTE (the
+store does not save a page's memory tags), not PREEMPT_RT (the entry
+lock is a bit spinlock held across spinlock_t sections).  With
+NUMA_BALANCING, CONFIG_CPTE is not offered on the largest layouts (more
+than 4096 CPUs with NODES_SHIFT 10, as MAXSMP sets on x86_64), without
+SPARSEMEM_VMEMMAP or with KASAN_SW_TAGS: page->flags then has no room
+for the bit that cpte adds.  The RAM tier needs a compressor built in,
+and CONFIG_CPTE depends on CONFIG_CRYPTO_ZSTD=y or CONFIG_CRYPTO_LZ4=y:
+the store path is set up at late_initcall time, and cpte.compressor=
+defaults to zstd and falls back to lz4.  The disk tier needs a userspace
+provisioner, which is not part of this series.  It is in
+tools/cpte-provisioner/ of the repository that carries these patches
+https://github.com/TofuJoe/cpte (release v0.1-experimental).
+
+The disk tier has one size limit, /sys/kernel/mm/cpte/spill/max_bytes.
+0, the default, means no limit.  A write takes a decimal number with an
+optional suffix K, M, G, T, P or E (powers of 1024), and it reads back
+in bytes; junk gives -EINVAL and an overflow gives -ERANGE.  (The tests
+below write plain numbers only; the suffixes and the two errors are not
+tested.)  The ceiling on the attached size is the smallest of max_bytes
+(when it is not 0), the attached size plus the filesystem room the
+provisioner last reported (while that report is under 15 seconds old),
+and 16 TiB.  A max_bytes below the attached size stops growth and
+refuses an attach, and detaches nothing.
+
+RAM cost of the table: every object in either tier has a 16-byte
+struct ctab_entry in RAM; with the header of its table page and its
+share of the table's directory, about 16.5 bytes per object.  On disk
+an object is an 8-byte header plus its compressed bytes.  A GiB of
+disk tier then costs 2^30 * 16.5 / (8 + C) bytes of RAM for objects of
+mean compressed size C, plus about 0.2 MiB of segment tables: about
+12 MiB at C = 1.4 KiB, about 4.3 MiB for 4 KiB objects stored raw, and
+about 64 MiB at C = 256.  Each attached chunk of 256 MiB (4096
+segments) holds about 50 KiB of segment tables, 0.2 MiB for the four
+chunks of a GiB.  A freed entry keeps its 4 KiB table page while other
+entries on that page live.  Nothing caps the table except the cid space,
+max_bytes, the provisioner's floor, memory.swap.max and memory itself;
+a table allocation that fails refuses the store and the page stays in
+RAM.  The table's pages are not charged to a memory cgroup.
+spill/meta_used_bytes reads what the entries of the disk tier's objects
+take, and the CpteMeta line of /proc/meminfo what the whole table takes.
+
+Known limits are listed at the end of
+Documentation/admin-guide/mm/cpte.rst.  Among them:
+
+- 4 KiB pages only;
+- a disk segment that fails a write is marked bad and never reused;
+  while it still holds live objects, the chunk that holds it is neither
+  shrunk nor given back; once they are gone, the chunk is given back as
+  any empty chunk;
+- writing 0 to /sys/kernel/mm/cpte/enabled reads every stored page
+  back, and needs the memory (or free swap space) for them.
+
+Build.  The cpte code that patches 5 to 19 add is compiled only from
+patch 20, which adds CONFIG_CPTE and CONFIG_CPTE_FILE; the store can be
+turned on only from patch 24.  A build problem in the code of patches 5
+to 19 therefore shows at patch 20, and a bisection with CONFIG_CPTE=y
+cannot stop inside patches 5 to 19, which do not offer the option.
+
+What was built on this series (x86_64, gcc 16.2.1, each configuration
+in its own build directory):
+
+- patches 10 to 15, one build after each patch, with CONFIG_CPTE=n
+  (a test configuration with lockdep, DEBUG_VM, KUnit, i915 and TTM);
+- patch 25 with that configuration;
+- patch 25 with CONFIG_CPTE=y, CONFIG_CPTE_FILE=y,
+  CONFIG_CPTE_KUNIT_TEST=y, generic KASAN, lockdep, DEBUG_VM,
+  DEBUG_LIST and PAGE_TABLE_CHECK_ENFORCED.
+
+None of these builds gave a warning or an error.  Not built on this
+series: patches 1 to 9 and 16 to 24 one by one, any patch before 25
+with CONFIG_CPTE=y, the msm and panthor drivers that patch 13 changes
+and the TTM KUnit test that it adds, distribution configurations, and
+any architecture but x86_64.
+
+Changes that a CONFIG_CPTE=n kernel compiles, patch by patch.  This
+list describes the code.  Its claims that nothing changes were not
+checked on this series by comparing object files.  Patches 15, 18 and
+25 have none, and patch 9 adds only calls of empty stubs and a struct
+lruvec field that such a build leaves out.  Where an entry says that
+nothing changes, the code is dead or equivalent in that build:
+
+- patch 1: reclaim of a non-root memcg flushes the memcg's stats, with
+  the usual threshold, instead of only the ratelimited flush;
+- patch 2: the MGLRU aging-publish wait described above;
+- patch 3: shrinker bits are set on the parent when deferred counts are
+  reparented;
+- patch 4: the i915 writeback unlock;
+- patch 5: zswap's per-CPU acomp context moves to mm/acomp_pcpu.c, and
+  its CPU-hotplug state is set up once, on first use;
+- patch 6: zs_malloc() and zs_free() are split around internal helpers;
+  zs_malloc_slot(), zs_free_slot() and zs_obj_class_index() are added
+  and have no caller;
+- patch 7: MAX_SWAPFILES and the SWP_* sums carry a term of value 0;
+  enum softleaf_type gains SOFTLEAF_CPTE, which raises the values of
+  the later types by one, so the code that tests them uses other
+  constants; struct swap_io_ctx has two more fields, so the frames of
+  its users grow; nothing changes;
+- patch 8: copy_pte_range() tests the copy result against
+  CPTE_DUP_RETRY, which nothing returns in this build, in two places,
+  the second with a fatal signal check behind it; the cpte branches of
+  the other walkers, and move_cpte_pte(), compile away; nothing
+  changes;
+- patch 10: do_swap_page() moves its non-present handling into
+  swp_pte_to_present(), a global function with the same code;
+  scan_control gains three bits; shrink_folio_list() sets two
+  swap_io_ctx values that only the cpte store reads; nothing changes;
+- patch 11: do_wp_page() loses its static;
+- patch 12: the three memcg stat items of cpte exist, as the zswap ones
+  do, so the memcg stat arrays are three entries longer; the items stay
+  0 and memory.stat does not show them; the reclaim checks keep their
+  swap-only tests; the OOM totals, /proc/PID/oom_score and the memcg
+  limit read total_swap_pages, after a read of the RAM size whose value
+  is not used; mem_cgroup_anon_backing_present() is built, and its
+  callers are behind a test that is false; nothing changes;
+- patch 13: the shrinkers' swap checks read the same value as before;
+  ttm_backup_bytes_avail() reads the two anon LRU counters and returns
+  the same value; the TTM test is built only with its KUnit option;
+- patch 14: shmem_swapin_folio() has a settle argument that is not
+  read, the base's inline swap-out counting moves into
+  shmem_count_swpout_fallback(), shrink_folio_list() has a case for a
+  new pageout() result that nothing returns, and three store steps and
+  a swaplist helper are built with no caller; nothing changes;
+- patch 16: reclaim_state gains three counters that stay 0,
+  shrink_node() calls a throttle that then returns at once, and
+  reclaim_throttle_wake_writeback() is built with no caller;
+- patch 17: swap_extent_sector() is added without a caller, and
+  destroy_swap_extents() loses its static;
+- patch 19: mem_cgroup_over_high() is built with no caller, and
+  mem_cgroup_css_offline() calls an empty stub;
+- patch 20: CONFIG_CPTE and CONFIG_CPTE_FILE are offered; workingset.c's
+  shadow, eviction and refault helpers take the eviction mask and the
+  bucket order as arguments, and mem_cgroup_margin() a flag that is
+  false here, with the same results; the helpers of the new page flag
+  are header stubs that return false; the boot-time workingset line in
+  the kernel log also reports the cpte bit count and bucket order;
+- patch 21: mem_cgroup_out_of_memory() and mem_cgroup_oom() take the
+  kill's site and an expired flag, and __alloc_pages_may_oom() a grow
+  budget, which only CONFIG_CPTE stores; __gfp_pfmemalloc_flags()
+  becomes a call of __gfp_reserve_flags(), which takes the order and a
+  grant argument; the OOM and allocation paths call stubs that return
+  false or no grant, among them the grow hold that out_of_memory()
+  asks, which returns false, and a note in __alloc_pages_may_oom(),
+  which is empty; nothing changes;
+- patch 22: resume_user_mode_work() and the page allocator's fast path
+  call stubs that return at once, and try_charge_memcg() evaluates a
+  force test whose last term is a stub that returns false;
+- patch 23: should_reclaim_retry()'s zone loop moves into
+  zones_retry_viable(), zone_reclaimable_pages() calls
+  zone_reclaimable_pages_retry() with the same count (with MGLRU on, it
+  calls can_demote() and subtracts a stub count that is 0), MGLRU's
+  sort_folio(), __folio_inc_gen() and try_to_shrink_lruvec() test marks
+  and states that are always clear, and scan_control gains
+  cpte_skipped, which try_to_shrink_lruvec() sets to 0 and tests and
+  nothing else writes at run time; folio_mark_accessed(),
+  folio_referenced(), shrink_folio_list(), __free_pages_prepare(),
+  lruvec_add_folio() and walk_update_folio() test the new page flag,
+  which is always clear; out_of_memory() asks two helpers that return
+  false (a verify stub that finds nothing, and an IS_ENABLED() test),
+  and __alloc_pages_may_oom() a wait stub that returns false;
+  uncharge_folio(), mem_cgroup_migrate() and folio_alloc_swap() call
+  empty stubs, mem_cgroup_css_free() calls a function that returns at
+  once, and the memcg offline path looks up the two lruvecs that it
+  passes to an empty stub; nothing changes;
+- patch 24: drain_mmlist() asks a stub that is false.
+
+Testing: the functional runs below were not timed (the benchmark
+below, which ran all 29 patches, tree 137f5060, is the one timed
+test).  Three runs of patch 25
+with CONFIG_CPTE=y, each booted cpte=on in an x86_64 QEMU guest:
+
+- with KASAN, lockdep and DEBUG_VM: the boot-time KUnit suites pass
+  (zsmalloc_slot 2/2, cpte_ctab 16/16 and cpte_spill 41/41 cases; the
+  41 cpte_spill cases are 99 tests with the 60 rows of its 2
+  parameterised cases); a test then reads the debugfs files and
+  creates and removes 50 child memory cgroups.  This run stores no page;
+- with KASAN, lockdep and DEBUG_VM: the same KUnit suites pass, and a
+  disk-tier sizing test of spill/max_bytes passes: with one 16 MiB
+  chunk on ext4 attached and objects moved to it, a max_bytes below the
+  attached size becomes the ceiling, a value of 2^62 is cut to the
+  attached size plus the reported room, and 0 leaves the attached size
+  plus the room (the provisioner's room report was 0 here);
+- with lockdep and DEBUG_VM, no KASAN: the same KUnit suites and the
+  test of the first run pass.
+
+None of these runs reported a BUG, WARNING, lockdep or hung-task splat,
+and the disk tier's write error count read 0 in each.
+
+No run listed above checked the contents of pages read back from
+either tier; the benchmark below did.
+Not tested on this series: real hardware; a workload that fills memory,
+except the benchmark's; the grow wait, the held OOM
+kill and the return-to-user wait; the consolidator and the disk GC as a
+whole; memcg accounting (memory.swap.current, memory.swap.max, the
+charge at fault, reparenting); shmem and tmpfs stores; the drain when
+cpte is turned off; suspend and hibernation; builds other than
+x86_64.
+
+Benchmark.  A timed, synthetic benchmark ran the series (tree
+137f506021ee1f645deb286fc74e570b78af3f35; these patches give tree
+dd0beca8b3cd47c6f106906e9f22b2306fc866dd, which differs from it only in
+comments, SPDX tags and the ABI document's Contact lines) in a 2 GiB
+QEMU/KVM guest:
+four arms (zram lzo-rle; zram zstd plus a swap file; zswap zstd plus a
+swap file; cpte), 3 runs per arm, no significance tests.  Every page
+that was read back was compared in full, and no run reported a
+mismatch.  README.md has the summary; docs/BENCH-METHOD.md has the
+method, every run and the limits.
+
+No patch carries a Signed-off-by line: this is not a submission.
+
+TofuJoe (29):
+  mm/vmscan: take the thresholded memcg stats flush when reclaiming a memcg
+  mm/vmscan: wait for the MGLRU aging publish instead of failing the try
+  mm/shrinker: set the parent's shrinker bits when a memcg goes offline
+  drm/i915: unlock the folio when shmem_write_folio() activates it
+  mm: factor the per-CPU acomp context out of zswap
+  mm/zsmalloc: add caller-provided handle slots, with KUnit tests
+  mm: reserve a swap type for compressed PTE entries
+  mm: teach the non-present PTE walkers about cpte entries
+  mm/cpte: add the ctab, the cid to entry table
+  mm/cpte: store anon folios from reclaim in a compressed RAM tier
+  mm/cpte: fault compressed entries back in
+  mm/cpte: one capacity helper for anon backing, and memcg accounting
+  drm: count pages stored by cpte in the shrinkers' swap check
+  mm/cpte: store shmem, tmpfs and SysV shm folios
+  mm/cpte: the disk tier's object format and segment table
+  mm/cpte: stage and spill objects to the disk tier
+  mm/cpte: file chunks, the /dev/cpte-ctl UAPI and spill sizing
+  mm/cpte: disk GC and discard
+  mm/cpte: consolidate sparse chunks so the tier can shrink
+  mm/cpte: add CONFIG_CPTE, promote disk refaults, feed refaults to MGLRU
+  mm/cpte: wait for the disk tier to grow, and hold kills while it does
+  mm/cpte: the return-to-user wait and the memcg force
+  mm/cpte: the attempted mark and the kill-time verify walk
+  mm/cpte: boot parameters, sysfs enable/disable/drain and documentation
+  mm/cpte: KUnit tests for the ctab and the spill tier
+  mm/cpte: do not queue promotion for an object that cannot move
+  mm/cpte: read a raw or big object's segment ahead
+  cgroup: add cgroup_freeze_start_ns()
+  mm/cpte: on MADV_WILLNEED, read back entries stored since a cgroup's last freeze
+
+ .../ABI/testing/sysfs-kernel-mm-cpte          |  248 +
+ .../admin-guide/kernel-parameters.txt         |   25 +
+ Documentation/admin-guide/mm/cpte.rst         |  624 ++
+ Documentation/admin-guide/mm/index.rst        |    1 +
+ .../userspace-api/ioctl/ioctl-number.rst      |    1 +
+ MAINTAINERS                                   |    1 +
+ arch/s390/mm/gmap_helpers.c                   |   13 +
+ drivers/gpu/drm/i915/gem/i915_gem_shmem.c     |   14 +
+ drivers/gpu/drm/i915/gem/i915_gem_shrinker.c  |    6 +-
+ drivers/gpu/drm/msm/msm_gem_shrinker.c        |    7 +-
+ drivers/gpu/drm/panthor/panthor_gem.c         |    6 +-
+ drivers/gpu/drm/ttm/tests/Makefile            |    1 +
+ drivers/gpu/drm/ttm/tests/ttm_backup_test.c   |  359 +
+ drivers/gpu/drm/ttm/ttm_backup.c              |    3 +-
+ fs/proc/base.c                                |    3 +-
+ fs/proc/meminfo.c                             |   16 +
+ fs/proc/task_mmu.c                            |   17 +
+ include/linux/anon_backing.h                  |   93 +
+ include/linux/cgroup.h                        |   15 +
+ include/linux/cpte.h                          |  310 +
+ include/linux/cpuhotplug.h                    |    1 +
+ include/linux/fs.h                            |    2 +
+ include/linux/leafops.h                       |   27 +
+ include/linux/memcontrol.h                    |   74 +
+ include/linux/mm_inline.h                     |   26 +
+ include/linux/mmzone.h                        |  101 +
+ include/linux/oom.h                           |   39 +
+ include/linux/page-flags.h                    |   25 +
+ include/linux/resume_user_mode.h              |    2 +
+ include/linux/rmap.h                          |   13 +
+ include/linux/sched.h                         |   15 +
+ include/linux/swap.h                          |   58 +-
+ include/linux/swap_ops.h                      |    8 +
+ include/linux/vm_event_item.h                 |    3 +
+ include/linux/zsmalloc.h                      |    5 +
+ include/trace/events/mmflags.h                |    9 +-
+ include/uapi/linux/cpte.h                     |   51 +
+ kernel/fork.c                                 |    9 +
+ mm/Kconfig                                    |   89 +
+ mm/Makefile                                   |   11 +
+ mm/acomp_pcpu.c                               |  221 +
+ mm/acomp_pcpu.h                               |   45 +
+ mm/cpte.c                                     | 4706 +++++++++++++
+ mm/cpte_ctab.c                                | 1210 ++++
+ mm/cpte_ctab_kunit.c                          | 1328 ++++
+ mm/cpte_file.c                                | 3331 +++++++++
+ mm/cpte_file.h                                |  179 +
+ mm/cpte_gc.c                                  | 1774 +++++
+ mm/cpte_internal.h                            | 2046 ++++++
+ mm/cpte_shmem.c                               |  545 ++
+ mm/cpte_size.c                                | 1156 +++
+ mm/cpte_spill.c                               | 6239 +++++++++++++++++
+ mm/cpte_spill_kunit.c                         | 2057 ++++++
+ mm/debug_vm_pgtable.c                         |   47 +
+ mm/folio.c                                    |    3 +
+ mm/hmm.c                                      |    4 +
+ mm/internal.h                                 |  357 +
+ mm/madvise.c                                  |   33 +-
+ mm/memcontrol.c                               |  363 +-
+ mm/memory.c                                   |  156 +-
+ mm/mincore.c                                  |    8 +
+ mm/mmzone.c                                   |    1 +
+ mm/oom_kill.c                                 |   83 +-
+ mm/page_alloc.c                               |  247 +-
+ mm/page_vma_mapped.c                          |   18 +
+ mm/rmap.c                                     |   83 +
+ mm/shmem.c                                    |  607 +-
+ mm/shrinker.c                                 |   23 +
+ mm/swapfile.c                                 |   28 +-
+ mm/userfaultfd.c                              |   47 +
+ mm/vmscan.c                                   | 1654 ++++-
+ mm/vmstat.c                                   |    3 +
+ mm/workingset.c                               |  449 +-
+ mm/zsmalloc.c                                 |  170 +-
+ mm/zsmalloc_kunit.c                           |  215 +
+ mm/zswap.c                                    |  172 +-
+ 76 files changed, 31525 insertions(+), 414 deletions(-)
+ create mode 100644 Documentation/ABI/testing/sysfs-kernel-mm-cpte
+ create mode 100644 Documentation/admin-guide/mm/cpte.rst
+ create mode 100644 drivers/gpu/drm/ttm/tests/ttm_backup_test.c
+ create mode 100644 include/linux/anon_backing.h
+ create mode 100644 include/linux/cpte.h
+ create mode 100644 include/uapi/linux/cpte.h
+ create mode 100644 mm/acomp_pcpu.c
+ create mode 100644 mm/acomp_pcpu.h
+ create mode 100644 mm/cpte.c
+ create mode 100644 mm/cpte_ctab.c
+ create mode 100644 mm/cpte_ctab_kunit.c
+ create mode 100644 mm/cpte_file.c
+ create mode 100644 mm/cpte_file.h
+ create mode 100644 mm/cpte_gc.c
+ create mode 100644 mm/cpte_internal.h
+ create mode 100644 mm/cpte_shmem.c
+ create mode 100644 mm/cpte_size.c
+ create mode 100644 mm/cpte_spill.c
+ create mode 100644 mm/cpte_spill_kunit.c
+ create mode 100644 mm/zsmalloc_kunit.c
+
+base-commit: 4843f6873f7c4835e62f2c73ba0fd538e57a2f22

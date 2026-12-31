@@ -1,0 +1,11 @@
+run_id,smoke,case,block,arm,stop,stop_phase,classes,status,M4_GiB
+pb-main-b0-a4,0,main,0,4,cap,3,,MEASURED,
+pb-main-b1-a4,0,main,1,4,cap,3,,MEASURED,
+pb-main-b2-a4,0,main,2,4,cap,3,,MEASURED,
+pb-main-b3-a4,0,main,3,4,cap,3,,MEASURED,
+pb-main-b4-a4,0,main,4,4,cap,3,,MEASURED,
+pb-main-b0-a2,0,main,0,2,cap,3,,MEASURED,
+pb-main-b1-a2,0,main,1,2,cap,3,,MEASURED,
+pb-main-b2-a2,0,main,2,2,cap,3,,MEASURED,
+pb-main-b3-a2,0,main,3,2,cap,3,,MEASURED,
+pb-main-b4-a2,0,main,4,2,cap,3,,MEASURED,

@@ -1,0 +1,67 @@
+From 2bafd141e2f49edebe4f7b108acea9062b2bb1ef Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:43:45 +0000
+Subject: [PATCH 04/29] drm/i915: unlock the folio when shmem_write_folio()
+ activates it
+
+__shmem_writeback() passes each unmapped folio that writeback_iter()
+returns to shmem_write_folio() and gives the result to writeback_iter()
+as its error.  When shmem_write_folio() keeps the folio in memory it
+returns AOP_WRITEPAGE_ACTIVATE with the folio still locked ("Return with
+folio locked").  __shmem_writeback() does not handle that: it would
+leave the folio locked and pass the positive value on to
+writeback_iter(), which has WARN_ON_ONCE(*error > 0).
+
+This cannot happen today, because the loop never visits a folio.
+writeback_iter() looks folios up by PAGECACHE_TAG_DIRTY (wbc_to_tag()
+for WB_SYNC_NONE), and shmem never sets that tag: its ->dirty_folio is
+noop_dirty_folio(), which sets only the folio's dirty flag.  The patch
+changes code that is not reached; it is for the case that the loop is
+made to visit shmem folios.
+
+Unlock the folio and clear the error when shmem_write_folio() returns
+AOP_WRITEPAGE_ACTIVATE.  The folio stays dirty in the page cache and
+is aged by reclaim.  A return of 0 is unchanged.  The mapped-folio path,
+which redirties the folio with folio_redirty_for_writepage(), also
+leaves it locked; this patch does not unlock that one.
+
+Matthias Goergens posted the same AOP_WRITEPAGE_ACTIVATE handling first,
+in "drm/i915: unlock shmem folios after skipped writeback" (v1,
+2026-09-14), which also unlocks the mapped folio, and later withdrew it
+because the loop never visits a folio.
+
+Link: https://lore.kernel.org/all/?q=s%3A%22unlock+shmem+folios+after+skipped+writeback%22
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ drivers/gpu/drm/i915/gem/i915_gem_shmem.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/gpu/drm/i915/gem/i915_gem_shmem.c b/drivers/gpu/drm/i915/gem/i915_gem_shmem.c
+index bf9e7480f..b7d2ef94e 100644
+--- a/drivers/gpu/drm/i915/gem/i915_gem_shmem.c
++++ b/drivers/gpu/drm/i915/gem/i915_gem_shmem.c
+@@ -322,6 +322,20 @@ void __shmem_writeback(size_t size, struct address_space *mapping)
+ 			folio_redirty_for_writepage(&wbc, folio);
+ 		else
+ 			error = shmem_write_folio(folio);
++
++		/*
++		 * shmem_write_folio() returns AOP_WRITEPAGE_ACTIVATE with the
++		 * folio still locked (see the rule in include/linux/fs.h).
++		 * The folio stays dirty in the page cache and is aged by
++		 * reclaim; it must be unlocked here, and the positive value
++		 * must not be passed to writeback_iter(), which warns on it.
++		 * Not reached today: writeback_iter() finds only folios tagged
++		 * PAGECACHE_TAG_DIRTY, and shmem never sets that tag.
++		 */
++		if (error == AOP_WRITEPAGE_ACTIVATE) {
++			folio_unlock(folio);
++			error = 0;
++		}
+ 	}
+ }
+ 
+-- 
+2.98.0
+

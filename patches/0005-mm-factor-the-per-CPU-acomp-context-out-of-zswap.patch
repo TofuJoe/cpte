@@ -1,0 +1,705 @@
+From 3780c335d9b3c8cc523c2d39731ef0cd2f6cb0b0 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:43:48 +0000
+Subject: [PATCH 05/29] mm: factor the per-CPU acomp context out of zswap
+
+zswap keeps one acomp transform, request, wait object, destination
+buffer and mutex per CPU, created through a CPU-hotplug multi-instance
+callback.  The compressed PTE store added later in this series
+compresses folios from reclaim the same way and needs the same per-CPU
+context.
+
+Move that code to mm/acomp_pcpu.c behind a small interface:
+
+- acomp_pcpu_init() and acomp_pcpu_destroy() create and free the
+  contexts of one algorithm, with a destination buffer of a given size
+  on each CPU's node.  A failed acomp_pcpu_init() frees what it
+  allocated;
+- acomp_pcpu_lock() returns this CPU's context with its mutex held and
+  may sleep, so it is never called under a page table lock;
+- acomp_pcpu_trylock() never sleeps and returns NULL while the mutex is
+  held, for callers that must not wait;
+- acomp_pcpu_unlock() releases the context.
+
+The hotplug state stays CPUHP_MM_ZSWP_POOL_PREPARE, and its comment in
+<linux/cpuhotplug.h> now names both users.  It is set up once, on the
+first acomp_pcpu_init(), under a mutex that only acomp_pcpu_init()
+takes, instead of in zswap_setup().  It is never removed; zswap_setup()
+used to remove it only when its own setup failed.  zswap's pool embeds a
+struct acomp_pcpu and calls the helpers: its compress and decompress
+paths take the context with acomp_pcpu_lock() and release it with
+acomp_pcpu_unlock(), on the same per-CPU mutex as before.
+
+The file is built through the new hidden option ACOMP_PCPU, which ZSWAP
+selects.
+
+mm/acomp_pcpu.c and mm/acomp_pcpu.h carry the copyright line of
+mm/zswap.c, where the code comes from, and its SPDX tag,
+GPL-2.0-or-later.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ include/linux/cpuhotplug.h |   1 +
+ mm/Kconfig                 |   7 ++
+ mm/Makefile                |   1 +
+ mm/acomp_pcpu.c            | 221 +++++++++++++++++++++++++++++++++++++
+ mm/acomp_pcpu.h            |  45 ++++++++
+ mm/zswap.c                 | 172 +++--------------------------
+ 6 files changed, 292 insertions(+), 155 deletions(-)
+ create mode 100644 mm/acomp_pcpu.c
+ create mode 100644 mm/acomp_pcpu.h
+
+diff --git a/include/linux/cpuhotplug.h b/include/linux/cpuhotplug.h
+index 1b6dba159..5c9bee3a2 100644
+--- a/include/linux/cpuhotplug.h
++++ b/include/linux/cpuhotplug.h
+@@ -113,6 +113,7 @@ enum cpuhp_state {
+ 	CPUHP_NET_IUCV_PREPARE,
+ 	CPUHP_ARM_BL_PREPARE,
+ 	CPUHP_TRACE_RB_PREPARE,
++	/* Per-CPU acomp contexts (mm/acomp_pcpu.c), shared by zswap and cpte. */
+ 	CPUHP_MM_ZSWP_POOL_PREPARE,
+ 	CPUHP_KVM_PPC_BOOK3S_PREPARE,
+ 	CPUHP_ZCOMP_PREPARE,
+diff --git a/mm/Kconfig b/mm/Kconfig
+index afff1b25b..ec10d9292 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -19,9 +19,16 @@ menuconfig SWAP
+ 	  used to provide more virtual memory than the actual RAM present
+ 	  in your computer.  If unsure say Y.
+ 
++# Per-CPU acomp context shared by zswap and cpte (mm/acomp_pcpu.c).  Not
++# user-visible: the users select it.
++config ACOMP_PCPU
++	bool
++	depends on CRYPTO
++
+ config ZSWAP
+ 	bool "Compressed cache for swap pages"
+ 	depends on SWAP
++	select ACOMP_PCPU
+ 	select CRYPTO
+ 	select ZSMALLOC
+ 	help
+diff --git a/mm/Makefile b/mm/Makefile
+index 2a3ec53d6..2d18bbcb7 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -77,6 +77,7 @@ ifdef CONFIG_MMU
+ endif
+ 
+ obj-$(CONFIG_SWAP)	+= page_io.o swap_state.o swapfile.o
++obj-$(CONFIG_ACOMP_PCPU)	+= acomp_pcpu.o
+ obj-$(CONFIG_ZSWAP)	+= zswap.o
+ obj-$(CONFIG_HAS_DMA)	+= dmapool.o
+ obj-$(CONFIG_HUGETLBFS)	+= hugetlb.o hugetlb_sysfs.o hugetlb_sysctl.o
+diff --git a/mm/acomp_pcpu.c b/mm/acomp_pcpu.c
+new file mode 100644
+index 000000000..f6036cada
+--- /dev/null
++++ b/mm/acomp_pcpu.c
+@@ -0,0 +1,221 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Per-CPU acomp context shared by zswap and cpte.  Factored out of zswap:
++ * the lifetime rules and error handling are unchanged.
++ *
++ * Copyright (C) 2012  Seth Jennings <sjenning@linux.vnet.ibm.com>
++ */
++
++#include <linux/cpuhotplug.h>
++#include <linux/cpumask.h>
++#include <linux/percpu.h>
++#include <linux/printk.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/topology.h>
++#include <crypto/acompress.h>
++
++#include "acomp_pcpu.h"
++
++/*
++ * Serializes the one-time setup of the cpuhp multi-instance state.  Only
++ * acomp_pcpu_init() takes it; the hotplug callbacks never do, so there is no
++ * lock inversion with the hotplug lock taken inside cpuhp_setup_state_multi().
++ */
++static DEFINE_MUTEX(acomp_pcpu_hp_lock);
++static bool acomp_pcpu_hp_ready;
++
++/*
++ * acomp_pcpu_ctx_free() handles both a partially built context and one that
++ * was never built: @ctx->acomp is an error pointer if crypto_alloc_acomp_node()
++ * failed, NULL if it was never called, and NULL again after a previous free.
++ */
++static void acomp_pcpu_ctx_free(struct acomp_pcpu_ctx *ctx)
++{
++	if (!ctx)
++		return;
++
++	/*
++	 * If there was an error in allocating @ctx->req, it
++	 * would be set to NULL.
++	 */
++	if (ctx->req)
++		acomp_request_free(ctx->req);
++
++	ctx->req = NULL;
++
++	/*
++	 * We have to handle both cases here: an error pointer return from
++	 * crypto_alloc_acomp_node(); and a) NULL initialization by zswap, or
++	 * b) NULL assignment done in a previous call to acomp_pcpu_ctx_free().
++	 */
++	if (!IS_ERR_OR_NULL(ctx->acomp))
++		crypto_free_acomp(ctx->acomp);
++
++	ctx->acomp = NULL;
++
++	kfree(ctx->buffer);
++	ctx->buffer = NULL;
++}
++
++static int acomp_pcpu_cpu_prepare(unsigned int cpu, struct hlist_node *node)
++{
++	struct acomp_pcpu *p = hlist_entry(node, struct acomp_pcpu, node);
++	struct acomp_pcpu_ctx *ctx = per_cpu_ptr(p->ctx, cpu);
++	int ret = -ENOMEM;
++
++	/*
++	 * To handle cases where the CPU goes through online-offline-online
++	 * transitions, we return if the ctx has already been initialized.
++	 */
++	if (ctx->acomp) {
++		WARN_ON_ONCE(IS_ERR(ctx->acomp));
++		return 0;
++	}
++
++	ctx->buffer = kmalloc_node(p->buf_size, GFP_KERNEL, cpu_to_node(cpu));
++	if (!ctx->buffer)
++		return ret;
++
++	/*
++	 * In case of an error, crypto_alloc_acomp_node() returns an
++	 * error pointer, never NULL.
++	 */
++	ctx->acomp = crypto_alloc_acomp_node(p->tfm_name, 0, 0, cpu_to_node(cpu));
++	if (IS_ERR(ctx->acomp)) {
++		pr_err("could not alloc crypto acomp %s : %pe\n",
++		       p->tfm_name, ctx->acomp);
++		ret = PTR_ERR(ctx->acomp);
++		goto fail;
++	}
++
++	/* acomp_request_alloc() returns NULL in case of an error. */
++	ctx->req = acomp_request_alloc(ctx->acomp);
++	if (!ctx->req) {
++		pr_err("could not alloc crypto acomp_request %s\n",
++		       p->tfm_name);
++		goto fail;
++	}
++
++	crypto_init_wait(&ctx->wait);
++
++	/*
++	 * if the backend of acomp is async zip, crypto_req_done() will wakeup
++	 * crypto_wait_req(); if the backend of acomp is scomp, the callback
++	 * won't be called, crypto_wait_req() will return without blocking.
++	 */
++	acomp_request_set_callback(ctx->req, CRYPTO_TFM_REQ_MAY_BACKLOG,
++				   crypto_req_done, &ctx->wait);
++
++	mutex_init(&ctx->mutex);
++	return 0;
++
++fail:
++	acomp_pcpu_ctx_free(ctx);
++	return ret;
++}
++
++/*
++ * The state is set up on the first acomp_pcpu_init() and never removed, as
++ * zswap always did.  It is shared by every user, so it cannot be torn down
++ * while any pool might still be using it.
++ */
++static int acomp_pcpu_hp_setup(void)
++{
++	int ret = 0;
++
++	mutex_lock(&acomp_pcpu_hp_lock);
++	if (!acomp_pcpu_hp_ready) {
++		ret = cpuhp_setup_state_multi(CPUHP_MM_ZSWP_POOL_PREPARE,
++					      "mm/zswap_pool:prepare",
++					      acomp_pcpu_cpu_prepare, NULL);
++		if (!ret)
++			acomp_pcpu_hp_ready = true;
++	}
++	mutex_unlock(&acomp_pcpu_hp_lock);
++
++	return ret;
++}
++
++int acomp_pcpu_init(struct acomp_pcpu *p, const char *tfm_name, size_t buf_size)
++{
++	int cpu, ret;
++
++	ret = acomp_pcpu_hp_setup();
++	if (ret)
++		return ret;
++
++	strscpy(p->tfm_name, tfm_name, sizeof(p->tfm_name));
++	p->buf_size = buf_size;
++
++	/* Many things rely on the zero-initialization. */
++	p->ctx = alloc_percpu_gfp(struct acomp_pcpu_ctx,
++				  GFP_KERNEL | __GFP_ZERO);
++	if (!p->ctx) {
++		pr_err("percpu alloc failed\n");
++		return -ENOMEM;
++	}
++
++	/*
++	 * This is serialized against CPU hotplug operations. Hence, cores
++	 * cannot be offlined until this finishes.
++	 */
++	ret = cpuhp_state_add_instance(CPUHP_MM_ZSWP_POOL_PREPARE, &p->node);
++
++	/*
++	 * cpuhp_state_add_instance() will not cleanup on failure since
++	 * we don't register a hotunplug callback.
++	 */
++	if (ret)
++		goto cpuhp_add_fail;
++
++	return 0;
++
++cpuhp_add_fail:
++	for_each_possible_cpu(cpu)
++		acomp_pcpu_ctx_free(per_cpu_ptr(p->ctx, cpu));
++	free_percpu(p->ctx);
++	return ret;
++}
++
++void acomp_pcpu_destroy(struct acomp_pcpu *p)
++{
++	int cpu;
++
++	cpuhp_state_remove_instance(CPUHP_MM_ZSWP_POOL_PREPARE, &p->node);
++
++	for_each_possible_cpu(cpu)
++		acomp_pcpu_ctx_free(per_cpu_ptr(p->ctx, cpu));
++
++	free_percpu(p->ctx);
++}
++
++struct acomp_pcpu_ctx *acomp_pcpu_lock(struct acomp_pcpu *p)
++{
++	struct acomp_pcpu_ctx *ctx;
++
++	ctx = raw_cpu_ptr(p->ctx);
++	mutex_lock(&ctx->mutex);
++	return ctx;
++}
++
++/*
++ * The same context as acomp_pcpu_lock(), but never sleeps: NULL when the mutex is held.  For a
++ * caller that may run where this mutex is already held (a NOIO reclaim reached from a
++ * bio allocation under cpte_disk_load()).  The trylock fails for any holder, not only the task
++ * that is reclaiming, so a NULL here is ordinary contention too.
++ */
++struct acomp_pcpu_ctx *acomp_pcpu_trylock(struct acomp_pcpu *p)
++{
++	struct acomp_pcpu_ctx *ctx;
++
++	ctx = raw_cpu_ptr(p->ctx);
++	if (!mutex_trylock(&ctx->mutex))
++		return NULL;
++	return ctx;
++}
++
++void acomp_pcpu_unlock(struct acomp_pcpu_ctx *ctx)
++{
++	mutex_unlock(&ctx->mutex);
++}
+diff --git a/mm/acomp_pcpu.h b/mm/acomp_pcpu.h
+new file mode 100644
+index 000000000..4235b3bdd
+--- /dev/null
++++ b/mm/acomp_pcpu.h
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Per-CPU acomp (async compression) context shared by the mm users that
++ * compress pages synchronously: zswap and cpte.  Each CPU owns one
++ * transform, request, wait object, destination buffer and mutex.  The
++ * contexts are created per CPU through a CPU-hotplug multi-instance callback,
++ * so a CPU that comes online later gets one before it can compress.
++ *
++ * Copyright (C) 2012  Seth Jennings <sjenning@linux.vnet.ibm.com>
++ */
++#ifndef _MM_ACOMP_PCPU_H
++#define _MM_ACOMP_PCPU_H
++
++#include <crypto/acompress.h>
++#include <linux/mutex.h>
++
++struct acomp_pcpu_ctx {
++	struct crypto_acomp *acomp;
++	struct acomp_req *req;
++	struct crypto_wait wait;
++	u8 *buffer;			/* buf_size bytes, node-local */
++	struct mutex mutex;
++};
++
++struct acomp_pcpu {
++	struct acomp_pcpu_ctx __percpu *ctx;
++	struct hlist_node node;		/* cpuhp instance */
++	size_t buf_size;
++	char tfm_name[CRYPTO_MAX_ALG_NAME];
++};
++
++int acomp_pcpu_init(struct acomp_pcpu *p, const char *tfm_name, size_t buf_size);
++void acomp_pcpu_destroy(struct acomp_pcpu *p);
++
++/*
++ * Returns this CPU's context with its mutex held.  May sleep; never call it
++ * under PTL or a spinlock (the ctx mutex sits above PTL and
++ * is never taken under it).
++ */
++struct acomp_pcpu_ctx *acomp_pcpu_lock(struct acomp_pcpu *p);
++/* Never sleeps: NULL when the mutex is held (the NOIO store). */
++struct acomp_pcpu_ctx *acomp_pcpu_trylock(struct acomp_pcpu *p);
++void acomp_pcpu_unlock(struct acomp_pcpu_ctx *ctx);
++
++#endif /* _MM_ACOMP_PCPU_H */
+diff --git a/mm/zswap.c b/mm/zswap.c
+index ae19e301f..3c8ef2a66 100644
+--- a/mm/zswap.c
++++ b/mm/zswap.c
+@@ -27,6 +27,7 @@
+ #include <linux/mempool.h>
+ #include <crypto/acompress.h>
+ #include <crypto/scatterwalk.h>
++#include "acomp_pcpu.h"
+ #include <linux/zswap.h>
+ #include <linux/mm_types.h>
+ #include <linux/page-flags.h>
+@@ -137,14 +138,6 @@ bool zswap_never_enabled(void)
+ * data structures
+ **********************************/
+ 
+-struct crypto_acomp_ctx {
+-	struct crypto_acomp *acomp;
+-	struct acomp_req *req;
+-	struct crypto_wait wait;
+-	u8 *buffer;
+-	struct mutex mutex;
+-};
+-
+ /*
+  * The lock ordering is zswap_tree.lock -> zswap_pool.lru_lock.
+  * The only case where lru_lock is not acquired while holding tree.lock is
+@@ -153,12 +146,10 @@ struct crypto_acomp_ctx {
+  */
+ struct zswap_pool {
+ 	struct zs_pool *zs_pool;
+-	struct crypto_acomp_ctx __percpu *acomp_ctx;
++	struct acomp_pcpu acomp;
+ 	struct percpu_ref ref;
+ 	struct rcu_work release_rwork;
+-	struct hlist_node node;
+ 	u8 idx;
+-	char tfm_name[CRYPTO_MAX_ALG_NAME];
+ };
+ 
+ /*
+@@ -258,46 +249,18 @@ static inline struct xarray *swap_zswap_tree(swp_entry_t swp)
+ }
+ 
+ #define zswap_pool_debug(msg, p)			\
+-	pr_debug("%s pool %s\n", msg, (p)->tfm_name)
++	pr_debug("%s pool %s\n", msg, (p)->acomp.tfm_name)
+ 
+ /*********************************
+ * pool functions
+ **********************************/
+ static void __zswap_pool_empty(struct percpu_ref *ref);
+ 
+-static void acomp_ctx_free(struct crypto_acomp_ctx *acomp_ctx)
+-{
+-	if (!acomp_ctx)
+-		return;
+-
+-	/*
+-	 * If there was an error in allocating @acomp_ctx->req, it
+-	 * would be set to NULL.
+-	 */
+-	if (acomp_ctx->req)
+-		acomp_request_free(acomp_ctx->req);
+-
+-	acomp_ctx->req = NULL;
+-
+-	/*
+-	 * We have to handle both cases here: an error pointer return from
+-	 * crypto_alloc_acomp_node(); and a) NULL initialization by zswap, or
+-	 * b) NULL assignment done in a previous call to acomp_ctx_free().
+-	 */
+-	if (!IS_ERR_OR_NULL(acomp_ctx->acomp))
+-		crypto_free_acomp(acomp_ctx->acomp);
+-
+-	acomp_ctx->acomp = NULL;
+-
+-	kfree(acomp_ctx->buffer);
+-	acomp_ctx->buffer = NULL;
+-}
+-
+ static struct zswap_pool *zswap_pool_create(char *compressor)
+ {
+ 	struct zswap_pool *pool;
+ 	char name[38]; /* 'zswap' + 32 char (max) num + \0 */
+-	int ret, cpu;
++	int ret;
+ 	u32 id;
+ 
+ 	if (!zswap_has_pool && !strcmp(compressor, ZSWAP_PARAM_UNSET))
+@@ -313,29 +276,9 @@ static struct zswap_pool *zswap_pool_create(char *compressor)
+ 	if (!pool->zs_pool)
+ 		goto error;
+ 
+-	strscpy(pool->tfm_name, compressor, sizeof(pool->tfm_name));
+-
+-	/* Many things rely on the zero-initialization. */
+-	pool->acomp_ctx = alloc_percpu_gfp(*pool->acomp_ctx,
+-					   GFP_KERNEL | __GFP_ZERO);
+-	if (!pool->acomp_ctx) {
+-		pr_err("percpu alloc failed\n");
++	/* Frees its own per-CPU state on failure. */
++	if (acomp_pcpu_init(&pool->acomp, compressor, PAGE_SIZE))
+ 		goto error;
+-	}
+-
+-	/*
+-	 * This is serialized against CPU hotplug operations. Hence, cores
+-	 * cannot be offlined until this finishes.
+-	 */
+-	ret = cpuhp_state_add_instance(CPUHP_MM_ZSWP_POOL_PREPARE,
+-				       &pool->node);
+-
+-	/*
+-	 * cpuhp_state_add_instance() will not cleanup on failure since
+-	 * we don't register a hotunplug callback.
+-	 */
+-	if (ret)
+-		goto cpuhp_add_fail;
+ 
+ 	/* being the current pool takes 1 ref; this func expects the
+ 	 * caller to always add the new pool as the current pool
+@@ -370,14 +313,8 @@ static struct zswap_pool *zswap_pool_create(char *compressor)
+ xa_fail:
+ 	percpu_ref_exit(&pool->ref);
+ ref_fail:
+-	cpuhp_state_remove_instance(CPUHP_MM_ZSWP_POOL_PREPARE, &pool->node);
+-
+-cpuhp_add_fail:
+-	for_each_possible_cpu(cpu)
+-		acomp_ctx_free(per_cpu_ptr(pool->acomp_ctx, cpu));
++	acomp_pcpu_destroy(&pool->acomp);
+ error:
+-	if (pool->acomp_ctx)
+-		free_percpu(pool->acomp_ctx);
+ 	if (pool->zs_pool)
+ 		zs_destroy_pool(pool->zs_pool);
+ 	kfree(pool);
+@@ -405,16 +342,9 @@ static struct zswap_pool *__zswap_pool_create_fallback(void)
+ 
+ static void zswap_pool_destroy(struct zswap_pool *pool)
+ {
+-	int cpu;
+-
+ 	zswap_pool_debug("destroying", pool);
+ 
+-	cpuhp_state_remove_instance(CPUHP_MM_ZSWP_POOL_PREPARE, &pool->node);
+-
+-	for_each_possible_cpu(cpu)
+-		acomp_ctx_free(per_cpu_ptr(pool->acomp_ctx, cpu));
+-
+-	free_percpu(pool->acomp_ctx);
++	acomp_pcpu_destroy(&pool->acomp);
+ 
+ 	zs_destroy_pool(pool->zs_pool);
+ 	kfree(pool);
+@@ -505,7 +435,7 @@ static struct zswap_pool *zswap_pool_find_get(char *compressor)
+ 	 */
+ 	rcu_read_lock();
+ 	xa_for_each(&zswap_pools, id, pool) {
+-		if (strcmp(pool->tfm_name, compressor))
++		if (strcmp(pool->acomp.tfm_name, compressor))
+ 			continue;
+ 		/* if we can't get it, it's about to be destroyed */
+ 		if (zswap_pool_tryget(pool))
+@@ -796,67 +726,11 @@ static void zswap_entry_free(struct zswap_entry *entry)
+ /*********************************
+ * compressed storage functions
+ **********************************/
+-static int zswap_cpu_comp_prepare(unsigned int cpu, struct hlist_node *node)
+-{
+-	struct zswap_pool *pool = hlist_entry(node, struct zswap_pool, node);
+-	struct crypto_acomp_ctx *acomp_ctx = per_cpu_ptr(pool->acomp_ctx, cpu);
+-	int ret = -ENOMEM;
+-
+-	/*
+-	 * To handle cases where the CPU goes through online-offline-online
+-	 * transitions, we return if the acomp_ctx has already been initialized.
+-	 */
+-	if (acomp_ctx->acomp) {
+-		WARN_ON_ONCE(IS_ERR(acomp_ctx->acomp));
+-		return 0;
+-	}
+-
+-	acomp_ctx->buffer = kmalloc_node(PAGE_SIZE, GFP_KERNEL, cpu_to_node(cpu));
+-	if (!acomp_ctx->buffer)
+-		return ret;
+-
+-	/*
+-	 * In case of an error, crypto_alloc_acomp_node() returns an
+-	 * error pointer, never NULL.
+-	 */
+-	acomp_ctx->acomp = crypto_alloc_acomp_node(pool->tfm_name, 0, 0, cpu_to_node(cpu));
+-	if (IS_ERR(acomp_ctx->acomp)) {
+-		pr_err("could not alloc crypto acomp %s : %pe\n",
+-				pool->tfm_name, acomp_ctx->acomp);
+-		ret = PTR_ERR(acomp_ctx->acomp);
+-		goto fail;
+-	}
+-
+-	/* acomp_request_alloc() returns NULL in case of an error. */
+-	acomp_ctx->req = acomp_request_alloc(acomp_ctx->acomp);
+-	if (!acomp_ctx->req) {
+-		pr_err("could not alloc crypto acomp_request %s\n",
+-		       pool->tfm_name);
+-		goto fail;
+-	}
+-
+-	crypto_init_wait(&acomp_ctx->wait);
+-
+-	/*
+-	 * if the backend of acomp is async zip, crypto_req_done() will wakeup
+-	 * crypto_wait_req(); if the backend of acomp is scomp, the callback
+-	 * won't be called, crypto_wait_req() will return without blocking.
+-	 */
+-	acomp_request_set_callback(acomp_ctx->req, CRYPTO_TFM_REQ_MAY_BACKLOG,
+-				   crypto_req_done, &acomp_ctx->wait);
+-
+-	mutex_init(&acomp_ctx->mutex);
+-	return 0;
+-
+-fail:
+-	acomp_ctx_free(acomp_ctx);
+-	return ret;
+-}
+ 
+ static bool zswap_compress(struct folio *folio, long index,
+ 			   struct zswap_entry *entry, struct zswap_pool *pool)
+ {
+-	struct crypto_acomp_ctx *acomp_ctx;
++	struct acomp_pcpu_ctx *acomp_ctx;
+ 	struct scatterlist input, output;
+ 	int comp_ret = 0, alloc_ret = 0;
+ 	unsigned int dlen = PAGE_SIZE;
+@@ -865,8 +739,7 @@ static bool zswap_compress(struct folio *folio, long index,
+ 	u8 *dst;
+ 	bool mapped = false;
+ 
+-	acomp_ctx = raw_cpu_ptr(pool->acomp_ctx);
+-	mutex_lock(&acomp_ctx->mutex);
++	acomp_ctx = acomp_pcpu_lock(&pool->acomp);
+ 
+ 	dst = acomp_ctx->buffer;
+ 	sg_init_table(&input, 1);
+@@ -932,7 +805,7 @@ static bool zswap_compress(struct folio *folio, long index,
+ 	else if (alloc_ret)
+ 		zswap_reject_alloc_fail++;
+ 
+-	mutex_unlock(&acomp_ctx->mutex);
++	acomp_pcpu_unlock(acomp_ctx);
+ 	return comp_ret == 0 && alloc_ret == 0;
+ }
+ 
+@@ -941,14 +814,13 @@ static bool zswap_decompress(struct zswap_entry *entry, struct folio *folio)
+ 	struct zswap_pool *pool = zswap_entry_pool(entry);
+ 	struct scatterlist input[2]; /* zsmalloc returns an SG list 1-2 entries */
+ 	struct scatterlist output;
+-	struct crypto_acomp_ctx *acomp_ctx;
++	struct acomp_pcpu_ctx *acomp_ctx;
+ 	int ret = 0, dlen;
+ 
+ 	if (WARN_ON_ONCE(!pool))
+ 		return false;
+ 
+-	acomp_ctx = raw_cpu_ptr(pool->acomp_ctx);
+-	mutex_lock(&acomp_ctx->mutex);
++	acomp_ctx = acomp_pcpu_lock(&pool->acomp);
+ 	zs_obj_read_sg_begin(pool->zs_pool, entry->handle, input, entry->length);
+ 
+ 	/* zswap entries of length PAGE_SIZE are not compressed. */
+@@ -973,7 +845,7 @@ static bool zswap_decompress(struct zswap_entry *entry, struct folio *folio)
+ 	}
+ 
+ 	zs_obj_read_sg_end(pool->zs_pool, entry->handle);
+-	mutex_unlock(&acomp_ctx->mutex);
++	acomp_pcpu_unlock(acomp_ctx);
+ 
+ 	if (!ret && dlen == PAGE_SIZE)
+ 		return true;
+@@ -982,7 +854,7 @@ static bool zswap_decompress(struct zswap_entry *entry, struct folio *folio)
+ 	pr_alert_ratelimited("Decompression error from zswap (%d:%lu %s %u->%d)\n",
+ 						swp_type(entry->swpentry),
+ 						swp_offset(entry->swpentry),
+-						pool->tfm_name,
++						pool->acomp.tfm_name,
+ 						entry->length, dlen);
+ 	return false;
+ }
+@@ -1831,7 +1703,6 @@ static int zswap_debugfs_init(void)
+ static int zswap_setup(void)
+ {
+ 	struct zswap_pool *pool;
+-	int ret;
+ 
+ 	zswap_entry_cache = KMEM_CACHE(zswap_entry, 0);
+ 	if (!zswap_entry_cache) {
+@@ -1839,13 +1710,6 @@ static int zswap_setup(void)
+ 		goto cache_fail;
+ 	}
+ 
+-	ret = cpuhp_setup_state_multi(CPUHP_MM_ZSWP_POOL_PREPARE,
+-				      "mm/zswap_pool:prepare",
+-				      zswap_cpu_comp_prepare,
+-				      NULL);
+-	if (ret)
+-		goto hp_fail;
+-
+ 	shrink_wq = alloc_workqueue("zswap-shrink",
+ 			WQ_UNBOUND|WQ_MEM_RECLAIM, 1);
+ 	if (!shrink_wq)
+@@ -1862,7 +1726,7 @@ static int zswap_setup(void)
+ 
+ 	pool = __zswap_pool_create_fallback();
+ 	if (pool) {
+-		pr_info("loaded using pool %s\n", pool->tfm_name);
++		pr_info("loaded using pool %s\n", pool->acomp.tfm_name);
+ 		rcu_assign_pointer(zswap_current_pool, pool);
+ 		zswap_has_pool = true;
+ 	} else {
+@@ -1880,8 +1744,6 @@ static int zswap_setup(void)
+ shrinker_fail:
+ 	destroy_workqueue(shrink_wq);
+ shrink_wq_fail:
+-	cpuhp_remove_multi_state(CPUHP_MM_ZSWP_POOL_PREPARE);
+-hp_fail:
+ 	kmem_cache_destroy(zswap_entry_cache);
+ cache_fail:
+ 	/* if built-in, we aren't unloaded on failure; don't allow use */
+-- 
+2.98.0
+

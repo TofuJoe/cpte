@@ -1,0 +1,54 @@
+From a7d1537765b1424dc544ec4b1cdb156e1807cf69 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:38:11 +0000
+Subject: [PATCH 28/29] cgroup: add cgroup_freeze_start_ns()
+
+A user of the cgroup freezer that wants the entries a cgroup's tasks
+stored since its last freeze began needs the time that freeze began, and
+cgroup->freezer.freeze_start_nsec is private to the freezer.  Add an
+accessor next to cgroup_task_frozen(), with a stub returning 0 without
+CONFIG_CGROUPS.  It is read without freeze_seq, which a reader that
+needs the value consistent with frozen_nsec takes itself.  Nothing uses
+it yet; the next patch does.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ include/linux/cgroup.h | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/include/linux/cgroup.h b/include/linux/cgroup.h
+index 2afb4cb2b..f23836aac 100644
+--- a/include/linux/cgroup.h
++++ b/include/linux/cgroup.h
+@@ -940,6 +940,16 @@ static inline bool cgroup_task_frozen(struct task_struct *task)
+ 	return task->frozen;
+ }
+ 
++/*
++ * The start of @cgrp's last freeze (ktime_get_ns()), or 0 if it was never frozen; a thaw does not
++ * clear it.  Read without freeze_seq: a reader that needs it consistent with frozen_nsec takes
++ * that seqcount.
++ */
++static inline u64 cgroup_freeze_start_ns(struct cgroup *cgrp)
++{
++	return READ_ONCE(cgrp->freezer.freeze_start_nsec);
++}
++
+ #else /* !CONFIG_CGROUPS */
+ 
+ static inline void cgroup_enter_frozen(void) { }
+@@ -949,6 +959,11 @@ static inline bool cgroup_task_frozen(struct task_struct *task)
+ 	return false;
+ }
+ 
++static inline u64 cgroup_freeze_start_ns(struct cgroup *cgrp)
++{
++	return 0;
++}
++
+ #endif /* !CONFIG_CGROUPS */
+ 
+ #ifdef CONFIG_CGROUP_BPF
+-- 
+2.98.0
+

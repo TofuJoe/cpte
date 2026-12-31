@@ -1,0 +1,12 @@
+PUBBENCH-SEED master 20261223 case smoke case_id 0 block 0 s_b 2604143710088015586
+PUBBENCH-SAMPLE n=0 t=1000000000 phase=0 edge=B0 vm_oom_kill=0 mi_MemTotal=456644
+PUBBENCH-SAMPLE n=1 t=2000000000 phase=1 edge=p1.start vm_oom_kill=0 held_kb=0
+PUBBENCH-FILL 1 8 1300000000 ok held_bytes 603979776
+PUBBENCH-FILL 1 9 4100000000 dead held_bytes 671088640
+[   12.345678] Out of memory: Killed process 99 (pubgen) total-vm:70000kB, anon-rss:65000kB
+PUBBENCH-KILLED app 9 pid 99 signal 9
+PUBBENCH-APPEXIT app 9 pid 99 status -1
+PUBBENCH-STOP phase 1 reason oom held_before_bytes 671088640
+PUBBENCH-P1 apps 10 held_bytes 671088640 target_pages 233000 have_pages 150000
+PUBBENCH-SAMPLE n=2 t=9000000000 phase=1 edge=p1.end vm_oom_kill=1 held_kb=655360
+PUBBENCH-RESULT arm=1 case=smoke block=0 s_b=2604143710088015586 stop=oom stop_phase=1 datafail=0 oom_kills=1 apps_started=10 apps_killed=1 apps_lost=0 memtotal_kb=456644 held_stop_bytes=671088640 m4_bytes=671088640 p5_bytes=0 total_ns=9000000000

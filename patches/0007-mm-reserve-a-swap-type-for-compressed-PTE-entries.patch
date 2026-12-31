@@ -1,0 +1,279 @@
+From 126e710e11a9f62c6e9c6f72da033bbed6f24467 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:43:53 +0000
+Subject: [PATCH 07/29] mm: reserve a swap type for compressed PTE entries
+
+This series adds cpte, a way for reclaim to store anonymous and shmem
+pages compressed without a fixed-size swap device.  A stored anonymous
+page's PTE (or a stored shmem page's page cache slot) holds a
+non-present swap-format entry of one reserved swap type, whose offset
+is a 32-bit compressed object id (the cid).  The cid names an entry in
+the compressed object table added later in this series.  The design is
+documented in Documentation/admin-guide/mm/cpte.rst ("Overview"), added
+later in this series.
+
+Reserve that type.  With CONFIG_CPTE, which is added later in this
+series, SWP_CPTE is the lowest special swap type: it takes the value
+MAX_SWAPFILES had, every other special type moves up by one and
+MAX_SWAPFILES drops by one, as the device private, migration and memory
+failure types already do.  Without CONFIG_CPTE the swap type numbers
+and MAX_SWAPFILES do not change, and softleaf_type() returns the same
+type for every entry as before.  Code that uses the leaf entry helpers
+or struct swap_io_ctx still compiles differently, with the same
+behaviour: SOFTLEAF_CPTE sits after SOFTLEAF_SWAP in enum
+softleaf_type, so the values of the types after it go up by one, and
+struct swap_io_ctx is two fields larger.
+
+Add the encoding helpers in <linux/cpte.h>: cpte_entry() builds the
+entry of a cid, cpte_to_cid() extracts it and cpte_cid_max() is the
+highest cid that fits in 32 bits and in the offset of the
+architecture's swap PTE (cid 0 is never used).  They are static
+inlines that return a none entry or 0 without CONFIG_CPTE, so callers
+need no #ifdef.  The leaf entry helpers gain SOFTLEAF_CPTE, which
+softleaf_type() returns only with CONFIG_CPTE, and softleaf_is_cpte(),
+which is false without it.
+
+struct swap_io_ctx gains two fields that reclaim fills in for the store
+path, in every configuration: the reclaimer's target memory cgroup, and
+whether the pass is a verify pass, the last attempt before reclaim
+gives up or the OOM killer is called.  Nothing sets them in this patch.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ include/linux/cpte.h     | 64 ++++++++++++++++++++++++++++++++++++++++
+ include/linux/leafops.h  | 27 +++++++++++++++++
+ include/linux/swap.h     | 36 ++++++++++++++++------
+ include/linux/swap_ops.h |  8 +++++
+ 4 files changed, 126 insertions(+), 9 deletions(-)
+ create mode 100644 include/linux/cpte.h
+
+diff --git a/include/linux/cpte.h b/include/linux/cpte.h
+new file mode 100644
+index 000000000..39bc9f1a6
+--- /dev/null
++++ b/include/linux/cpte.h
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_CPTE_H
++#define _LINUX_CPTE_H
++
++struct lruvec;
++
++#include <linux/bug.h>
++#include <linux/jiffies.h>
++#include <linux/limits.h>
++#include <linux/minmax.h>
++#include <linux/swap.h>
++#include <linux/swapfile.h>
++#include <linux/swapops.h>
++#include <linux/leafops.h>
++#include <linux/page-flags.h>
++#include <linux/sched.h>
++
++/*
++ * Compressed-page PTE entries ("cpte"): a non-present, swp-format PTE whose
++ * type is the reserved SWP_CPTE and whose offset is a 32-bit compressed object
++ * id ("cid").  The cid indexes the ctab (see Documentation/admin-guide/mm/
++ * cpte.rst); cid 0 is reserved and never allocated.
++ *
++ * These are cheap static inlines so callers need not guard themselves with
++ * IS_ENABLED(CONFIG_CPTE); when CONFIG_CPTE is off they collapse to 'none',
++ * 0 or false.
++ */
++
++/* Build a cpte entry (softleaf / swp_entry_t) naming @cid. */
++static inline softleaf_t cpte_entry(u32 cid)
++{
++#ifdef CONFIG_CPTE
++	return swp_entry(SWP_CPTE, (pgoff_t)cid);
++#else
++	return softleaf_mk_none();
++#endif
++}
++
++/* Extract the cid from a cpte entry; @entry must be a cpte entry. */
++static inline u32 cpte_to_cid(softleaf_t entry)
++{
++#ifdef CONFIG_CPTE
++	VM_WARN_ON_ONCE(swp_offset(entry) >> 32);	/* cid fits in 32 bits */
++	return (u32)swp_offset(entry);
++#else
++	return 0;
++#endif
++}
++
++/*
++ * Highest cid that can be encoded.  cid 0 is never valid, so the usable range
++ * is [1, cpte_cid_max()].  arch_max_swapfile_size() is the number of offset
++ * slots the architecture can encode in a swp PTE.
++ */
++static inline unsigned long cpte_cid_max(void)
++{
++#ifdef CONFIG_CPTE
++	return min_t(unsigned long, U32_MAX, arch_max_swapfile_size() - 1);
++#else
++	return 0;
++#endif
++}
++
++#endif /* _LINUX_CPTE_H */
+diff --git a/include/linux/leafops.h b/include/linux/leafops.h
+index 4c1476ae3..ceeda0e41 100644
+--- a/include/linux/leafops.h
++++ b/include/linux/leafops.h
+@@ -20,6 +20,8 @@ enum softleaf_type {
+ 	/* Fundamental types. */
+ 	SOFTLEAF_NONE,
+ 	SOFTLEAF_SWAP,
++	/* Compressed-page types. */
++	SOFTLEAF_CPTE,
+ 	/* Migration types. */
+ 	SOFTLEAF_MIGRATION_READ,
+ 	SOFTLEAF_MIGRATION_READ_EXCLUSIVE,
+@@ -166,10 +168,20 @@ static inline enum softleaf_type softleaf_type(softleaf_t entry)
+ 
+ 	type_num = entry.val >> LEAF_TYPE_SHIFT;
+ 
++	/*
++	 * SWP_CPTE == MAX_SWAPFILES (see swap.h), so the '< MAX_SWAPFILES'
++	 * test below already excludes a cpte entry from being classified as a
++	 * swap entry; the CPTE case below is only reached for real cpte
++	 * entries.
++	 */
+ 	if (type_num < MAX_SWAPFILES)
+ 		return SOFTLEAF_SWAP;
+ 
+ 	switch (type_num) {
++#ifdef CONFIG_CPTE
++	case SWP_CPTE:
++		return SOFTLEAF_CPTE;
++#endif
+ #ifdef CONFIG_MIGRATION
+ 	case SWP_MIGRATION_READ:
+ 		return SOFTLEAF_MIGRATION_READ;
+@@ -210,6 +222,21 @@ static inline bool softleaf_is_swap(softleaf_t entry)
+ 	return softleaf_type(entry) == SOFTLEAF_SWAP;
+ }
+ 
++/**
++ * softleaf_is_cpte() - Is this leaf entry a compressed-page (cpte) entry?
++ * @entry: Leaf entry.
++ *
++ * Returns: true if the leaf entry is a cpte entry, otherwise false.
++ */
++static inline bool softleaf_is_cpte(softleaf_t entry)
++{
++#ifdef CONFIG_CPTE
++	return swp_type(entry) == SWP_CPTE;
++#else
++	return false;
++#endif
++}
++
+ /**
+  * softleaf_is_migration_write() - Is this leaf entry a writable migration entry?
+  * @entry: Leaf entry.
+diff --git a/include/linux/swap.h b/include/linux/swap.h
+index 4f686709d..bd477593a 100644
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -35,6 +35,21 @@
+  */
+ #define MAX_SWAPFILES_SHIFT	5
+ 
++/*
++ * Compressed-page PTE entries ("cpte") steal one special swap type for a
++ * non-present PTE whose offset carries a 32-bit compressed object id (see
++ * Documentation/admin-guide/mm/cpte.rst).  SWP_CPTE is the lowest special
++ * type, right below SWP_HWPOISON; when CONFIG_CPTE=y every other special
++ * type moves up by one and MAX_SWAPFILES drops by one, exactly like the
++ * DEVICE_PRIVATE / MIGRATION / MEMORY_FAILURE types do.
++ */
++#ifdef CONFIG_CPTE
++#define SWP_CPTE_NUM 1
++#define SWP_CPTE     (MAX_SWAPFILES)
++#else
++#define SWP_CPTE_NUM 0
++#endif
++
+ /*
+  * Use some of the swap files numbers for other purposes. This
+  * is a convenient way to hook into the VM to trigger special
+@@ -48,7 +63,7 @@
+  */
+ #define SWP_PTE_MARKER_NUM 1
+ #define SWP_PTE_MARKER     (MAX_SWAPFILES + SWP_HWPOISON_NUM + \
+-			    SWP_MIGRATION_NUM + SWP_DEVICE_NUM)
++			    SWP_MIGRATION_NUM + SWP_DEVICE_NUM + SWP_CPTE_NUM)
+ 
+ /*
+  * Unaddressable device memory support. See include/linux/hmm.h and
+@@ -64,9 +79,12 @@
+  */
+ #ifdef CONFIG_DEVICE_PRIVATE
+ #define SWP_DEVICE_NUM 3
+-#define SWP_DEVICE_WRITE (MAX_SWAPFILES+SWP_HWPOISON_NUM+SWP_MIGRATION_NUM)
+-#define SWP_DEVICE_READ (MAX_SWAPFILES+SWP_HWPOISON_NUM+SWP_MIGRATION_NUM+1)
+-#define SWP_DEVICE_EXCLUSIVE (MAX_SWAPFILES+SWP_HWPOISON_NUM+SWP_MIGRATION_NUM+2)
++#define SWP_DEVICE_WRITE (MAX_SWAPFILES + SWP_HWPOISON_NUM + \
++			  SWP_MIGRATION_NUM + SWP_CPTE_NUM)
++#define SWP_DEVICE_READ (MAX_SWAPFILES + SWP_HWPOISON_NUM + \
++			 SWP_MIGRATION_NUM + SWP_CPTE_NUM + 1)
++#define SWP_DEVICE_EXCLUSIVE (MAX_SWAPFILES + SWP_HWPOISON_NUM + \
++			      SWP_MIGRATION_NUM + SWP_CPTE_NUM + 2)
+ #else
+ #define SWP_DEVICE_NUM 0
+ #endif
+@@ -82,9 +100,9 @@
+  */
+ #ifdef CONFIG_MIGRATION
+ #define SWP_MIGRATION_NUM 3
+-#define SWP_MIGRATION_READ (MAX_SWAPFILES + SWP_HWPOISON_NUM)
+-#define SWP_MIGRATION_READ_EXCLUSIVE (MAX_SWAPFILES + SWP_HWPOISON_NUM + 1)
+-#define SWP_MIGRATION_WRITE (MAX_SWAPFILES + SWP_HWPOISON_NUM + 2)
++#define SWP_MIGRATION_READ (MAX_SWAPFILES + SWP_HWPOISON_NUM + SWP_CPTE_NUM)
++#define SWP_MIGRATION_READ_EXCLUSIVE (MAX_SWAPFILES + SWP_HWPOISON_NUM + SWP_CPTE_NUM + 1)
++#define SWP_MIGRATION_WRITE (MAX_SWAPFILES + SWP_HWPOISON_NUM + SWP_CPTE_NUM + 2)
+ #else
+ #define SWP_MIGRATION_NUM 0
+ #endif
+@@ -94,7 +112,7 @@
+  */
+ #ifdef CONFIG_MEMORY_FAILURE
+ #define SWP_HWPOISON_NUM 1
+-#define SWP_HWPOISON		MAX_SWAPFILES
++#define SWP_HWPOISON		(MAX_SWAPFILES + SWP_CPTE_NUM)
+ #else
+ #define SWP_HWPOISON_NUM 0
+ #endif
+@@ -102,7 +120,7 @@
+ #define MAX_SWAPFILES \
+ 	((1 << MAX_SWAPFILES_SHIFT) - SWP_DEVICE_NUM - \
+ 	SWP_MIGRATION_NUM - SWP_HWPOISON_NUM - \
+-	SWP_PTE_MARKER_NUM)
++	SWP_PTE_MARKER_NUM - SWP_CPTE_NUM)
+ 
+ /*
+  * Magic header for a swap area. The first part of the union is
+diff --git a/include/linux/swap_ops.h b/include/linux/swap_ops.h
+index 57ac6c703..285ede558 100644
+--- a/include/linux/swap_ops.h
++++ b/include/linux/swap_ops.h
+@@ -17,6 +17,14 @@ struct swap_iocb {
+ struct swap_io_ctx {
+ 	struct swap_iocb	*sio;
+ 	struct swap_info_struct	*sis;
++	/* the reclaimer's target memcg, for the cpte workingset shadow */
++	struct mem_cgroup	*target;
++	/*
++	 * The reclaim pass runs at priority 0 and not under ignore_references,
++	 * so the cpte store ignores a set PG_cpte_attempted mark (cpte_attempted_marked).  Set
++	 * once by shrink_folio_list().
++	 */
++	bool			cpte_verify;
+ };
+ 
+ /*
+-- 
+2.98.0
+

@@ -1,0 +1,190 @@
+From e3323d438448d8c7cdec0b053a94c70e6a8095fa Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:43:39 +0000
+Subject: [PATCH 02/29] mm/vmscan: wait for the MGLRU aging publish instead of
+ failing the try
+
+MGLRU raises mm_state->seq to seq, under mm_list->lock, when the
+mm_list walk of an aging step ends.  inc_max_seq() publishes max_seq =
+seq + 1 later, under the lruvec lock.  Between the two, max_seq == seq
+and the try of every other task at this step fails at its test of
+mm_state->seq ("see the comment in iterate_mm_list()"), which returned
+false at once.
+
+The change "don't abort scan immediately right after aging"
+(12316f7902f8) covers the case with three generations.  With two,
+eviction needs the publish, so a reclaimer that meets this window has
+nothing to evict until the publish, and its try fails.
+
+try_to_inc_max_seq() now waits for the publish in the two places where
+another task's step made it fail: the test of mm_state->seq, and the
+else branch after iterate_mm_list() or iterate_mm_list_nowalk() found
+the step already ended.  wait_for_aging_publish() returns at once
+unless both of these hold:
+
+- aging_publish_pending(): mm_state->seq >= seq and max_seq == seq;
+- aging_publish_needed(): evictable_min_seq() + MIN_NR_GENS > seq, which
+  is should_run_aging()'s test with max_seq == seq.  With three
+  generations it is false and the caller evicts as before.
+
+While both hold it sleeps one tick at a time with
+schedule_timeout_killable(), for at most 5 seconds, checked once per
+tick.  At the bound it warns once with pr_warn_once() and returns; it is
+not a WARN, because a starved publisher is not a kernel bug and a WARN
+would taint the kernel.  A task with a fatal signal pending stops
+waiting at once.  After the wait try_to_inc_max_seq() still returns
+false, as before.
+
+The publisher takes only the lruvec lock, so the wait cannot block it.
+The waiter may hold mmap_lock (read, from a fault) or i_rwsem, and the
+publisher needs neither.
+
+An earlier wait in this function was removed by 7f63cf2d9b9b ("mm:
+Multi-gen LRU: remove wait_event_killable()", Kalesh Singh), because a
+low-priority task holding the walk delayed high-priority reclaimers
+(priority inversion, over 100 ms of tail latency).  It noted that the
+reclaimers that fail "might cause premature OOM kills if they do not
+wait.  So far there is no evidence supporting this scenario".  The wait
+added here is narrower: it runs only while a publish is pending and
+eviction needs it (two generations), uses no wait queue, sleeps one
+tick at a time, ends at a fatal signal and gives up after 5 seconds.
+That bound is the answer to the inversion: a preempted publisher can
+still delay a waiter, by at most 5 seconds, and only while the waiter
+has nothing to evict.
+
+The premature OOM kill was seen in private tests, which are not
+published, and only with the publisher held on purpose.  The test
+kernels were development builds of this series on the same base,
+mainline commit 4843f6873f7c (921 commits after v7.4-rc3), with KASAN
+enabled, plus a test-only hook (not in this release) that holds the
+aging publisher between its aging and the publish of max_seq.  Without
+this change and with the publisher held 200 ms per pass, an OOM kill
+followed in 4 of 4 runs with cpte off and conventional zram swap, and
+in 4 of 4 runs with cpte on, so the problem does not depend on cpte.
+A second layout (one thread, held 1000 ms) also reached an OOM kill
+while compressible pages were still resident.  Without the hold, and
+without this change, no kill was seen: 0 in 6 runs with cpte off and
+zram swap, 0 in 3 with cpte on, and 0 failed charges and 0 kills in 36
+boots of a 4-thread layout.  Whether the kill happens without a forced
+hold is therefore not shown.  With this change there were 0 kills in 2
+held runs with cpte off and swap and no OOM outcome in 8 held runs with
+cpte on, and 14 of 14 tests passed on clean builds of its final form
+(the two-generation condition and the 5 second bound).  The change
+waits, rather than trusting the publisher to be quick, because a
+reading of the code found that nothing in mm bounds the window (the
+early return taken when aging is refused while another reclaimer's
+publish is pending) and that no task waits for the publish.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ mm/vmscan.c | 79 ++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 78 insertions(+), 1 deletion(-)
+
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 74f43c3e3..f12a556c8 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -4260,6 +4260,75 @@ static bool inc_max_seq(struct lruvec *lruvec, unsigned long seq, int swappiness
+ 	return success;
+ }
+ 
++/*
++ * MGLRU raises mm_state->seq to seq under mm_list->lock when the
++ * mm_list walk of an aging step ends.  inc_max_seq() publishes max_seq =
++ * seq + 1 later, under the lruvec lock.  Between the two, max_seq == seq and
++ * every other attempt at this step fails at mm_state->seq.  The
++ * change "don't abort scan immediately right after aging" covers the case
++ * with three gens.  With two gens, eviction needs the publish, so a reclaimer
++ * that meets the window has nothing to evict until the publish.  The wait
++ * below covers that case.
++ */
++static bool aging_publish_pending(struct lruvec *lruvec,
++				  struct lru_gen_mm_state *mm_state,
++				  unsigned long seq)
++{
++	return READ_ONCE(mm_state->seq) >= seq &&
++	       READ_ONCE(lruvec->lrugen.max_seq) == seq;
++}
++
++/*
++ * Eviction is impossible until the publish: should_run_aging()'s test, with
++ * max_seq == seq.  With three gens the test is false and the caller evicts.
++ */
++static bool aging_publish_needed(struct lruvec *lruvec, unsigned long seq,
++				 int swappiness)
++{
++	DEFINE_MIN_SEQ(lruvec);
++
++	return evictable_min_seq(min_seq, swappiness) + MIN_NR_GENS > seq;
++}
++
++/*
++ * The wait sleeps, so the publisher can run on this CPU.  It is bounded: a
++ * publisher may be preempted for many ticks on a busy system, but not for
++ * seconds.  A wait that reaches the bound means mm_state->seq was raised with
++ * no publish after it.  A warning reports that, and the try fails as before.
++ * It is a pr_warn, not a WARN: a starved publisher (a SCHED_IDLE reclaimer
++ * under load) is not a kernel bug, and a WARN would taint the kernel.  The
++ * sleep is killable: a task with a fatal signal (an OOM victim) stops waiting
++ * at once, and its try fails as at the bound.  The waiter may hold mmap_lock
++ * (read, from a fault) or i_rwsem, and the publisher needs neither: it takes
++ * only the lruvec lock, so the wait cannot block the publish.
++ */
++static void wait_for_aging_publish(struct lruvec *lruvec,
++				   struct lru_gen_mm_state *mm_state,
++				   unsigned long seq, int swappiness)
++{
++	unsigned long deadline;
++
++	if (!aging_publish_pending(lruvec, mm_state, seq))
++		return;
++	if (!aging_publish_needed(lruvec, seq, swappiness))
++		return;
++
++	deadline = jiffies + 5 * HZ;
++	while (aging_publish_pending(lruvec, mm_state, seq) &&
++	       aging_publish_needed(lruvec, seq, swappiness)) {
++		if (!time_before(jiffies, deadline)) {
++			/* mm_state->seq was raised and never published */
++			pr_warn_once("MGLRU aging publish pending for 5s: seq %lu mm_state->seq %lu max_seq %lu\n",
++				     seq, READ_ONCE(mm_state->seq),
++				     READ_ONCE(lruvec->lrugen.max_seq));
++			return;
++		}
++		schedule_timeout_killable(1);
++		if (fatal_signal_pending(current))
++			return;
++	}
++}
++
+ static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long seq,
+ 			       int swappiness, bool force_scan)
+ {
+@@ -4275,8 +4344,10 @@ static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long seq,
+ 		return inc_max_seq(lruvec, seq, swappiness);
+ 
+ 	/* see the comment in iterate_mm_list() */
+-	if (seq <= READ_ONCE(mm_state->seq))
++	if (seq <= READ_ONCE(mm_state->seq)) {
++		wait_for_aging_publish(lruvec, mm_state, seq, swappiness);
+ 		return false;
++	}
+ 
+ 	/*
+ 	 * If the hardware doesn't automatically set the accessed bit, fallback
+@@ -4309,6 +4380,12 @@ static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long seq,
+ 	if (success) {
+ 		success = inc_max_seq(lruvec, seq, swappiness);
+ 		WARN_ON_ONCE(!success);
++	} else {
++		/*
++		 * Lost the race: iterate_mm_list() or iterate_mm_list_nowalk() found the step
++		 * already ended by another task, whose publish may still be pending.
++		 */
++		wait_for_aging_publish(lruvec, mm_state, seq, swappiness);
+ 	}
+ 
+ 	return success;
+-- 
+2.98.0
+

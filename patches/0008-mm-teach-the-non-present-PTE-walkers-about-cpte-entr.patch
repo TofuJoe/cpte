@@ -1,0 +1,581 @@
+From 7a9296e4b7121911f72563a06c6525f9d1ef0fe7 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:43:56 +0000
+Subject: [PATCH 08/29] mm: teach the non-present PTE walkers about cpte
+ entries
+
+A cpte entry is a swap-format PTE, but it is not a swap entry: it holds
+a reference (a COUNT) on a compressed object table entry rather than on
+a swap slot.  Every walker that handles non-present PTEs must
+recognise it, or it would take the entry for a swap entry or, worse,
+for a present page.
+
+Teach them, each the way it handles a swap PTE:
+
+- fork (copy_nonpresent_pte()) takes one COUNT for the child's PTE
+  through cpte_dup_ref().  When the entry's count needs a sleeping
+  allocation, copy_pte_range() drops the PTLs and calls
+  cpte_retry_ext_alloc(), as it does for the swap table; when the
+  entry is busy (CPTE_DUP_RETRY) it copies the PTE again, and a fatal
+  signal ends the retry.  The child is put on the mmlist so that
+  turning stores off can find it.
+- zap, MADV_FREE and s390 gmap discard drop the COUNT with
+  cpte_zap_entry(); zap leaves the entry when it spares private pages
+  (should_zap_cows()).
+- do_swap_page() hands a cpte entry to do_cpte_page().
+- UFFDIO_MOVE moves the PTE when cpte_can_move() allows it; the entry,
+  its COUNT and the object do not change.
+- HMM faults the entry in, mincore() reports it as not resident, and
+  smaps counts it in Swap and SwapPss (divided by its COUNT).
+- page_vma_mapped_walk() learns PVMW_CPTE, which finds the cpte PTEs
+  of a folio's cids, for the store path's rmap walk.
+- debug_vm_pgtable checks that a cpte entry survives the conversion to
+  a PTE and back, with its soft-dirty, userfaultfd and exclusive bits.
+
+The reference rules (L1, L2) are documented in
+Documentation/admin-guide/mm/cpte.rst ("Locking and lifetime rules"),
+added later in this series.
+
+Without CONFIG_CPTE, softleaf_is_cpte() is false and the branches of
+the walkers that test it compile away; the s390 gmap branch is compiled
+only with CONFIG_CPTE.  The calls in those branches have stubs in
+mm/internal.h that warn once, and cpte_swap_count() returns 1.  What
+stays in a CONFIG_CPTE=n build is copy_pte_range()'s test of the result
+of copy_nonpresent_pte() against CPTE_DUP_RETRY, which only the cpte
+branch returns, and the fatal signal check behind it: the test is never
+true, and the walkers behave as before.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ arch/s390/mm/gmap_helpers.c | 13 ++++++++
+ fs/proc/task_mmu.c          | 17 ++++++++++
+ include/linux/cpte.h        | 19 ++++++++++++
+ include/linux/rmap.h        |  8 +++++
+ mm/debug_vm_pgtable.c       | 47 ++++++++++++++++++++++++++++
+ mm/hmm.c                    |  4 +++
+ mm/internal.h               | 45 +++++++++++++++++++++++++++
+ mm/madvise.c                |  9 ++++++
+ mm/memory.c                 | 62 ++++++++++++++++++++++++++++++++++++-
+ mm/mincore.c                |  8 +++++
+ mm/page_vma_mapped.c        | 18 +++++++++++
+ mm/userfaultfd.c            | 47 ++++++++++++++++++++++++++++
+ 12 files changed, 296 insertions(+), 1 deletion(-)
+
+diff --git a/arch/s390/mm/gmap_helpers.c b/arch/s390/mm/gmap_helpers.c
+index 3f6783b93..46c5ec009 100644
+--- a/arch/s390/mm/gmap_helpers.c
++++ b/arch/s390/mm/gmap_helpers.c
+@@ -12,6 +12,7 @@
+ #include <linux/hugetlb.h>
+ #include <linux/swap.h>
+ #include <linux/leafops.h>
++#include <linux/cpte.h>
+ #include <linux/pagewalk.h>
+ #include <linux/ksm.h>
+ #include <asm/gmap_helpers.h>
+@@ -115,6 +116,18 @@ __context_unsafe(/* pte_unmap_unlock() not instrumented */)
+ 		swap_put_entries_direct(sl, 1);
+ 		pte_clear(mm, vmaddr, ptep);
+ 	}
++#ifdef CONFIG_CPTE
++	/*
++	 * A cpte PTE is a swap-format entry too: drop its COUNT, as an unmap
++	 * does, before the PTE is cleared.  Not tested:
++	 * this file does not build on x86.
++	 */
++	if (pte_swap(*ptep) && softleaf_is_cpte(sl)) {
++		dec_mm_counter(mm, MM_SWAPENTS);
++		cpte_zap_entry(sl);
++		pte_clear(mm, vmaddr, ptep);
++	}
++#endif
+ 	pte_unmap_unlock(ptep, ptl);
+ }
+ EXPORT_SYMBOL_GPL(gmap_helper_zap_one_page);
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+index b87d3e864..a4b8dc2fc 100644
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -23,6 +23,7 @@
+ #include <linux/minmax.h>
+ #include <linux/overflow.h>
+ #include <linux/buildid.h>
++#include <linux/cpte.h>
+ 
+ #include <asm/elf.h>
+ #include <asm/tlb.h>
+@@ -988,6 +989,22 @@ static void smaps_pte_entry(pte_t *pte, unsigned long addr,
+ 			if (mapcount >= 2) {
+ 				u64 pss_delta = (u64)PAGE_SIZE << PSS_SHIFT;
+ 
++				do_div(pss_delta, mapcount);
++				mss->swap_pss += pss_delta;
++			} else {
++				mss->swap_pss += (u64)PAGE_SIZE << PSS_SHIFT;
++			}
++		} else if (softleaf_is_cpte(entry)) {
++			/*
++			 * Compressed, not in memory: Swap counts it, and SwapPss
++			 * divides it by its COUNT, as for a shared swap entry.
++			 */
++			int mapcount = cpte_swap_count(entry);
++
++			mss->swap += PAGE_SIZE;
++			if (mapcount >= 2) {
++				u64 pss_delta = (u64)PAGE_SIZE << PSS_SHIFT;
++
+ 				do_div(pss_delta, mapcount);
+ 				mss->swap_pss += pss_delta;
+ 			} else {
+diff --git a/include/linux/cpte.h b/include/linux/cpte.h
+index 39bc9f1a6..9376e1156 100644
+--- a/include/linux/cpte.h
++++ b/include/linux/cpte.h
+@@ -61,4 +61,23 @@ static inline unsigned long cpte_cid_max(void)
+ #endif
+ }
+ 
++#ifdef CONFIG_CPTE
++/*
++ * Number of cpte PTEs that share @entry's page (its COUNT).  Used for SwapPss.
++ * The caller holds the PTL of a PTE that names the entry.
++ */
++unsigned long cpte_swap_count(softleaf_t entry);
++/*
++ * Drop one reference of a cpte entry, as an unmap does (the caller holds the
++ * PTL and clears the PTE).  Also used by s390 gmap discard, which runs outside
++ * mm/.
++ */
++void cpte_zap_entry(softleaf_t entry);
++#else
++static inline unsigned long cpte_swap_count(softleaf_t entry)
++{
++	return 1;
++}
++#endif
++
+ #endif /* _LINUX_CPTE_H */
+diff --git a/include/linux/rmap.h b/include/linux/rmap.h
+index 74cca0e3c..2434ae584 100644
+--- a/include/linux/rmap.h
++++ b/include/linux/rmap.h
+@@ -855,6 +855,11 @@ struct page *make_device_exclusive(struct mm_struct *mm, unsigned long addr,
+ #define PVMW_SYNC		(1 << 0)
+ /* Look for migration entries rather than present PTEs */
+ #define PVMW_MIGRATION		(1 << 1)
++/*
++ * Look for cpte PTEs (non-present, cid in [cid0, cid0 + nr_pages)).  Needs
++ * PVMW_SYNC, so map_pte() does not filter out the non-present PTE.
++ */
++#define PVMW_CPTE		BIT(2)
+ 
+ /* Result flags */
+ 
+@@ -872,6 +877,9 @@ struct page_vma_mapped_walk {
+ 	spinlock_t *ptl;
+ 	unsigned int flags;
+ 	bool pgoff_is_anon : 1;
++#ifdef CONFIG_CPTE
++	u32 cid0;	/* PVMW_CPTE: first cid of the folio */
++#endif
+ };
+ 
+ #define DEFINE_FOLIO_VMA_WALK(name, _folio, _vma, _address, _flags)	\
+diff --git a/mm/debug_vm_pgtable.c b/mm/debug_vm_pgtable.c
+index 2875fd22d..a6bf49960 100644
+--- a/mm/debug_vm_pgtable.c
++++ b/mm/debug_vm_pgtable.c
+@@ -26,6 +26,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/swap.h>
+ #include <linux/leafops.h>
++#include <linux/cpte.h>
+ #include <linux/start_kernel.h>
+ #include <linux/sched/mm.h>
+ #include <linux/io.h>
+@@ -819,6 +820,51 @@ static void __init pte_swap_tests(struct pgtable_debug_args *args)
+ 	WARN_ON(memcmp(&pte1, &pte2, sizeof(pte1)));
+ }
+ 
++static void __init pte_cpte_tests(struct pgtable_debug_args *args)
++{
++	unsigned long cids[] = { 1, (1UL << 20) + 7 };
++	softleaf_t entry, ret_entry;
++	unsigned long cid;
++	pte_t pte;
++	int i;
++
++	if (!IS_ENABLED(CONFIG_CPTE))
++		return;
++
++	pr_debug("Validating PTE cpte\n");
++
++	cids[ARRAY_SIZE(cids) - 1] = cpte_cid_max();
++
++	for (i = 0; i < ARRAY_SIZE(cids); i++) {
++		cid = cids[i];
++
++		entry = cpte_entry(cid);
++		WARN_ON(!softleaf_is_cpte(entry));
++		WARN_ON(softleaf_is_swap(entry));
++
++		pte = swp_entry_to_pte(entry);
++		if (pgtable_supports_soft_dirty())
++			pte = pte_swp_mksoft_dirty(pte);
++		if (pgtable_supports_uffd())
++			pte = pte_swp_mkuffd(pte);
++		pte = pte_swp_mkexclusive(pte);
++
++		ret_entry = softleaf_from_pte(pte);
++
++		WARN_ON(softleaf_type(ret_entry) != SOFTLEAF_CPTE);
++		WARN_ON(cpte_to_cid(ret_entry) != cid);
++		WARN_ON(!softleaf_is_cpte(ret_entry));
++		WARN_ON(softleaf_is_swap(ret_entry));
++
++		/* None of the swp flags may be lost in the round trip. */
++		WARN_ON(!pte_swp_exclusive(pte));
++		if (pgtable_supports_soft_dirty())
++			WARN_ON(!pte_swp_soft_dirty(pte));
++		if (pgtable_supports_uffd())
++			WARN_ON(!pte_swp_uffd(pte));
++	}
++}
++
+ #ifdef CONFIG_ARCH_HAS_PMD_SOFTLEAVES
+ static void __init pmd_softleaf_tests(struct pgtable_debug_args *args)
+ {
+@@ -1324,6 +1370,7 @@ static int __init debug_vm_pgtable(void)
+ 	pte_swap_exclusive_tests(&args);
+ 
+ 	pte_swap_tests(&args);
++	pte_cpte_tests(&args);
+ 	pmd_softleaf_tests(&args);
+ 
+ 	swap_migration_tests(&args);
+diff --git a/mm/hmm.c b/mm/hmm.c
+index 9871d3c3c..243008f59 100644
+--- a/mm/hmm.c
++++ b/mm/hmm.c
+@@ -289,6 +289,10 @@ static int hmm_vma_handle_pte(struct mm_walk *walk, unsigned long addr,
+ 		if (softleaf_is_swap(entry))
+ 			goto fault;
+ 
++		/* A cpte is faulted in like a swap entry. */
++		if (softleaf_is_cpte(entry))
++			goto fault;
++
+ 		if (softleaf_is_device_private(entry))
+ 			goto fault;
+ 
+diff --git a/mm/internal.h b/mm/internal.h
+index 85cf7becf..963b0a903 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -283,6 +283,51 @@ void unmap_vmas(struct mmu_gather *tlb, struct unmap_desc *unmap);
+ 
+ #ifdef CONFIG_MMU
+ 
++
++/*
++ * cpte_dup_ref() returns this when the entry's PIN is saturated or LOCK is held, and it
++ * holds neither a pin nor a COUNT: the fork drops the PTLs, copies the PTE again, and
++ * does not call cpte_retry_ext_alloc().  Never leaves copy_pte_range().
++ */
++#define CPTE_DUP_RETRY		(-ERESTARTNOINTR)
++#ifdef CONFIG_CPTE
++void cpte_zap_entry(softleaf_t entry);
++int cpte_dup_ref(softleaf_t entry);
++int cpte_retry_ext_alloc(softleaf_t entry);
++int cpte_can_move(softleaf_t entry, bool exclusive);
++vm_fault_t do_cpte_page(struct vm_fault *vmf);
++#else
++
++/* Unreachable: softleaf_is_cpte() is false without CONFIG_CPTE. */
++static inline void cpte_zap_entry(softleaf_t entry)
++{
++	WARN_ON_ONCE(1);
++}
++
++static inline int cpte_dup_ref(softleaf_t entry)
++{
++	WARN_ON_ONCE(1);
++	return -EBUSY;
++}
++
++static inline int cpte_retry_ext_alloc(softleaf_t entry)
++{
++	WARN_ON_ONCE(1);
++	return -EBUSY;
++}
++
++static inline int cpte_can_move(softleaf_t entry, bool exclusive)
++{
++	WARN_ON_ONCE(1);
++	return -EBUSY;
++}
++
++static inline vm_fault_t do_cpte_page(struct vm_fault *vmf)
++{
++	WARN_ON_ONCE(1);
++	return VM_FAULT_SIGBUS;
++}
++#endif
+ bool cond_install_uffd_wp_ptes(struct vm_area_struct *vma,
+ 		unsigned long addr, pte_t *ptep, pte_t pte,
+ 		unsigned long nr_ptes);
+diff --git a/mm/madvise.c b/mm/madvise.c
+index 0214efd2a..b29524a99 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -707,6 +707,15 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
+ 				nr_swap -= nr;
+ 				swap_put_entries_direct(entry, nr);
+ 				clear_nonpresent_ptes(mm, addr, pte, nr);
++			} else if (softleaf_is_cpte(entry)) {
++				/*
++				 * Dropped like a swap PTE: the data is not read
++				 * back, so the COUNT goes and the entry is freed
++				 * if this was the last reference.
++				 */
++				cpte_zap_entry(entry);
++				nr_swap--;
++				clear_nonpresent_ptes(mm, addr, pte, 1);
+ 			} else if (softleaf_is_hwpoison(entry) ||
+ 				   softleaf_is_poison_marker(entry)) {
+ 				pte_clear(mm, addr, pte);
+diff --git a/mm/memory.c b/mm/memory.c
+index 7f019afc3..b641f6ecf 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -977,6 +977,7 @@ copy_nonpresent_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
+ 	pte_t pte = orig_pte;
+ 	struct folio *folio;
+ 	struct page *page;
++	int ret;
+ 
+ 	if (likely(softleaf_is_swap(entry))) {
+ 		if (swap_dup_entry_direct(entry) < 0)
+@@ -989,6 +990,28 @@ copy_nonpresent_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
+ 			set_pte_at(src_mm, addr, src_pte, pte);
+ 		}
+ 		rss[MM_SWAPENTS]++;
++	} else if (softleaf_is_cpte(entry)) {
++		/*
++		 * The child's PTE takes one COUNT (L1).  -EIO when the entry's
++		 * overflow slot needs a sleeping allocation: copy_pte_range() drops
++		 * the PTLs, calls cpte_retry_ext_alloc() and retries this PTE.
++		 */
++		ret = cpte_dup_ref(entry);
++		if (ret == CPTE_DUP_RETRY)
++			return ret;
++		if (ret < 0)
++			return -EIO;
++		/*
++		 * The child now holds a cpte: it must be on init_mm.mmlist, or the disable drain
++		 * cannot reach it.  As the swap branch does above.
++		 */
++		mm_prepare_for_swap_entries(dst_mm);
++		/* A cpte is private to its MM; shared copies are not exclusive. */
++		if (pte_swp_exclusive(orig_pte)) {
++			pte = pte_swp_clear_exclusive(orig_pte);
++			set_pte_at(src_mm, addr, src_pte, pte);
++		}
++		rss[MM_SWAPENTS]++;
+ 	} else if (softleaf_is_migration(entry)) {
+ 		folio = softleaf_to_folio(entry);
+ 
+@@ -1362,6 +1385,10 @@ copy_pte_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
+ 			if (ret == -EIO) {
+ 				entry = softleaf_from_pte(ptep_get(src_pte));
+ 				break;
++			} else if (ret == CPTE_DUP_RETRY) {
++				/* L2/L6 (cpte_dup_ref): no pin, no COUNT; drop the PTLs, retry. */
++				entry = softleaf_from_pte(ptep_get(src_pte));
++				break;
+ 			} else if (ret == -EBUSY) {
+ 				break;
+ 			} else if (!ret) {
+@@ -1411,11 +1438,35 @@ copy_pte_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
+ 
+ 	if (ret == -EIO) {
+ 		VM_WARN_ON_ONCE(!entry.val);
+-		if (swap_retry_table_alloc(entry, GFP_KERNEL) < 0) {
++		if (softleaf_is_cpte(entry)) {
++			/* Pinned by cpte_dup_ref(); this also drops the pin. */
++			if (cpte_retry_ext_alloc(entry) < 0) {
++				ret = -ENOMEM;
++				goto out;
++			}
++		} else if (swap_retry_table_alloc(entry, GFP_KERNEL) < 0) {
+ 			ret = -ENOMEM;
+ 			goto out;
+ 		}
+ 		entry.val = 0;
++	} else if (ret == CPTE_DUP_RETRY) {
++		/*
++		 * cpte_dup_ref() holds no pin and no COUNT (see CPTE_DUP_RETRY), so
++		 * there is nothing for cpte_retry_ext_alloc() to unpin.  The PTE is copied again.
++		 *
++		 * While PIN stays saturated this retries for as long as the holders
++		 * sleep, with the mmap lock held for write.  Each retry has passed the
++		 * cond_resched() after the unlocks above, with no spinlock held, so the
++		 * wait yields the CPU.  A fatal signal ends it: copy_pte_range()
++		 * returns -EINTR, copy_pmd_range() reports it as -ENOMEM, and dup_mmap()
++		 * unwinds.  Fork holds no pin here, so none leaks.
++		 */
++		if (fatal_signal_pending(current)) {
++			ret = -EINTR;
++			goto out;
++		}
++		VM_WARN_ON_ONCE(!entry.val);
++		entry.val = 0;
+ 	} else if (ret == -EBUSY || ret == -ENOMEM || unlikely(ret == -EHWPOISON)) {
+ 		goto out;
+ 	} else if (ret ==  -EAGAIN) {
+@@ -1901,6 +1952,12 @@ static inline int zap_nonpresent_ptes(struct mmu_gather *tlb,
+ 		   softleaf_is_poison_marker(entry)) {
+ 		if (!should_zap_cows(details))
+ 			return 1;
++	} else if (softleaf_is_cpte(entry)) {
++		/* A cpte PTE is private to its MM, as a swap PTE is; one per call. */
++		if (!should_zap_cows(details))
++			return 1;
++		rss[MM_SWAPENTS]--;
++		cpte_zap_entry(entry);
+ 	} else {
+ 		/* We should have covered all the swap entry types */
+ 		pr_alert("unrecognized swap entry 0x%lx\n", entry.val);
+@@ -5069,6 +5126,9 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
+ 			ret = VM_FAULT_HWPOISON;
+ 		} else if (softleaf_is_marker(entry)) {
+ 			ret = handle_pte_marker(vmf);
++		} else if (softleaf_is_cpte(entry)) {
++			ret = do_cpte_page(vmf);
++			goto out;
+ 		} else {
+ 			print_bad_pte(vma, vmf->address, vmf->orig_pte, NULL);
+ 			ret = VM_FAULT_SIGBUS;
+diff --git a/mm/mincore.c b/mm/mincore.c
+index 0fe50f8a7..5eb95c8a0 100644
+--- a/mm/mincore.c
++++ b/mm/mincore.c
+@@ -51,6 +51,14 @@ static unsigned char mincore_swap(swp_entry_t entry, bool shmem)
+ 	struct folio *folio = NULL;
+ 	unsigned char present = 0;
+ 
++	/*
++	 * A cpte PTE holds its page compressed in the ctab, not in memory, so
++	 * it is not resident.  Without this it would fall
++	 * through to "not swap, so resident" below.
++	 */
++	if (softleaf_is_cpte(entry))
++		return 0;
++
+ 	/*
+ 	 * Shmem mapping may contain swapin error entries, which are
+ 	 * absent. Page table may contain migration or hwpoison
+diff --git a/mm/page_vma_mapped.c b/mm/page_vma_mapped.c
+index e6b6170c2..be5f6188b 100644
+--- a/mm/page_vma_mapped.c
++++ b/mm/page_vma_mapped.c
+@@ -4,6 +4,7 @@
+ #include <linux/hugetlb.h>
+ #include <linux/swap.h>
+ #include <linux/leafops.h>
++#include <linux/cpte.h>
+ 
+ #include "internal.h"
+ 
+@@ -115,6 +116,23 @@ static bool check_pte(struct page_vma_mapped_walk *pvmw, unsigned long pte_nr)
+ 	else
+ 		ptent = ptep_get(pvmw->pte);
+ 
++#ifdef CONFIG_CPTE
++	if (pvmw->flags & PVMW_CPTE) {
++		/*
++		 * A cpte PTE names one of the folio's cids.  Order 0 is the only
++		 * case the store path uses, so the range is cid0 + nr_pages.  The
++		 * PFN range below does not apply: a cpte entry has no PFN.
++		 */
++		const softleaf_t entry = softleaf_from_pte(ptent);
++		u32 cid;
++
++		if (pte_present(ptent) || !softleaf_is_cpte(entry))
++			return false;
++		cid = cpte_to_cid(entry);
++		return cid >= pvmw->cid0 && cid - pvmw->cid0 < pvmw->nr_pages;
++	}
++#endif
++
+ 	if (pvmw->flags & PVMW_MIGRATION) {
+ 		const softleaf_t entry = softleaf_from_pte(ptent);
+ 
+diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
+index 15ad69ec2..2dafc99d5 100644
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -1412,6 +1412,47 @@ static int move_swap_pte(struct mm_struct *mm, struct vm_area_struct *dst_vma,
+ 	return PAGE_SIZE;
+ }
+ 
++/*
++ * UFFDIO_MOVE of a cpte PTE.  The entry, its COUNT and its object do not
++ * change: only the PTE moves, with soft-dirty and uffd-wp set as move_swap_pte()
++ * does.  cpte_can_move() decides whether the PTE may move at all.
++ */
++static int move_cpte_pte(struct mm_struct *mm, struct vm_area_struct *dst_vma,
++			 unsigned long dst_addr, unsigned long src_addr,
++			 pte_t *dst_pte, pte_t *src_pte,
++			 pte_t orig_dst_pte, pte_t orig_src_pte,
++			 pmd_t *dst_pmd, pmd_t dst_pmdval,
++			 spinlock_t *dst_ptl, spinlock_t *src_ptl)
++{
++	softleaf_t entry = softleaf_from_pte(orig_src_pte);
++	int ret;
++
++	double_pt_lock(dst_ptl, src_ptl);
++
++	if (!is_pte_pages_stable(dst_pte, src_pte, orig_dst_pte, orig_src_pte,
++				 dst_pmd, dst_pmdval)) {
++		double_pt_unlock(dst_ptl, src_ptl);
++		return -EAGAIN;
++	}
++
++	ret = cpte_can_move(entry, pte_swp_exclusive(orig_src_pte));
++	if (ret) {
++		double_pt_unlock(dst_ptl, src_ptl);
++		return ret;
++	}
++
++	orig_src_pte = ptep_get_and_clear(mm, src_addr, src_pte);
++	if (pgtable_supports_soft_dirty())
++		orig_src_pte = pte_swp_mksoft_dirty(orig_src_pte);
++	/* Re-arm RWP on the moved entry if dst_vma is RWP-registered. */
++	if (userfaultfd_rwp(dst_vma))
++		orig_src_pte = pte_swp_mkuffd(orig_src_pte);
++	set_pte_at(mm, dst_addr, dst_pte, orig_src_pte);
++	double_pt_unlock(dst_ptl, src_ptl);
++
++	return PAGE_SIZE;
++}
++
+ static int move_zeropage_pte(struct mm_struct *mm,
+ 			     struct vm_area_struct *dst_vma,
+ 			     struct vm_area_struct *src_vma,
+@@ -1647,6 +1688,12 @@ static long move_pages_ptes(struct mm_struct *mm, pmd_t *dst_pmd, pmd_t *src_pmd
+ 
+ 			ret = -EAGAIN;
+ 			goto out;
++		} else if (softleaf_is_cpte(entry)) {
++			ret = move_cpte_pte(mm, dst_vma, dst_addr, src_addr,
++					    dst_pte, src_pte, orig_dst_pte,
++					    orig_src_pte, dst_pmd, dst_pmdval,
++					    dst_ptl, src_ptl);
++			goto out;
+ 		} else if (!softleaf_is_swap(entry)) {
+ 			ret = -EFAULT;
+ 			goto out;
+-- 
+2.98.0
+

@@ -1,0 +1,639 @@
+From 6264cfee91ec6782c0ff743f5055b6e8f31e60b7 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:33 +0000
+Subject: [PATCH 22/29] mm/cpte: the return-to-user wait and the memcg force
+
+The previous patch holds page allocator requests while the disk tier
+grows.  A memory cgroup at its limit has no such wait: try_charge_memcg()
+reclaims, and when the tier refuses the stores for want of segments, the
+charge goes to the memcg OOM killer.  Waiting inside the charge is not
+an option, because the charging path may hold what the provisioner's
+attach needs (a directory lock taken by getdents(), for example).
+
+So while the disk state is GROWING, try_charge_memcg() forces the charge
+over the limit after its reclaim has run, and the task waits for the
+attach at its next return to user mode, where it holds no lock.  The
+force is taken only when a grow could help: not for a costly order, not
+for a v1 cgroup with oom_kill_disable, not at a memory+swap limit
+(spilling lowers memory, not memsw), not for a dying task, not when the
+cgroup or an ancestor has no swap room left, since no grow can then
+store a page of the subtree, and not once the force clock has ended.
+Outside the window the OOM is the usual one, and a kill after the window
+or the force clock ran out is classed as expired.
+
+While the force clock runs, memory.max is not a hard limit.  A task
+waits only at its return to user mode, so one long system call (a large
+tmpfs write, mmap() with MAP_POPULATE, mlock()) charges past memory.max
+until it returns, and kernel threads, user workers and the
+provisioner's tasks are forced with no wait at all.  Nothing bounds the
+amount over the limit while the clock runs; the memory comes from
+outside the cgroup.  For the memcg maintainers: while the tier grows, a
+cgroup's memory.max can be exceeded by an amount with no bound, bounded
+in time only, by the force clock.
+
+The wait is cpte_user_return_wait(), called from
+resume_user_mode_work().  It sleeps TASK_INTERRUPTIBLE | TASK_FREEZABLE,
+as PSI memstall: a signal wakes it, so that a cgroup freeze reaches the
+freezer's trap, and a system suspend may freeze the sleeper in place.
+It ends at an attach, when no grow is coming any more or the provisioner
+goes away, when the force clock it waited under was cleared because the
+tier was seen with room or a provisioner registered, on any signal, and
+at the latest at the end of the force clock, the window plus 10 seconds
+after the first force since the last attach, which every waiter shares.
+An allocation made while reclaim sees the tier short of free segments
+(under 1024) with a grow coming also marks the task for this wait, once
+per hint.  The allocator tests the hint in cpte_q_alloc_mark(), which
+costs one load and a compare while the hint is cold.
+Kernel threads, user workers (io-wq, vhost) and the provisioner's tasks
+never wait, and a dying task or an OOM victim is not marked.  The state
+lives in four new task_struct fields under CONFIG_CPTE_FILE, written
+only by the task itself; fork clears them, so a child inherits no wait.
+
+The wait is documented in Documentation/admin-guide/mm/cpte.rst ("Disk
+tier": "Waiting for a grow"), added later in this series.
+
+With CONFIG_CPTE=n, cpte_memcg_force() is a stub that never forces,
+cpte_user_return_wait() and cpte_q_alloc_mark() do nothing, and the new
+task_struct fields are not built.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ include/linux/cpte.h             |  72 +++++++
+ include/linux/resume_user_mode.h |   2 +
+ include/linux/sched.h            |  15 ++
+ kernel/fork.c                    |   9 +
+ mm/cpte_file.c                   | 315 +++++++++++++++++++++++++++++++
+ mm/memcontrol.c                  |  40 ++++
+ mm/page_alloc.c                  |   2 +
+ 7 files changed, 455 insertions(+)
+
+diff --git a/include/linux/cpte.h b/include/linux/cpte.h
+index e4ade789e..9fa401593 100644
+--- a/include/linux/cpte.h
++++ b/include/linux/cpte.h
+@@ -120,6 +120,9 @@ static inline unsigned long cpte_avail_pages(unsigned long nr_anon_lru)
+ 	return 0;
+ }
+ #endif
++
++/* Forward declarations for the memcg force and the grow hold's prototypes below. */
++struct mem_cgroup;
+ struct oom_control;
+ 
+ /*
+@@ -144,6 +147,60 @@ enum cpte_gr cpte_gr(bool count, unsigned int order);
+ bool cpte_gr_nomem(void);
+ void cpte_gr_charge(unsigned int order);
+ void cpte_gr_oom(void);
++bool cpte_memcg_force(struct mem_cgroup *memcg, bool *expired);
++void __cpte_user_return_wait(void);
++
++/*
++ * The wait at return to user, from resume_user_mode_work() ("called
++ * without locks").  A no-op unless a memcg charge forced while the disk tier grows set
++ * current->cpte_uwait; the return-to-user wait then waits for the attach (__cpte_user_return_wait,
++ * cpte_file.c).
++ */
++static inline void cpte_user_return_wait(void)
++{
++	if (unlikely(current->cpte_uwait))
++		__cpte_user_return_wait();
++}
++
++extern unsigned long cpte_q_until;
++extern unsigned int cpte_q_seq;
++void __cpte_q_alloc_mark(void);
++
++/*
++ * The tasks the Q mark never marks, in one test for both of its sites
++ * (cpte_q_alloc_mark below and __cpte_q_alloc_mark), so that the two cannot disagree: kernel
++ * threads, and user workers (PF_USER_WORKER: io-wq, vhost), which serve their process from the
++ * kernel and do not return to user on its behalf.  A test at the out-of-line site alone is hidden
++ * by the inline test, which stops the call first.
++ *
++ *   nomark(p)  <=>  (p->flags & PF_KTHREAD) || uw_exempt(p)
++ *   uw_exempt(p)  <=>  (p->flags & PF_USER_WORKER)
++ */
++static inline bool cpte_q_nomark(const struct task_struct *p)
++{
++	return (p->flags & PF_KTHREAD) ||
++	       (p->flags & PF_USER_WORKER);
++}
++
++/*
++ * The Q mark at the allocator's entry (__alloc_frozen_pages_noprof, not for
++ * alloc_pages_nolock).  cpte_q_until is reclaim's hint: until then the disk tier was seen under
++ * its pace mark with a grow coming.  While it holds, a task that allocates in task context is
++ * marked to wait at its return to user (__cpte_q_alloc_mark, cpte_file.c).  With the hint cold
++ * the cost is one load and a compare.
++ *
++ * Once per hint, and only for tasks that can wait at return to user.  cpte_q_seq numbers the
++ * hints and current->cpte_q_seq is the one the task's last mark served, so a task the hint already
++ * marked goes no further; kernel threads and user workers (they never return to user) stop here
++ * too, so the hot path makes no call for them.  That test is cpte_q_nomark() above.
++ */
++static inline void cpte_q_alloc_mark(void)
++{
++	if (unlikely(time_before(jiffies, READ_ONCE(cpte_q_until))) && in_task() &&
++	    !cpte_q_nomark(current) && !current->cpte_uwait &&
++	    current->cpte_q_seq != READ_ONCE(cpte_q_seq))
++		__cpte_q_alloc_mark();
++}
+ #else
+ /* No file tier, no grow: the kill goes on as without cpte. */
+ static inline bool cpte_oom_grow_hold(struct oom_control *oc)
+@@ -189,6 +246,21 @@ static inline void cpte_gr_charge(unsigned int order)
+ static inline void cpte_gr_oom(void)
+ {
+ }
++
++/* No file tier, no grow: the memcg OOM goes on as without cpte. */
++static inline bool cpte_memcg_force(struct mem_cgroup *memcg, bool *expired)
++{
++	*expired = false;
++	return false;
++}
++
++static inline void cpte_user_return_wait(void)
++{
++}
++
++static inline void cpte_q_alloc_mark(void)
++{
++}
+ #endif
+ 
+ #endif /* _LINUX_CPTE_H */
+diff --git a/include/linux/resume_user_mode.h b/include/linux/resume_user_mode.h
+index bf92227c7..dba3a2063 100644
+--- a/include/linux/resume_user_mode.h
++++ b/include/linux/resume_user_mode.h
+@@ -8,6 +8,7 @@
+ #include <linux/memcontrol.h>
+ #include <linux/rseq.h>
+ #include <linux/blk-cgroup.h>
++#include <linux/cpte.h>
+ 
+ /**
+  * set_notify_resume - cause resume_user_mode_work() to be called
+@@ -57,6 +58,7 @@ static inline void resume_user_mode_work(struct pt_regs *regs)
+ #endif
+ 
+ 	mem_cgroup_handle_over_high(GFP_KERNEL);
++	cpte_user_return_wait();
+ 	blkcg_maybe_throttle_current();
+ 
+ 	rseq_handle_slowpath(regs);
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index e4f6323d7..42b4419b8 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1588,6 +1588,21 @@ struct task_struct {
+ 	struct obj_cgroup		*objcg;
+ #endif
+ 
++#ifdef CONFIG_CPTE_FILE
++	/*
++	 * A memcg charge forced while the cpte disk tier grows makes the task wait
++	 * on its return to userland (cpte_user_return_wait): the attach count
++	 * and the node at the force.  Written by the task itself only.
++	 * cpte_q_seq: the Q hint its last Q mark served (once per hint).  Q, reclaim's hint near
++	 * the disk tier's floor, marks an allocating task for the same return-to-user wait
++	 * (cpte_q_hint() in mm/cpte_file.c).
++	 */
++	bool				cpte_uwait;
++	int				cpte_uwait_nid;
++	unsigned long			cpte_uwait_seq;
++	unsigned int			cpte_q_seq;
++#endif
++
+ #ifdef CONFIG_BLK_CGROUP
+ 	struct gendisk			*throttle_disk;
+ #endif
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 5efceb8d5..28d13f4e2 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -2290,6 +2290,15 @@ __latent_entropy struct task_struct *copy_process(
+ 	p->sequential_io_avg	= 0;
+ #endif
+ 
++#ifdef CONFIG_CPTE_FILE
++	/* The memcg force's return-to-user wait is the forcing task's (user workers: no wait). */
++	p->cpte_uwait = false;
++	p->cpte_uwait_seq = 0;
++	p->cpte_uwait_nid = 0;
++	/* No hint's skip is inherited; the child's first allocation tests the hint. */
++	p->cpte_q_seq = 0;
++#endif
++
+ 	unwind_task_init(p);
+ 
+ 	/* Perform scheduler related setup. Assign this task to a CPU. */
+diff --git a/mm/cpte_file.c b/mm/cpte_file.c
+index 661e39a35..8f9dbbc17 100644
+--- a/mm/cpte_file.c
++++ b/mm/cpte_file.c
+@@ -282,6 +282,18 @@ static void cpte_q_cancel(void)
+ 	WRITE_ONCE(cpte_q_until, jiffies);
+ }
+ 
++/*
++ * The tests that end a grow wait, the return-to-user wait's (cpte_uwait_sleep; the
++ * kernel-mode wait of the global site that shared it is gone): a chunk attached since
++ * @seq0, the grow no longer coming (the want cleared), the provisioner gone, a fatal signal, or
++ * the deadline reached (@rest, the jiffies left, <= 0).
++ */
++static bool cpte_grow_wait_done(int seq0, long rest)
++{
++	return atomic_read(&cpte_attach_seq) != seq0 || !cpte_size_grow_coming() ||
++	       !atomic_read(&cpte_prov_alive) || fatal_signal_pending(current) || rest <= 0;
++}
++
+ /*
+  * The predicate's tests that need no room cause and no deadline: a grow is
+  * coming, the wait is on, the provisioner is alive, no swap, stores on.  Atomics and READ_ONCE
+@@ -959,6 +971,74 @@ void cpte_q_hint(int nid, bool store)
+ 	WRITE_ONCE(cpte_q_until, now + HZ);
+ }
+ 
++/*
++ * The Q mark, from cpte_q_alloc_mark()
++ * at the allocator's entry (__alloc_frozen_pages_noprof, every request but alloc_pages_nolock's)
++ * once the inline test saw the hint, a task context and no mark pending.  It marks current to wait
++ * at its return to user, as the memcg force does (cpte_memcg_force: the same fields, written only
++ * by current):
++ *
++ *   mark  <=>  in_task() && q_on && !current->cpte_uwait && !(PF_KTHREAD | PF_USER_WORKER)
++ *              && !cpte_grow_is_prov() && !fatal_signal_pending() && !tsk_is_oom_victim()
++ *
++ * Kernel threads and user workers never return to user; the provisioner's allocations are the
++ * grow's own; a dying task and an OOM victim must exit.  The return-to-user wait decides at the
++ * return whether the task sleeps (__cpte_user_return_wait), so a mark the state has outrun costs
++ * one skip.  The mark takes no lock and marks no brink (Q never starts a window).  The grow
++ * hold may still hold the marked task in this kernel entry: one grow costs it one hold or one
++ * wait (cpte_oom_grow_hold).
++ *
++ * Accepted gap: alloc_pages_bulk's fast path and the other entries that do not pass
++ * here (alloc_pages_nolock; slab objects served from slabs already allocated) mark nothing.  A
++ * task that allocates only through them does not wait at return to user until its next allocation
++ * that does.
++ *
++ * Locks: none taken.  The hint, the clock's pair and the attach count are single-word reads, and
++ * the session's id is read under RCU.  No new lock and no L-rule: L1-L7 are the
++ * ctab entry's rules, and nothing here is an entry.
++ *
++ * Once per hint.  Marked again at the first allocation after each return, a task whose
++ * return-to-user wait skipped (no grow base, a room the mark had outrun) would go through the
++ * mark and the skip at every allocation while the hint was on.  So the mark
++ * records the hint it served, and the inline test (cpte_q_alloc_mark) lets a task through only for
++ * a newer one:
++ *
++ *   mark  =>  current->cpte_q_seq = seq   (seq: cpte_q_seq, read before the tests)
++ *   test  <=> ... && current->cpte_q_seq != cpte_q_seq
++ *
++ * A hint lasts HZ and is renewed at most every HZ / 2, so a task is marked at most about twice a
++ * second, and once per hint whatever its return-to-user wait did.
++ *
++ * A task that Q is on for but does not mark records the seq too, so the inline
++ * test stops it until the next hint: the provisioner, a kernel thread or user worker, a dying task
++ * and an OOM victim.  The provisioner made the out-of-line call on every allocation while a hint
++ * lived.  Example: hint seq 7, the
++ * provisioner maps 8 MiB: one call, then seq 7 == 7 in the inline test, not one per page.
++ */
++void __cpte_q_alloc_mark(void)
++{
++	struct task_struct *p = current;
++	unsigned int seq = READ_ONCE(cpte_q_seq);
++
++	if (!cpte_q_on(jiffies))
++		return;
++	/* cpte_q_nomark() is the inline test's too. */
++	if (cpte_q_nomark(p) || fatal_signal_pending(p) || tsk_is_oom_victim(p)) {
++		p->cpte_q_seq = seq;
++		return;
++	}
++	if (cpte_grow_is_prov()) {
++		p->cpte_q_seq = seq;
++		return;
++	}
++	p->cpte_q_seq = seq;
++	p->cpte_uwait_seq = (unsigned int)atomic_read(&cpte_attach_seq);
++	p->cpte_uwait_nid = numa_node_id();
++	p->cpte_uwait = true;
++	set_notify_resume(p);
++	atomic_long_inc(&cpte_grow_stat[CPTE_GROW_Q_MARK]);
++}
++
+ /*
+  * HR, the handle-holder reserve.  A request the grow hold
+  * holds may be what a btrfs commit, and so the grow's chunk, waits for: a task inside a
+@@ -1104,6 +1184,241 @@ bool cpte_grow_is_prov(void)
+ 	return tgid && current->tgid == tgid;
+ }
+ 
++/*
++ * The return-to-user wait's sleep on cpte_grow_wq until the jiffies deadline @end.  It ends on
++ * the kernel-mode wait's tests (cpte_grow_wait_done) or on any signal.  TASK_INTERRUPTIBLE, so a
++ * signal wakes it: a cgroup v2 freeze is a JOBCTL_TRAP_FREEZE and a signal_wake_up(), and the task
++ * must go on to the freezer's trap on its way out.  TASK_FREEZABLE: no lock is held here, so a
++ * system suspend may freeze the sleeper in place; at the thaw it sleeps on to the same deadline.
++ *
++ * It ends too when the force clock it waited under is cleared (the
++ * start is no longer @start0: the tier was seen with room, cpte_force_clock_room, or a
++ * registration found the clock stale, cpte_prov_hold).  cpte_force_clock_clear wakes the queue.
++ */
++static void cpte_uwait_sleep(int seq0, unsigned long end, unsigned long start0)
++{
++	bool nosig = false;
++	unsigned int state = nosig ? TASK_KILLABLE : TASK_INTERRUPTIBLE | TASK_FREEZABLE;
++	DEFINE_WAIT(wait);
++
++	for (;;) {
++		long rest;
++
++		prepare_to_wait(&cpte_grow_wq, &wait, state);
++		rest = (long)(end - jiffies);
++		if (cpte_grow_wait_done(seq0, rest) || READ_ONCE(cpte_force_start) != start0 ||
++		    (!nosig && signal_pending(current)))
++			break;
++		schedule_timeout(rest);
++	}
++	finish_wait(&cpte_grow_wq, &wait);
++}
++
++/*
++ * The return-to-user wait.  A user task
++ * whose memcg charge was forced at the limit while the grow held the kill (cpte_memcg_force) waits
++ * here, on its return to user (resume_user_mode_work(), "called without locks"), for the attach the
++ * force was made against.  It holds nothing a grow needs.  The kernel-mode wait it replaces slept
++ * in the charge, under whatever the charging path held: a page fault's VMA lock or mmap_lock, or
++ * the directory i_rwsem of a getdents, which the provisioner's O_CREAT in that directory needs.
++ *
++ * The flag is cleared first, so one force gives at most one wait.  Then, with @seq the attach
++ * count and @nid the node at the force (current->cpte_uwait_seq, cpte_uwait_nid):
++ *
++ *   wait  <=>  seq == cpte_attach_seq && cpte_grow_holds_kill(nid, false)
++ *
++ * The predicate is a peek: the force, a party at the brink, has marked the brink, and the
++ * return-to-user wait sleeps for what is left of that window, end = now + cpte_grow_left().  The
++ * sleep ends on the kernel-mode wait's tests and on any signal (cpte_uwait_sleep).  The sleep is
++ * PSI memstall, as the reclaim before the force was.
++ *
++ * One wait ends at min(brink + T_grow, budget): it does not sleep
++ * past the end of the force clock it waited under (the clock of attach count @seq, started by the
++ * first force since that attach: cpte_memcg_force), end = min(end, clock start + T_grow + 10 s); a
++ * wait cut there ends "budget" (grow_user_wait_budget).  One wait is within one window, but a want
++ * that drops to 0 and rises again starts a new window with no attach; the clock bounds the streak
++ * of windows, and the cut makes the next charge meet the clock's end, not a window later.
++ *
++ * Locks: none held on entry.  The predicate takes the brink leaf spinlock and the capacity cause's
++ * RCU and leaf lock, as every evaluation does.  No new lock, no L-rule (L1-L7 unchanged).
++ *
++ * The return-to-user wait also serves the Q mark
++ * (__cpte_q_alloc_mark), which sets the same flag at an allocation while reclaim sees the tier
++ * under the pace mark with a grow coming, CATCHUP as well as GROWING.  One predicate for both
++ * marks, in place of the cpte_grow_holds_kill() test and the cut above, from one evaluation of the
++ * disk state (a peek: no brink is marked, so a wait in CATCHUP starts no window) and one read of
++ * the force clock:
++ *
++ *   wait  <=>  seq == cpte_attach_seq && cpte_grow_base() && st in {CATCHUP, GROWING}
++ *              && now < clock_end
++ *   clock_end = cpte_force_clock(now)   (it starts the clock when none runs for this attach count)
++ *   end = st == GROWING ? min(now + the window's rest, clock_end) : clock_end
++ *
++ * In CATCHUP no window runs (no party has reached the brink), so the clock alone bounds the
++ * return-to-user wait; Q never marks the brink.  The return-to-user wait ends at an attach (the
++ * attach count), when the grow is no longer coming or the provisioner goes, when the clock it
++ * waited under is cleared ("room": the tier was seen with P free, or a registration found the clock
++ * stale), at @end ("budget" when that is the clock's end, "timeout" when it is the window's), and
++ * on any signal.  Q takes no per-task deadline: every wait of every task ends by the one clock's
++ * end, and once that is spent the mark stops (cpte_q_on) and the return-to-user wait skips.
++ *
++ * Locks: the return-to-user wait takes the brink leaf spinlock (the disk state and the clock) and
++ * the capacity read's RCU and leaf lock, as before, and sleeps with none held; the clear's wake is
++ * made after the brink lock is dropped.  No new lock and no L-rule: L1-L7 are the
++ * ctab entry's rules, and nothing here is an entry.
++ *
++ * "st in {CATCHUP, GROWING}" above is cpte_q_uwaits(),
++ * the hint's predicate: CATCHUP waits only under Pq (1024 segments), so a tier one attach lifted
++ * off the floor (3073 free, CATCHUP under P) makes nobody wait.  This is the memcg force's wait
++ * too (one wait for both marks): cpte_memcg_force() forces only in GROWING, which cpte_q_uwaits()
++ * keeps whole.
++ */
++void __cpte_user_return_wait(void)
++{
++	struct task_struct *p = current;
++	int seq = (int)p->cpte_uwait_seq;
++	unsigned long now = 0, end = 0, clock_end, start0 = 0, pflags, t0;
++	enum cpte_ds st = CPTE_DS_NONE;
++	struct cpte_ds_in in;
++	bool uwait = false, cut = true;
++
++	p->cpte_uwait = false;
++	if (atomic_read(&cpte_attach_seq) == seq) {
++		st = cpte_disk_state(p->cpte_uwait_nid, &in);
++		uwait = cpte_q_uwaits(&in, st);
++	}
++	if (uwait) {
++		now = in.now;
++		clock_end = cpte_force_clock(now, &start0);
++		uwait = time_before(now, clock_end);
++	}
++	if (!uwait) {
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_USER_WAIT_SKIP]);
++		return;
++	}
++	end = clock_end;
++	/* In GROWING, also the window's rest (GROWING has left > 0). */
++	if (st == CPTE_DS_GROWING && time_before(now + in.left, clock_end)) {
++		end = now + in.left;
++		cut = false;
++	}
++	atomic_long_inc(&cpte_grow_stat[CPTE_GROW_USER_WAIT]);
++	t0 = jiffies;
++	psi_memstall_enter(&pflags);
++	cpte_uwait_sleep(seq, end, start0);
++	psi_memstall_leave(&pflags);
++	t0 = jiffies_to_msecs(jiffies - t0);
++	if (atomic_read(&cpte_attach_seq) != seq) {
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_USER_WAIT_ATTACHED]);
++	} else if (signal_pending(p)) {
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_USER_WAIT_SIGNAL]);
++	} else if (!cpte_size_grow_coming() || !atomic_read(&cpte_prov_alive)) {
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_USER_WAIT_GONE]);
++	} else if (READ_ONCE(cpte_force_start) != start0) {	/* the clock was cleared */
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_USER_WAIT_ROOM]);
++	} else if (cut) {	/* the force clock's end ended it, not the window */
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_USER_WAIT_BUDGET]);
++	} else {
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_USER_WAIT_TIMEOUT]);
++	}
++}
++
++/*
++ * The memcg site's answer at the limit, once the charge's
++ * reclaim found nothing.  The charge does not wait in kernel mode (the global site has
++ * the grow hold, cpte_oom_grow_hold).  The gate is
++ *
++ *   force_hp = oom_can_kill && !nostore && !task_is_dying() && cpte_grow_holds_kill(nid, true)
++ *
++ * try_charge_memcg tests oom_can_kill (an order mem_cgroup_oom() kills for, and no v1
++ * oom_kill_disable) and task_is_dying(); this tests @memcg's swap room (cpte_grow_nostore: with 0
++ * no grow can serve the memcg) and the predicate.  The predicate marks the brink: the forced charge
++ * is a party at the brink, as the waiter it replaces was, so T_grow runs from the first force.
++ *
++ * True: the caller forces the charge (memsw too).  A user task, an outsider charging this memcg
++ * included, then waits on its return to user (__cpte_user_return_wait).  Until then its charges
++ * go over memory.max, each one only after the charge's full reclaim (no fast force), which bounds
++ * the overshoot to what one return's worth of charges takes.  A kernel thread, a user worker
++ * (PF_USER_WORKER: io-wq, vhost; they never return to user) and the provisioner (its charges are
++ * the grow's own) are forced with no wait.  NOFS and NOIO charges are forced too: they could not
++ * wait in the charge, and now nothing waits there.
++ *
++ * False: the caller goes on to its own kill (mem_cgroup_oom), and *@expired says the state read
++ * EXPIRED (the window spent) or the force clock ran out (below), so the kill is classed expired
++ * (oom_control.cpte_budget_out; cpte_grow_count_kill reads it as a window with no time left).
++ * Outside the window (AT_LIMIT, EXPIRED, NONE) the memcg OOM kills as it does without cpte.
++ *
++ * The window alone does not bound the
++ * force.  Its key is the attach count and the grow's start, and a want that drops to 0 with no
++ * attach (the sizing tick's "no grow", an explicit want write) and rises again starts a new grow:
++ * GROWING again, a new brink, a new T_grow.  Repeated, the memcg is forced window after window
++ * and never OOM-killed, and memory.max is void.  A bound per task would restart with each new
++ * task (a loop that starts a writer per file) and after each pause (a daemon that writes every
++ * 45 s).  Only an attach brings room, so the bound is one clock keyed to the attach count, for
++ * every task and every memcg:
++ *
++ *   force_hp = oom_can_kill && !nostore && !task_is_dying() && cpte_grow_holds_kill(nid, true)
++ *              && now < force_start + T_grow + 10 s
++ *   force_start = the jiffies of the first force since cpte_attach_seq last moved
++ *
++ * The first force after an attach starts the clock (cpte_force_clock); once T_grow + 10 s
++ * (cpte_grow_budget_len) have passed, every force is refused (grow_force_budget_out) and its
++ * kill is classed expired, until an attach moves the count and the next force starts a new clock.
++ * A want that drops and rises moves cpte_grow_start, not the attach count: the clock runs on.  A
++ * charge that fits under the limit does not restart it either: only an attach is new room.  The
++ * return-to-user wait never sleeps past the clock's end (__cpte_user_return_wait).  Kernel threads,
++ * user workers and the provisioner read the same clock (they do not wait at return to user).
++ *
++ * Besides an attach, the tier seen with room restarts the clock: a disk state
++ * that reads ROOM with at least P free clears force_start (cpte_force_clock_room), read by the
++ * sizing tick once a second and by this function's refusal below; and so does a provisioner's
++ * registration (cpte_prov_hold).  The next force starts a new clock.
++ *
++ * Process context, no lock held (try_charge_memcg holds none of L1-L7's locks); the predicate
++ * and the clock take only the brink leaf spinlock.  The return-to-user wait fields are current's
++ * own, written only by current.
++ */
++bool cpte_memcg_force(struct mem_cgroup *memcg, bool *expired)
++{
++	struct task_struct *p = current;
++	int seq = atomic_read(&cpte_attach_seq);
++	int nid = numa_node_id();
++	struct cpte_ds_in in;
++	unsigned long now;
++	enum cpte_ds st;
++	bool force;
++
++	*expired = false;
++	if (cpte_grow_nostore(memcg))
++		return false;
++	force = cpte_grow_holds_kill_in(nid, true, &in, &st);
++	if (!force) {
++		*expired = st == CPTE_DS_EXPIRED;
++		/* A charge that sees the tier with room restarts the force clock too. */
++		cpte_force_clock_room(&in, st);
++		return false;
++	}
++	/* The force clock, one for every task and memcg (restarts: an attach, or room). */
++	now = jiffies;
++	if (!time_before(now, cpte_force_clock(now, NULL))) {
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_FORCE_BUDGET_OUT]);
++		*expired = true;
++		return false;
++	}
++	atomic_long_inc(&cpte_grow_stat[CPTE_GROW_FORCE]);
++	if (p->flags & PF_KTHREAD) {
++		atomic_long_inc(&cpte_grow_stat[CPTE_GROW_FORCE_KTHREAD]);
++		return true;
++	}
++	if ((p->flags & PF_USER_WORKER) || cpte_grow_is_prov())
++		return true;
++	p->cpte_uwait_seq = (unsigned int)seq;
++	p->cpte_uwait_nid = nid;
++	p->cpte_uwait = true;
++	set_notify_resume(p);
++	return true;
++}
++
+ /*
+  * One class per OOM kill, counted at the victim's kill (oom_kill_process,
+  * after the already-dying exit, so both the global and the memcg kill count once).  No lock of
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index e31097318..c43bb6950 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -2888,6 +2888,46 @@ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 	if (passed_oom && task_is_dying())
+ 		goto nomem;
+ 
++	/*
++	 * The memcg force: while the cpte disk tier grows (disk state GROWING,
++	 * the grow's window open), the charge is forced over the limit, and the task waits for the
++	 * attach on its return to user, where it holds no lock (cpte_memcg_force,
++	 * cpte_user_return_wait).  Nothing waits here in kernel mode: the charging path may hold
++	 * what the provisioner's attach needs (a getdents' directory lock).  The reclaim
++	 * above still runs before each force (no fast force).  Outside the window (AT_LIMIT,
++	 * EXPIRED, NONE) the OOM goes on as without cpte; at EXPIRED its kill is classed expired.
++	 *
++	 * The memcg passed is mem_over_limit, the memcg the OOM
++	 * targets.  Reclaim runs on mem_over_limit's subtree, and each page it stores is charged
++	 * to its owner's swap counters, which include mem_over_limit's chain.  Only swap room 0
++	 * on mem_over_limit and its ancestors proves that no page in the subtree can be stored,
++	 * whatever a grow brings, so only that leaves the charge to the memcg OOM with no force.
++	 */
++	{
++		/*
++		 * mem_cgroup_oom() frees nothing for a costly
++		 * order, nor for a v1 memcg with oom_kill_disable.  Such a charge fails as
++		 * it does without cpte: there is nothing for a grow to hold off.
++		 */
++		bool oom_can_kill = get_order(nr_pages * PAGE_SIZE) <= PAGE_ALLOC_COSTLY_ORDER;
++
++#ifdef CONFIG_MEMCG_V1
++		/* oom_kill_disable is a v1 field: the v1 interface is the only writer. */
++		if (READ_ONCE(mem_over_limit->oom_kill_disable))
++			oom_can_kill = false;
++#endif
++		/*
++		 * No force at a memsw limit.  Spilling moves a page from
++		 * memory to swap, which lowers memory, not memsw, so no grow can bring the
++		 * memcg under this limit; and with memsw accounting the cpte swap-room test
++		 * reads no limit (cpte_grow_nostore), so it would not stop the force.
++		 */
++		grow_expired = false;
++		if (oom_can_kill && !memsw_over && !task_is_dying() &&
++		    cpte_memcg_force(mem_over_limit, &grow_expired))
++			goto force;
++	}
++
+ 	/*
+ 	 * keep retrying as long as the memcg oom killer is able to make
+ 	 * a forward progress or bypass the charge if the oom killer
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 80c5b4fb8..5b7eabcd5 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -5631,6 +5631,8 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order,
+ 		 */
+ 		fastpath_alloc_flags |= alloc_flags_nofragment(
+ 			zonelist_zone(ac.preferred_zoneref), gfp);
++		/* cpte Q: near the disk tier's floor, mark the task for the return-to-user wait. */
++		cpte_q_alloc_mark();
+ 	}
+ 	fastpath_alloc_flags |= alloc_flags_nonblocking(gfp, order) & ALLOC_HIGHATOMIC;
+ 
+-- 
+2.98.0
+

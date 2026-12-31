@@ -1,0 +1,2082 @@
+From aff0d9cc8bc4b86cc65f2ab56ca204c197561e50 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:25 +0000
+Subject: [PATCH 19/29] mm/cpte: consolidate sparse chunks so the tier can
+ shrink
+
+The garbage collector frees segments, but a chunk gives no space back
+until it is empty, and freed objects are spread over all chunks.  Add
+the consolidator, which empties whole chunks while the system is idle
+so that the sizing tick can ask for them back, and the drain of memory
+cgroups that stay above memory.high because the disk tier refused
+their spill.
+
+The consolidator starts only when the tier has been at rest for 300
+seconds (no tier activity, shown in spill/rest), no shrink is named, no
+grow is asked or pending, no emptied chunk is waiting to be taken back,
+and the system runs on AC power.  Tier activity is the first object
+stored into a segment (a rescue's too), a spill shrinker scan that
+moved objects, a refused grow and a grow.  It picks the chunk with the
+fewest live bytes among those whose move still leaves free segments for
+the grow headroom plus 1024 segments (64 MiB), skipping a chunk that is
+fenced, detached, quarantined, has a segment still being written, whose
+last drain failed, or whose used segments are all failed ones with no
+live object (the sizing tick takes it back as empty).  It runs a GC
+drain of that chunk: every FULL segment of it is a victim, and its live
+objects move to other chunks.  When the chunk is empty the sizing tick
+is kicked and asks the chunk back.  The consolidator's bios use IO
+priority class best-effort, level 7, and its rate is capped at 4 MiB/s:
+it picks no victim sooner than 16 ms after its last write was submitted.
+Any tier activity, a grow, or battery power stops it.  A drain also ends
+when the free segments fall below the GC watermark (the normal GC takes
+over), when the live bytes of the chunk stop falling over three rescans,
+when the chunk is fenced or gone, or when no other chunk can take its
+objects.  A chunk whose drain stopped is passed over for 1800 seconds,
+except when switching the consolidator off stopped it.
+spill/consolidator reports the bytes it wrote over the last 24 hours and
+in total, and how many chunks it gave back; spill/consolidator_off turns
+it off and stops a running drain.
+
+The spill shrinker frees RAM only when a staging buffer's write
+completes, and reclaim never counts that, so a cgroup above its
+memory.high whose spill was refused for want of staging room kept its
+RAM-tier pages once reclaim gave up.  Such a cgroup is now queued per
+node, and each successful write completion on the node runs one spill
+pass for a queued cgroup, each cgroup in turn; the passes never wait
+for IO or for room.  A run that moves nothing while cgroups are still
+queued retries after 50 ms, doubling up to 1 s.  Each queued entry
+holds a css reference.  When a cgroup goes offline,
+mem_cgroup_css_offline() calls the new cpte_drain_offline(), which
+queues the drain work of each node that holds an entry of that cgroup;
+the work drops the entries of an offline cgroup before it serves any
+other.  The call is a no-op with CONFIG_CPTE=n.
+memcontrol.c gains mem_cgroup_over_high(), mem_find_max_overage()'s
+test without its delay, for the shrinker and the drain, where a
+throttled sleep is not wanted.  With CONFIG_CPTE=n it is built and has
+no caller.
+
+The consolidator is documented in Documentation/admin-guide/mm/cpte.rst
+("Disk tier": "The consolidator"), added later in this series.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ include/linux/memcontrol.h |   8 +
+ mm/cpte_file.c             |  53 +++
+ mm/cpte_file.h             |   2 +
+ mm/cpte_gc.c               | 527 +++++++++++++++++++++++++++
+ mm/cpte_internal.h         |  50 +++
+ mm/cpte_size.c             | 442 +++++++++++++++++++++++
+ mm/cpte_spill.c            | 709 +++++++++++++++++++++++++++++++++++++
+ mm/memcontrol.c            |  23 ++
+ 8 files changed, 1814 insertions(+)
+
+diff --git a/include/linux/memcontrol.h b/include/linux/memcontrol.h
+index 4cb2a291f..8d0d35c5a 100644
+--- a/include/linux/memcontrol.h
++++ b/include/linux/memcontrol.h
+@@ -911,6 +911,14 @@ static inline bool mm_match_cgroup(struct mm_struct *mm,
+ 
+ struct cgroup_subsys_state *get_mem_cgroup_css_from_folio(const struct folio *folio);
+ ino_t page_cgroup_ino(const struct page *page);
++/* @memcg or an ancestor is above its memory.high (cpte's drain). */
++bool mem_cgroup_over_high(struct mem_cgroup *memcg);
++/* @memcg's css went offline; cpte drops its drain entries. */
++#if IS_ENABLED(CONFIG_CPTE)
++void cpte_drain_offline(struct mem_cgroup *memcg);
++#else
++static inline void cpte_drain_offline(struct mem_cgroup *memcg) { }
++#endif
+ 
+ static inline bool mem_cgroup_online(struct mem_cgroup *memcg)
+ {
+diff --git a/mm/cpte_file.c b/mm/cpte_file.c
+index a9cf42121..b2b4c7e43 100644
+--- a/mm/cpte_file.c
++++ b/mm/cpte_file.c
+@@ -851,10 +851,63 @@ static ssize_t chunk_table_show(struct kobject *kobj, struct kobj_attribute *att
+ 
+ static struct kobj_attribute chunk_table_attr = __ATTR_RO(chunk_table);
+ 
++/* "rest_age_s N rest_max_s M", see cpte_rest_read. */
++static ssize_t rest_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	unsigned long age, max;
++
++	cpte_rest_read(&age, &max, NULL);
++	return sysfs_emit(buf, "rest_age_s %lu rest_max_s %lu\n", age, max);
++}
++
+ static struct kobj_attribute rest_attr = __ATTR_RO(rest);
+ 
++/*
++ * The consolidator's caps, read-only: "w_used_bytes U r_max_bytes_s R ioprio be7
++ * w_total_bytes T chunks_freed F gc_total_bytes G spill_total_bytes S": what its rolling 24 h
++ * window holds now, the drain's rate, the IO class and level of its bios (see cpte_gc.c), and
++ * since boot, never reset, the bytes of every buffer its drains submitted,
++ * whatever their end, and the chunks the shrink detached carrying the done mark of one of its
++ * drains: T / F is the cost of a chunk given back.  There is no daily cap.
++ * Since boot, never reset: G is CPTE_STAGE_BYTES times the segment writes submitted of the
++ * rewrite class (every GC buffer, the consolidator's included, and a resubmit after a write
++ * error), S the same of the first-write class (the stores, the mover, the direct stores), as
++ * debugfs spill_gc_bytes and spill_bytes split them.  G counts at the submit, T at the flush,
++ * so G >= T at rest, and G may lag T by the buffers between the two.
++ */
++static ssize_t consolidator_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	struct cpte_gc_cons_caps c;
++
++	cpte_gc_cons_caps(&c);
++	return sysfs_emit(buf,
++			  "w_used_bytes %llu r_max_bytes_s %llu ioprio be7 w_total_bytes %llu chunks_freed %lu gc_total_bytes %llu spill_total_bytes %llu\n",
++			  c.w_used, c.r_max, c.w_total, c.freed, c.gc_total, c.spill_total);
++}
++
+ static struct kobj_attribute consolidator_attr = __ATTR_RO(consolidator);
+ 
++/*
++ * spill/consolidator_off, writable: 1 turns the consolidator off (no pick, no start, and
++ * a drain it started is stopped), 0 on.  kstrtobool; anything else is -EINVAL and no change.
++ */
++static ssize_t consolidator_off_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", cpte_size_cons_off_get());
++}
++
++static ssize_t consolidator_off_store(struct kobject *kobj, struct kobj_attribute *attr,
++				      const char *buf, size_t count)
++{
++	bool off;
++	int ret = kstrtobool(buf, &off);
++
++	if (ret)
++		return ret;
++	cpte_size_cons_off_set(off);
++	return count;
++}
++
+ static struct kobj_attribute consolidator_off_attr =
+ 	__ATTR(consolidator_off, 0644, consolidator_off_show, consolidator_off_store);
+ 
+diff --git a/mm/cpte_file.h b/mm/cpte_file.h
+index a99b347b1..163178e0b 100644
+--- a/mm/cpte_file.h
++++ b/mm/cpte_file.h
+@@ -167,6 +167,8 @@ u64 cpte_size_ceiling_now(u64 attached, bool with_room);
+ u64 cpte_size_get(enum cpte_size_stat s);
+ void cpte_size_max_set(u64 bytes);
+ u64 cpte_size_max_get(void);
++void cpte_size_cons_off_set(bool off);
++bool cpte_size_cons_off_get(void);
+ void cpte_size_fs_low_request(void);
+ void cpte_size_kick(void);
+ unsigned long cpte_grow_lat_p99_s(void);
+diff --git a/mm/cpte_gc.c b/mm/cpte_gc.c
+index 15f42d632..ac86377de 100644
+--- a/mm/cpte_gc.c
++++ b/mm/cpte_gc.c
+@@ -234,6 +234,18 @@ void cpte_gc_note_quar_stale(void)
+ 	atomic_long_inc(&cpte_gc_stat[CPTE_GC_QUAR_STALE]);
+ }
+ 
++/* A store fell back to a draining chunk (stage_alloc_seg pass 2). */
++void cpte_gc_note_drain_fallback(void)
++{
++	atomic_long_inc(&cpte_gc_stat[CPTE_GC_DRAIN_FALLBACK]);
++}
++
++/* The sizing tick released a done drain's mark (cpte_drain_release). */
++void cpte_gc_note_drain_released(void)
++{
++	atomic_long_inc(&cpte_gc_stat[CPTE_GC_DRAIN_RELEASED]);
++}
++
+ /* One FREE segment discarded. */
+ void cpte_gc_note_discard(void)
+ {
+@@ -385,6 +397,10 @@ enum gc_drain_end {
+ 
+ static u32 gc_drain_id = ~0U;
+ static u32 gc_drain_seq;
++static unsigned int gc_drain_rescans;
++static unsigned long gc_drain_stamp;
++static u64 gc_drain_last_live = U64_MAX;
++static enum gc_drain_end gc_drain_last_end = GC_DRAIN_NONE;
+ /*
+  * The consolidator: whether the running drain is the sizing tick's
+  * (cpte_size.c), and the rest stamp its rest gate read (gc_drain_rest0, the start's
+@@ -395,7 +411,144 @@ static u32 gc_drain_seq;
+  * tick late at worst.
+  */
+ static bool gc_drain_auto;
++static unsigned long gc_drain_rest0;
++static u32 gc_drain_end_seq;
++/*
++ * For spill/consolidator's chunks_freed: the sequence of the last auto drain that ended
++ * done (0: none).  A detach counts its chunk as freed when the chunk still carried that drain's
++ * done mark (cpte_gc_note_cons_detach).  One is enough: no auto drain starts while a drained
++ * chunk is held (cpte_size.c size_cons), so a later auto done drain overwrites it only after
++ * the earlier chunk was detached or its mark released (then it no longer counts).  Written under
++ * cpte_gc_lock (gc_drain_end_locked), read lock-free.
++ */
++static u32 gc_cons_done_seq;
++static bool gc_cons_battery;
++/*
++ * The caps of a consolidator's drain (gc_drain_auto).
++ *   IO      its GC buffers' bios are best effort level 7 (b->cons, cpte_stage_submit).
++ *   R_max   CPTE_CONS_RMAX bytes a second, as a gate per buffer: the drain's work run picks no
++ *           victim before CPTE_STAGE_BYTES / R_max (16 ms) have passed since its last buffer's
++ *           submit (gc_cons_next, gc_work_run).
++ *   W_used  the bytes of the auto drains' buffers over the last CPTE_CONS_BUCKETS buckets of
++ *           CPTE_CONS_BUCKET_MS (a rolling 24 h), a readout only: no daily budget gates a drain.
++ *           A bucket is {epoch, bytes} of jiffies64
++ *           time, CPTE_STAGE_BYTES per buffer submitted, and the window is the buckets of the
++ *           last CPTE_CONS_BUCKETS epochs.
++ * All of it is under cpte_gc_lock, a leaf spinlock: nothing sleeps under it, and fc->lock never
++ * nests with it.  No L-rule changes: the moves are the GC's, the caps only pace the drain.
++ * gc_cons_gap_min_ms is the least gap, in ms, between two buffers of the last auto drain (-1:
++ * none), the readout of the R_max gate.
++ */
++#define CPTE_CONS_RMAX		4194304ULL	/* bytes a second */
++#define CPTE_CONS_BUCKETS	24
++#define CPTE_CONS_BUCKET_MS	3600000U
++
++struct gc_cons_bucket {
++	u64 epoch;
++	u64 bytes;
++};
++
++static struct gc_cons_bucket gc_cons_w[CPTE_CONS_BUCKETS];
+ static unsigned long gc_cons_next;	/* jiffies: the auto drain's next buffer, not before */
++static unsigned long gc_cons_last;	/* jiffies of its last buffer, if gc_cons_last_set */
++static bool gc_cons_last_set;
++static long gc_cons_gap_min_ms = -1;
++
++static u64 gc_cons_rmax(void)
++{
++	return CPTE_CONS_RMAX;
++}
++
++/* The epoch of now, in buckets. */
++static u64 gc_cons_epoch_locked(void)
++{
++	u32 ms = CPTE_CONS_BUCKET_MS;
++
++	lockdep_assert_held(&cpte_gc_lock);
++	return jiffies64_to_msecs(get_jiffies_64()) / ms;
++}
++
++/* The bytes of the window that ends at epoch @e.  An older bucket is not counted. */
++static u64 gc_cons_w_used_locked(u64 e)
++{
++	u64 sum = 0;
++	int i;
++
++	lockdep_assert_held(&cpte_gc_lock);
++	for (i = 0; i < CPTE_CONS_BUCKETS; i++)
++		if (e - gc_cons_w[i].epoch < CPTE_CONS_BUCKETS)
++			sum += gc_cons_w[i].bytes;
++	return sum;
++}
++
++/*
++ * An auto drain's buffer is submitted: the window takes CPTE_STAGE_BYTES in the bucket of now (a
++ * bucket of an older epoch is reset), the gap to the drain's last buffer is taken, and the next
++ * buffer waits for R_max.
++ */
++static void gc_cons_submit_locked(void)
++{
++	struct gc_cons_bucket *bk;
++	unsigned long now = jiffies;
++	u64 e = gc_cons_epoch_locked();
++	u64 ms = DIV64_U64_ROUND_UP((u64)CPTE_STAGE_BYTES * MSEC_PER_SEC, gc_cons_rmax());
++
++	lockdep_assert_held(&cpte_gc_lock);
++	bk = &gc_cons_w[e % CPTE_CONS_BUCKETS];
++	if (bk->epoch != e) {
++		bk->epoch = e;
++		bk->bytes = 0;
++	}
++	bk->bytes += CPTE_STAGE_BYTES;
++	if (gc_cons_last_set) {
++		long gap = jiffies_to_msecs(now - gc_cons_last);
++
++		if (gc_cons_gap_min_ms < 0 || gap < gc_cons_gap_min_ms)
++			gc_cons_gap_min_ms = gap;
++	}
++	gc_cons_last = now;
++	gc_cons_last_set = true;
++	gc_cons_next = now + msecs_to_jiffies(min_t(u64, ms, UINT_MAX));
++}
++
++/* The caps and their readings, for sysfs spill/consolidator. */
++void cpte_gc_cons_caps(struct cpte_gc_cons_caps *c)
++{
++	spin_lock(&cpte_gc_lock);
++	c->w_used = gc_cons_w_used_locked(gc_cons_epoch_locked());
++	c->r_max = gc_cons_rmax();
++	c->gap_min_ms = gc_cons_gap_min_ms;
++	spin_unlock(&cpte_gc_lock);
++	/* Since boot, never reset; each counter is one atomic read. */
++	c->w_total = (u64)atomic_long_read(&cpte_gc_stat[CPTE_GC_CONS_BUFS]) * CPTE_STAGE_BYTES;
++	c->freed = atomic_long_read(&cpte_gc_stat[CPTE_GC_CONS_FREED]);
++	/* The segment writes of each class since boot, one atomic read each. */
++	c->gc_total = (u64)atomic_long_read(&cpte_gc_stat[CPTE_GC_GC_SEGS]) * CPTE_STAGE_BYTES;
++	c->spill_total = (u64)atomic_long_read(&cpte_gc_stat[CPTE_GC_SPILL_SEGS]) *
++			 CPTE_STAGE_BYTES;
++}
++
++/*
++ * A detach (cpte_spill_detach, success) of a chunk whose done mark, at the detach's
++ * decision under fc->lock, was drain @seq's (0: no done mark).  It is a chunk the consolidator
++ * freed when @seq is the last auto drain that ended done.
++ * a done drain whose chunk the shrink did not take (its mark released after
++ * CPTE_SIZE_DRAINED_HOLD_SECS) is never counted.  Called with no lock held; takes none.
++ */
++void cpte_gc_note_cons_detach(u32 seq)
++{
++	if (seq && seq == READ_ONCE(gc_cons_done_seq))
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_CONS_FREED]);
++}
++
++/*
++ * One bio built at best effort level 7 (cpte_file_write_seg): a low priority
++ * of the best effort class, not the idle class (IOPRIO_CLASS_IDLE): hence "lowprio".
++ */
++void cpte_gc_note_cons_lowprio_bio(void)
++{
++	atomic_long_inc(&cpte_gc_stat[CPTE_GC_CONS_LOWPRIO_BIOS]);
++}
+ struct gc_mark {
+ 	u32 fchunk;
+ 	u32 seg;
+@@ -456,6 +609,17 @@ static void gc_cap_resume_fn(struct work_struct *w)
+ }
+ 
+ static DECLARE_DELAYED_WORK(gc_cap_resume_work, gc_cap_resume_fn);
++/*
++ * A drain run that found no victim, or whose batch was empty (every claim refused:
++ * a PIN), runs again after this.  A run that sees no fall of L_t counts as a rescan
++ * towards the stuck abort only when this much time has passed since the drain's start, the last
++ * fall or the last counted rescan (gc_drain_stamp).  Kicks run the work at any rate (every free,
++ * every new segment), and three of them within milliseconds must not end a drain
++ * whose chunk is only waiting on a write: STUCK comes GC_DRAIN_RESCANS_MAX periods after the
++ * last progress at the earliest.  The delay bounds the spin as well.
++ */
++#define CPTE_GC_DRAIN_RESCAN_MS	1000
++static DECLARE_DELAYED_WORK(gc_drain_rescan_work, gc_cap_resume_fn);
+ /* An auto drain's run that the R_max gate deferred runs again at gc_cons_next. */
+ static DECLARE_DELAYED_WORK(gc_cons_rate_work, gc_cap_resume_fn);
+ 
+@@ -934,6 +1098,237 @@ static bool gc_set_fits(unsigned int n, u32 sum)
+ 	return n >= 2 && sum <= (u64)(n - 1) * CPTE_STAGE_BYTES;
+ }
+ 
++/*
++ * A drain that saw L_t not fall in this many counted rescans in a row (each
++ * CPTE_GC_DRAIN_RESCAN_MS apart at least) is stuck (a quarantined or held segment, or an object a
++ * reader keeps pinned): it gives up and leaves t as it is.
++ */
++#define GC_DRAIN_RESCANS_MAX	3
++
++static void gc_drain_requeue(void)
++{
++	cpte_spill_queue_delayed(&gc_drain_rescan_work, msecs_to_jiffies(CPTE_GC_DRAIN_RESCAN_MS));
++}
++
++/* Whether the drain (t, seq) is the one that runs.  Under cpte_gc_lock. */
++static bool gc_drain_is(u32 t, u32 seq)
++{
++	lockdep_assert_held(&cpte_gc_lock);
++	return gc_running && gc_drain_id == t && gc_drain_seq == seq;
++}
++
++/*
++ * The end's locked part, for gc_drain_end and for a cancel with no work run in progress: the
++ * drain stops being the pass, and its end is counted.  The victims an empty batch left
++ * in gc_cur (each claim refused) are this drain's marks; the next pass would take them as its
++ * own.  Cleared at every end, the cancel's included: every end runs in the drain's work
++ * run, between batches, or with no run in progress (a cancel; with a run in progress the cancel
++ * is ended by that run's exit), so no batch is built from gc_cur then.
++ */
++static void gc_drain_end_locked(enum gc_drain_end r)
++{
++	lockdep_assert_held(&cpte_gc_lock);
++	gc_ncur = 0;
++	gc_drain_id = ~0U;
++	gc_running = false;
++	gc_drain_last_end = r;
++	/* The drain that ends is gc_drain_seq's (the running one, or the cancel's). */
++	gc_drain_end_seq = gc_drain_seq;
++	/* An auto drain's done end, for chunks_freed (cpte_gc_note_cons_detach). */
++	if (r == GC_DRAIN_DONE && gc_drain_auto) {
++		WRITE_ONCE(gc_cons_done_seq, gc_drain_seq);
++	}
++	gc_drain_auto = false;
++	gc_drain_rest0 = 0;
++	atomic_long_inc(&cpte_gc_stat[CPTE_GC_DRAIN_DONE + r]);
++}
++
++/*
++ * Ends the drain (t, seq) with @r, once.  An abort clears t's mark first (fc->lock, not nested
++ * with cpte_gc_lock), so t is a store's chunk again; done keeps it (the shrink decides), and
++ * gone has none to clear.  Objects already moved stay moved: each move was committed
++ * (L3: MOVE kept the entry; L7: the victim was freed only at live 0).  A drain that ended
++ * meanwhile (a cancel with no run in progress) is not ended again.  The unmark clears
++ * only this drain's mark (seq), so a stale end never clears a new drain's.  A done end
++ * stamps t's mark (cpte_drain_note_done, under fc->lock, after cpte_gc_lock is dropped) and kicks
++ * the sizing tick, which names t for the shrink once it is empty.
++ */
++static void gc_drain_end(u32 t, u32 seq, enum gc_drain_end r)
++{
++	bool ours, ended;
++
++	/* The counters of the ends are enum gc_drain_end's, in its order. */
++	BUILD_BUG_ON(CPTE_GC_DRAIN_ABORT_PRESSURE - CPTE_GC_DRAIN_DONE != GC_DRAIN_PRESSURE);
++	spin_lock(&cpte_gc_lock);
++	ours = gc_drain_is(t, seq);
++	spin_unlock(&cpte_gc_lock);
++	if (!ours)
++		return;
++	if (r != GC_DRAIN_DONE && r != GC_DRAIN_GONE) {
++		cpte_drain_unmark(t, seq);
++	}
++	spin_lock(&cpte_gc_lock);
++	ended = gc_drain_is(t, seq);
++	if (ended)
++		gc_drain_end_locked(r);
++	spin_unlock(&cpte_gc_lock);
++	if (ended && r == GC_DRAIN_DONE) {
++		cpte_drain_note_done(t, seq);
++		/* cpte_size.c is the file tier's: without it no chunk is drained. */
++		if (IS_ENABLED(CONFIG_CPTE_FILE))
++			cpte_size_kick();
++	}
++}
++
++/*
++ * A drain the consolidator started runs only
++ * while the system rests on AC.  It is aborted at the first activity of the tier since the rest
++ * it was started on, a grow the provisioner has not met yet, or the tick's battery reading.
++ * The abort is an end like the
++ * others: t's mark is cleared, and what was moved stays moved (L3, L7).
++ *
++ * The activity is a rest stamp other than gc_drain_rest0, the one the
++ * tick's rest gate read.  A jiffies value taken at the start would miss a stamp written between
++ * the gate's read and the start.  "!=" is exact: the gate passed at least cons_rest_secs after
++ * rest0, so a stamp written since is a jiffies value after rest0 (cpte_rest_note writes only a
++ * value after the one it read; two racing writers both write values after the stamp they read),
++ * and no jiffies wrap is reached within a drain.  A late writer of an older event can only end
++ * the drain early, the safe side.
++ */
++static bool gc_drain_pressure(u32 t, u32 seq)
++{
++	unsigned long rest0, since;
++	bool autod, rested;
++
++	spin_lock(&cpte_gc_lock);
++	autod = gc_drain_is(t, seq) && gc_drain_auto;
++	rest0 = gc_drain_rest0;
++	spin_unlock(&cpte_gc_lock);
++	if (!autod)
++		return false;
++	since = cpte_rest_since();
++	rested = since == rest0;
++	/*
++	 * The tick's stop reading: battery or the consolidator off.
++	 */
++	return !rested ||
++	       cpte_file_grow_pending() ||
++	       READ_ONCE(gc_cons_battery);
++}
++
++/*
++ * One work run of the drain (t, seq), in this order: the chunk gone or
++ * its mark gone (end), fenced (abort), the free segments below the watermark (abort, and the
++ * normal GC is kicked: a drain never keeps it out), pressure on a consolidator's drain
++ * (abort), no used segment left (done), L_t not falling
++ * for GC_DRAIN_RESCANS_MAX counted rescans (stuck).  Then the victims: every FULL segment of t,
++ * lowest live first, CPTE_GC_VICTIMS_RUN at most, with no set rule and no NOGAIN end (the gain is
++ * t itself, not the segments).  Returns the victims picked into gc_cur, or 0 when this run is over.
++ */
++static unsigned int gc_drain_pick(u32 t, u32 seq)
++{
++	bool setrule = false, ours, counted = false;
++	bool runcount = false;
++	unsigned int picked = 0, n = 0, rescans = 0;
++	u32 used, sum = 0, thresh;
++	u64 live;
++	int ret;
++
++	ret = cpte_drain_sample(t, &used, &live);
++	if (ret) {
++		gc_drain_end(t, seq, ret == -ENOENT ? GC_DRAIN_GONE : GC_DRAIN_FENCED);
++		return 0;
++	}
++	if (gc_below_watermark()) {
++		gc_drain_end(t, seq, GC_DRAIN_WM);
++		cpte_gc_kick();
++		return 0;
++	}
++	if (gc_drain_pressure(t, seq)) {
++		gc_drain_end(t, seq, GC_DRAIN_PRESSURE);
++		return 0;
++	}
++	if (!used) {
++		gc_drain_end(t, seq, GC_DRAIN_DONE);
++		return 0;
++	}
++	/*
++	 * Progress restarts the count and the period; a run inside the period since the
++	 * last progress or counted rescan (a kick's) changes neither.
++	 */
++	spin_lock(&cpte_gc_lock);
++	ours = gc_drain_is(t, seq);
++	if (ours) {
++		if (live < gc_drain_last_live) {
++			gc_drain_rescans = 0;
++			gc_drain_stamp = jiffies;
++		} else if (runcount ||
++			   time_after_eq(jiffies, gc_drain_stamp +
++					 msecs_to_jiffies(CPTE_GC_DRAIN_RESCAN_MS))) {
++			gc_drain_rescans++;
++			gc_drain_stamp = jiffies;
++			counted = true;
++		}
++		gc_drain_last_live = live;
++		rescans = gc_drain_rescans;
++	}
++	spin_unlock(&cpte_gc_lock);
++	if (!ours)
++		return 0;
++	if (counted)
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_DRAIN_RESCANS]);
++	if (rescans >= GC_DRAIN_RESCANS_MAX) {
++		gc_drain_end(t, seq, GC_DRAIN_STUCK);
++		return 0;
++	}
++	/*
++	 * No batch is open or in flight here (the work runs only then).  The victims an empty batch
++	 * left in gc_cur (each claim refused) are marks only: drop them, so they are picked again
++	 * and the rescan sees them.
++	 */
++	spin_lock(&cpte_gc_lock);
++	gc_ncur = 0;
++	spin_unlock(&cpte_gc_lock);
++	/*
++	 * No live threshold.  Live is counted in 16 B units rounded up per object
++	 * (seg_live_add_at) and the fill is not, so a FULL segment can count more than
++	 * CPTE_STAGE_BYTES; a threshold there leaves it in t, and the drain ends stuck.  The drain
++	 * takes every FULL segment of t: cpte_spill_victim's own tests keep non-FULL, quarantined
++	 * (gc_bad) and held (resub_held) segments out.
++	 */
++	thresh = setrule ? CPTE_GC_VICTIM_BYTES : U32_MAX;
++	while (picked < CPTE_GC_VICTIMS_RUN) {
++		u32 fchunk, seg, vlive;
++
++		if (!cpte_spill_victim(&fchunk, &seg, &vlive, thresh, gc_skip, t))
++			break;
++		spin_lock(&cpte_gc_lock);
++		if (WARN_ON_ONCE(gc_ncur >= CPTE_GC_VICTIMS_RUN)) {
++			spin_unlock(&cpte_gc_lock);
++			break;
++		}
++		gc_cur[gc_ncur].fchunk = fchunk;
++		gc_cur[gc_ncur].seg = seg;
++		gc_ncur++;
++		spin_unlock(&cpte_gc_lock);
++		sum += vlive;
++		picked++;
++		if (!setrule || gc_set_fits(picked, sum))
++			n = picked;
++	}
++	if (setrule && n < gc_set_min())
++		n = 0;
++	if (n < picked) {
++		spin_lock(&cpte_gc_lock);
++		gc_ncur = n;
++		spin_unlock(&cpte_gc_lock);
++	}
++	/* No victim (a held, quarantined or OPEN segment is left): look again later. */
++	if (!n)
++		gc_drain_requeue();
++	return n;
++}
++
+ /* One run of the GC work; gc_in_run is set from its entry check on (see gc_work_fn). */
+ static void gc_work_run(void)
+ {
+@@ -1226,6 +1621,138 @@ static void gc_work_fn(struct work_struct *w)
+ 		gc_drain_end(t, pend, GC_DRAIN_CANCEL);
+ }
+ 
++/*
++ * Starts the drain of chunk @t (all of a file chunk being shrunk).
++ * -EBUSY while a pass (a drain or not) runs, a batch is in flight, a work run is in progress
++ * (a run whose pass ended still owns gc_cur, gc_dest and gc_buf, and a cancelled drain's
++ * run still holds its batch) or another start is under way; -ENOENT with no chunk @t; -EINVAL
++ * when it is fenced or being detached.  The id is taken under cpte_gc_lock first, so no pass
++ * starts meanwhile (cpte_gc_kick); the mark is set under fc->lock after it is
++ * dropped (the two locks never nest); then the drain runs as the pass.  The callers are the
++ * consolidator's triggers.  The run term alone refuses a start in
++ * the exhausted tail of a normal pass (gc_running false at its novictim end, then the batch held
++ * in gc_submit_batch before gc_inflight is set).  @autostart is the
++ * sizing tick's consolidator (the pressure test applies to its drain only).
++ * On success *@seqp (if set) is the drain's sequence, for cpte_gc_drain_ended.  The tick
++ * starts only on AC, so its start clears the battery reading an older drain left.
++ * @rest0 is the rest stamp the tick's rest gate read (cpte_rest_read), the rest the pressure test
++ * compares (gc_drain_pressure).
++ */
++int cpte_gc_drain_start(u32 t, bool autostart, u32 *seqp, unsigned long rest0)
++{
++	u32 seq;
++	int ret;
++
++	if (!READ_ONCE(gc_ready))
++		return -ENODEV;
++	spin_lock(&cpte_gc_lock);
++	if (gc_running || gc_inflight || gc_drain_id != ~0U || gc_in_run) {
++		spin_unlock(&cpte_gc_lock);
++		return -EBUSY;
++	}
++	gc_drain_id = t;
++	/* The sequence is the chunk's mark, and a mark is never 0 (not draining). */
++	if (!++gc_drain_seq)
++		gc_drain_seq = 1;
++	seq = gc_drain_seq;
++	spin_unlock(&cpte_gc_lock);
++	ret = cpte_drain_mark(t, seq);
++	spin_lock(&cpte_gc_lock);
++	if (ret) {
++		gc_drain_id = ~0U;
++	} else {
++		gc_drain_rescans = 0;
++		gc_drain_stamp = jiffies;
++		gc_drain_last_live = U64_MAX;
++		gc_pass_stale = 0;	/* A new pass has its own stale budget */
++		gc_drain_auto = autostart;
++		gc_drain_rest0 = rest0;
++		if (autostart) {
++			WRITE_ONCE(gc_cons_battery, false);
++			/* A new drain's gap, and no wait for its first buffer. */
++			gc_cons_gap_min_ms = -1;
++			gc_cons_last_set = false;
++			gc_cons_next = jiffies;
++		}
++		gc_running = true;
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_DRAIN_START]);
++		if (autostart)
++			atomic_long_inc(&cpte_gc_stat[CPTE_GC_CONS_START]);
++	}
++	spin_unlock(&cpte_gc_lock);
++	if (!ret) {
++		if (seqp)
++			*seqp = seq;
++		cpte_spill_queue_work(&cpte_gc_work);
++	}
++	return ret;
++}
++
++/*
++ * Whether the drain @seq has ended (false while it starts or runs), and in *@done
++ * whether it ended done.  Once a later drain has ended, gc_drain_end_seq is that one's, and @seq
++ * reads as ended not done: the caller (the sizing tick) treats it as a failed drain.
++ */
++bool cpte_gc_drain_ended(u32 seq, bool *done)
++{
++	bool ended;
++
++	spin_lock(&cpte_gc_lock);
++	ended = !(gc_drain_id != ~0U && gc_drain_seq == seq);
++	*done = ended && gc_drain_end_seq == seq && gc_drain_last_end == GC_DRAIN_DONE;
++	spin_unlock(&cpte_gc_lock);
++	return ended;
++}
++
++/* The sizing tick's battery reading while a drain runs (true: on battery). */
++void cpte_gc_cons_power(bool battery)
++{
++	WRITE_ONCE(gc_cons_battery, battery);
++}
++
++/* A tick that deferred the consolidator on battery. */
++void cpte_gc_note_cons_battery(void)
++{
++	atomic_long_inc(&cpte_gc_stat[CPTE_GC_CONS_BATTERY]);
++}
++
++/*
++ * The cancel.  Every chunk's mark is cleared first (a done drain's too), so no store
++ * skips a chunk for it from here on, and a running drain ends with GC_DRAIN_CANCEL.  -EBUSY while
++ * a start is under way.  With no work run in progress the drain ends here, at once.  With
++ * one, that run owns gc_cur and gc_buf and may hold a batch for the drain, so the end is left to
++ * the run's exit (gc_drain_cancel_seq, gc_work_fn): until then the drain still runs, and no new
++ * start is taken (cpte_gc_drain_start refuses one while a run is in progress).  The run's batch is
++ * the normal one (committed or abandoned at its completion).
++ */
++int cpte_gc_drain_cancel(void)
++{
++	bool run;
++	u32 t, seq;
++
++	spin_lock(&cpte_gc_lock);
++	if (gc_drain_id != ~0U && !gc_running) {
++		spin_unlock(&cpte_gc_lock);
++		return -EBUSY;
++	}
++	run = gc_drain_id != ~0U;
++	t = gc_drain_id;
++	seq = gc_drain_seq;
++	spin_unlock(&cpte_gc_lock);
++	cpte_drain_unmark(~0U, 0);	/* every chunk, any drain's mark */
++	if (!run)
++		return 0;
++	spin_lock(&cpte_gc_lock);
++	if (gc_drain_is(t, seq)) {
++		if (gc_in_run)
++			gc_drain_cancel_seq = seq;
++		else
++			gc_drain_end_locked(GC_DRAIN_CANCEL);
++	}
++	spin_unlock(&cpte_gc_lock);
++	return 0;
++}
++
+ /*
+  * A segment's live dropped.  The kick is queued, once, from the
+  * free path (which may hold an entry LOCK or the PTL): the work runs the trigger in process context.
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+index 5efdd2f84..94b54baa2 100644
+--- a/mm/cpte_internal.h
++++ b/mm/cpte_internal.h
+@@ -727,6 +727,9 @@ struct cpte_disk_totals {
+ void cpte_spill_totals(struct cpte_disk_totals *t);
+ ssize_t cpte_spill_chunk_table(char *buf);
+ void cpte_rest_note(void);
++void cpte_rest_read(unsigned long *age_s, unsigned long *max_s, unsigned long *stamp);
++unsigned long cpte_rest_since(void);
++int cpte_spill_cons_bytes(u32 id, u64 *bytes);
+ struct cpte_stage *cpte_gc_open_buf(int nid, u32 want);
+ bool cpte_gc_buf_release(struct cpte_stage *b);
+ long cpte_gc_append(struct cpte_stage *b, u32 cid, bool raw, const void *src, u32 clen);
+@@ -742,8 +745,34 @@ int cpte_file_discard(struct cpte_file *f, u32 seg, sector_t *sect, u32 *nsect,
+ bool cpte_spill_victim(u32 *fchunk, u32 *seg, u32 *live_bytes, u32 thresh_bytes,
+ 		       bool (*skip)(u32 fchunk, u32 seg), u32 only);
+ u32 cpte_spill_dest_from(u32 from);
++int cpte_drain_mark(u32 id, u32 seq);
++void cpte_drain_unmark(u32 id, u32 seq);
++void cpte_drain_note_done(u32 id, u32 seq);
+ bool cpte_drain_release(u32 id, unsigned long stamp);
++int cpte_drain_sample(u32 id, u32 *used, u64 *live);
++int cpte_gc_drain_start(u32 t, bool autostart, u32 *seqp, unsigned long rest0);
++bool cpte_gc_drain_ended(u32 seq, bool *done);
++void cpte_gc_cons_power(bool battery);
++void cpte_gc_note_cons_battery(void);
++/*
++ * The consolidator's caps, its drains' R_max and IO priority, and their writes in
++ * the rolling 24 h window (a readout; there is no daily cap).  The writes
++ * and the chunks freed since boot, never reset.  And the segment writes of the rewrite and
++ * the first-write class since boot, in bytes.
++ */
++struct cpte_gc_cons_caps {
++	u64 w_used;		/* bytes in the window */
++	u64 r_max;		/* bytes a second */
++	long gap_min_ms;	/* the least gap between two buffers of the last drain; -1: none */
++	u64 w_total;		/* bytes since boot */
++	unsigned long freed;	/* chunks since boot */
++	u64 gc_total;		/* bytes of the rewrite class's segment writes since boot */
++	u64 spill_total;	/* bytes of the first-write class's segment writes since boot */
++};
++
++void cpte_gc_cons_caps(struct cpte_gc_cons_caps *c);
+ void cpte_gc_note_cons_lowprio_bio(void);
++int cpte_gc_drain_cancel(void);
+ void cpte_gc_note_discard(void);
+ void cpte_gc_note_quarantine(void);
+ void cpte_gc_note_quar_stale(void);
+@@ -1031,6 +1060,11 @@ int cpte_spill_init(void);
+ int cpte_spill_node_init(int nid);
+ /* The completion's drain test, and the back-off step it feeds (KUnit cpte_spill). */
+ bool cpte_stage_drained(const struct cpte_stage *b);
++#ifdef CONFIG_MEMCG
++void cpte_drain_kick(struct cpte_stage_node *n, bool drained);
++#else
++static inline void cpte_drain_kick(struct cpte_stage_node *n, bool drained) { }
++#endif
+ /* The write completion, run directly by KUnit cpte_stage_done_drain. */
+ void cpte_stage_done_work(struct work_struct *work);
+ 
+@@ -1180,6 +1214,22 @@ static inline bool cpte_chunk_empty(int nr_free, int bad_dead, u32 nr_segs)
+ 	return nr_free >= 0 && bad_dead >= 0 && (u32)nr_free + (u32)bad_dead == nr_segs;
+ }
+ 
++/* The segments in use (U_t without the punches): callers pass counts >= 0. */
++static inline u32 cpte_chunk_used(int nr_free, int bad_dead, u32 nr_segs)
++{
++	return nr_segs - (u32)nr_free - (u32)bad_dead;
++}
++
++/*
++ * The consolidator's candidate (cpte_size.c cons_pick): a segment in use, no BAD segment with
++ * live and no skip.  An empty chunk is the shrink's, not a drain's: its drain would move nothing.
++ */
++static inline bool cpte_cons_cand(int nr_free, int bad_dead, u32 nr_segs, int bad_live, bool skip)
++{
++	return nr_free >= 0 && bad_dead >= 0 && (u32)nr_free + (u32)bad_dead < nr_segs &&
++	       !bad_live && !skip;
++}
++
+ /*
+  * The fill rate between two samples @dt jiffies apart: the drop of the free count, in segments a
+  * second.  A rise (a free, a GC) is no drop: it counts 0, so it cannot offset a fill.
+diff --git a/mm/cpte_size.c b/mm/cpte_size.c
+index 399b2d6f0..455151e28 100644
+--- a/mm/cpte_size.c
++++ b/mm/cpte_size.c
+@@ -491,6 +491,123 @@ static unsigned long size_rate_peak(u64 attached)
+ 	return peak;
+ }
+ 
++/*
++ * The consolidator: at a long rest on AC, the tick drains the
++ * chunk that is cheapest to empty, so the shrink can give it back.  The triggers, in the tick and
++ * on its view (no timer of its own):
++ *
++ *   C3  the system rests: no shrink named, no grow asked or pending, no drained chunk held, and
++ *       no tier activity for cons_rest_secs.  A busy system pays nothing more than these tests.
++ *   C2  the target: the candidates are the chunks with a used segment, no BAD segment with
++ *       live and no recent failure (cons_skip_until); of those C1 holds for, the one with the
++ *       fewest live bytes B_t, ties to the highest id (the shrink's order); none: no
++ *       target.  C1 filters before the order, so a chunk the
++ *       shrink could not take after its drain does not hold the pick from one it could.  A
++ *       BAD segment with no live object is no used segment (cpte_cons_cand): a chunk whose
++ *       used segments are all such is empty, the shrink's, and its drain would move nothing.  A
++ *       chunk being drained, fenced or detached, or with a quarantined or held segment, is no
++ *       candidate (cpte_spill_cons_bytes); nor, until a re-pick CPTE_CONS_BUSY_RETRY_SECS
++ *       later, one with an OPEN or IN_FLIGHT segment (a drain moves FULL segments
++ *       only).  The pick reads the candidates' tables, so it is made again only when the view
++ *       (id, nr_free, nr_segs, bad_live, bad_dead per chunk) changed, a skip or busy retry it saw
++ *       expired, a start failed other than busy, or cons_c1_retry_secs after C1 refused a
++ *       candidate or the target (B_t and H change with no word of the view): a
++ *       stable rest costs the compare of the view the tick already built.
++ *   C1  the drain pays: the free segments after it, F + U_t - D_t, keep the shrink's own room
++ *       for t (size_keeps_room: S_t and H).  D_t is the segments the moved
++ *       objects fill, B_t with CPTE_CONS_SLACK_PCT: counting adds 1.2-1.3% (compressed) or
++ *       0.2% (raw), and a sealed GC buffer can waste up to 4105 B (one raw object of
++ *       8 + PAGE_SIZE + 2 that does not fit), so 15 raw objects fill 61560 of 65536 B:
++ *       65536 / (65536 - 4105) = 1.0668.  A low D_t is no data risk: the shrink tests the room
++ *       again, and a miss keeps the chunk (the hold below).  The pick tests it on each candidate
++ *       and the step again on the target at each gated tick; F is the sum of the view's
++ *       nr_free, so the two agree while the pick stands.  The room is kept with
++ *       CPTE_CONS_MARGIN_SEGS to spare over H, so the shrink leaves room
++ *       for M more segments before the grow fires again.
++ *   C4  on AC: power_supply_is_system_supplied() 0 is battery; > 0 and no supply (-ENODEV,
++ *       -ENOSYS) are AC.  On battery the tick defers (gc_cons_battery).
++ *   C5  the drain's own brakes (IO priority, R_max) are cpte_gc.c's.  No daily
++ *       budget: the writes are counted in
++ *       spill/consolidator instead.
++ *
++ * The drain it starts is marked auto (cpte_gc_drain_start): the drain's pressure test ends it at
++ * the first activity since the rest stamp the gate read (rest0, so a stamp between the
++ * gate and the start counts too), a pending grow or battery (cpte_gc.c gc_drain_pressure).
++ * While it runs the tick only reports C4 to it.  Its end: done hands the chunk to the shrink;
++ * any other end skips the chunk for cons_skip_secs, and so does a done drain whose
++ * chunk the tick has not named within CPTE_SIZE_DRAINED_HOLD_SECS (the done hold: a D_t
++ * miss; logged and counted in done_miss).  Off (spill/consolidator_off): the tick starts
++ * and picks nothing, and reports a stop to a drain it started (as on battery); its end is not a
++ * skip when the tick's last poll of it reported off's stop (not the level at the end).  No lock
++ * is held at the calls into cpte_gc.c and
++ * cpte_spill.c: cpte_size_chunks_lock is taken only around the per-chunk state.
++ */
++#define CPTE_CONS_REST_SECS	300UL
++#define CPTE_CONS_SKIP_SECS	1800UL
++#define CPTE_CONS_SLACK_PCT	107
++/*
++ * C1's margin M over the grow threshold H, in segments: a
++ * drain starts only if F + U_t - D_t - S_t >= H + M.  Without it a drain and its shrink could
++ * leave F = H exactly, and the grow fires below H with any compressed data in RAM: a few new
++ * spilled segments grew the chunk back, and after the next rest the same chunk with a few holes
++ * was drained again, each cycle rewriting a chunk's live data for no net chunk.  With M, the
++ * next grow needs more than M new spilled segments, and since F < H + S_t whenever a grow is
++ * near, C1 needs U_t - D_t > M holes: the drain writes at most S_t - M segments, about 3 per new
++ * one.  Example (S_t 4095, H 8190, F 12287, U_t 1640, D_t 1637): 8195 >= 8190 started a drain
++ * of 1637 segments that 6 new ones undid; 8195 < 8190 + 1024 now refuses it.  The cost: at most
++ * M segments (64 MiB) of free room kept beyond H.  The idle shrink of an empty chunk writes
++ * nothing and keeps the plain predicate.
++ */
++#define CPTE_CONS_MARGIN_SEGS	(CPTE_SEG_NR / 4)
++/* The re-pick after a candidate was passed over for a segment not sealed yet. */
++#define CPTE_CONS_BUSY_RETRY_SECS	10UL
++/* The re-pick after C1 refused a candidate or the target. */
++#define CPTE_CONS_C1_RETRY_SECS		60UL
++
++static bool cons_off;
++static unsigned long cons_rest_secs = CPTE_CONS_REST_SECS;
++static unsigned long cons_skip_secs = CPTE_CONS_SKIP_SECS;
++static unsigned long cons_c1_retry_secs = CPTE_CONS_C1_RETRY_SECS;
++
++/* A chunk's entry of the view a pick was made from. */
++struct size_cons_ent {
++	u32 id;
++	int nr_free;
++	u32 nr_segs;
++	int bad_live;
++	int bad_dead;		/* the view's, cpte_fchunk_bad_dead() */
++	bool skip;
++};
++
++/*
++ * The consolidator's state.  Only the tick reads and writes it (size_cons() and what it calls,
++ * from __cpte_size_tick()), so it takes no lock.
++ */
++struct size_cons {
++	u32 seq;			/* the drain it started, 0: none */
++	u32 t;				/* that drain's chunk */
++	u32 done_id;			/* the done hold: a done drain's chunk, until named */
++	unsigned long done_at;		/* jiffies | 1 of that end; 0: none */
++	struct size_cons_ent *ents;	/* the view of the last pick */
++	int nents;
++	bool valid;			/* ents holds the view of the pick below */
++	bool repick;			/* a start, a failed start or a skip since it */
++	bool off_stop;			/* the last poll of the drain reported off's stop */
++	/* The last pick and its C1, and the counters. */
++	unsigned long next_expiry;	/* the earliest skip end, busy or C1 retry; 0: none */
++	int target;			/* the pick, -1: none */
++	u32 used;			/* its U_t */
++	u32 segs;			/* its S_t */
++	u64 bytes;			/* its B_t */
++	u64 d;				/* its D_t */
++	bool c1;			/* C1 at the last test */
++	u32 c1_out;			/* the candidates C1 refused at the pick */
++	long start_rest_s;		/* the rest at the last start, -1: none */
++	unsigned long picks, gate_ticks, done_miss;
++};
++
++static struct size_cons cons = { .target = -1, .start_rest_s = -1 };
++
+ /*
+  * The inputs of this tick's room check, so that C1 is the shrink's own check (size_keeps_room)
+  * with the fill rate the shrink applies.  Written by the tick before size_cons(), read by the
+@@ -501,6 +618,331 @@ static struct {
+ 	u64 cap;
+ } size_tick_room;
+ 
++static int cons_power_now(void)
++{
++	return power_supply_is_system_supplied();
++}
++
++/* C4: only 0 is battery; with no supply class or no supply the system is on AC. */
++static bool cons_on_battery(void)
++{
++	return cons_power_now() == 0;
++}
++
++/* C1's margin M in segments: CPTE_CONS_MARGIN_SEGS. */
++static u64 cons_margin(void)
++{
++	return CPTE_CONS_MARGIN_SEGS;
++}
++
++/*
++ * C1.  The room is
++ * kept with M = cons_margin() to spare.  size_keeps_room(x, s) is x >= s + H, and H does not
++ * depend on x, so this is F + U_t - D_t - S_t >= H + M.
++ */
++static bool cons_c1(u64 f, u32 u, u64 d, u32 s)
++{
++	u64 m = cons_margin();
++
++	return f + u >= d + m && size_keeps_room(f + u - d - m, s, size_tick_room.rate_peak,
++						 size_tick_room.lat_p99, size_tick_room.cap);
++}
++
++/* C1's D_t: the segments B_t live bytes fill, with the slack. */
++static u64 cons_d(u64 b)
++{
++	return DIV_ROUND_UP_ULL(b * CPTE_CONS_SLACK_PCT, 100 * CPTE_SIZE_SEG_BYTES);
++}
++
++/*
++ * When the pick is made again after C1 refused: B_t falls when objects are freed and H
++ * moves with the rate and latency, and neither changes a word of the view.
++ */
++static unsigned long cons_c1_retry_at(unsigned long now)
++{
++	return (now + READ_ONCE(cons_c1_retry_secs) * HZ) | 1;
++}
++
++/* Chunk @id is not picked for cons_skip_secs.  The pick is made again. */
++static void cons_skip(u32 id, unsigned long now)
++{
++	struct cpte_size_chunk *c;
++
++	mutex_lock(&cpte_size_chunks_lock);
++	c = xa_load(&cpte_size_chunks, id);
++	if (c)
++		c->cons_skip_until = (now + READ_ONCE(cons_skip_secs) * HZ) | 1;
++	mutex_unlock(&cpte_size_chunks_lock);
++	cons.repick = true;
++}
++
++static bool cons_view_same(const struct cpte_file_view *v, int n)
++{
++	int i;
++
++	if (!cons.valid || n != cons.nents)
++		return false;
++	for (i = 0; i < n; i++) {
++		const struct size_cons_ent *e = &cons.ents[i];
++
++		if (e->id != v[i].id || e->nr_free != v[i].nr_free ||
++		    e->nr_segs != v[i].nr_segs || e->bad_live != v[i].bad_live ||
++		    e->bad_dead != v[i].bad_dead)
++			return false;
++	}
++	return true;
++}
++
++/*
++ * Whether a candidate with C1 @c1 and B_t @b is the pick over the best so far (@have, with
++ * @best_c1 and @best_b).  It is called in id order, so "<=" takes the highest id of equal B_t.
++ */
++static bool cons_takes(bool c1, u64 b, bool have, bool best_c1, u64 best_b)
++{
++	if (!c1)
++		return false;
++	return !have || b <= best_b;
++}
++
++/*
++ * C2: the pick, from the view @v.  The skips are read under cpte_size_chunks_lock into the
++ * copy of the view; the candidates' tables are read after it is dropped.  A failed allocation
++ * leaves no pick: the next tick tries again.
++ *
++ * A candidate with an OPEN or IN_FLIGHT segment (cpte_spill_cons_bytes -EAGAIN) is
++ * passed over, and the pick is made again CPTE_CONS_BUSY_RETRY_SECS later through next_expiry,
++ * as at a skip's end: the seal of such a segment changes no word of the view.
++ *
++ * The order is the smallest B_t among the candidates C1 holds for on @free_segs, the tick's F;
++ * c1_out counts those it refuses.  Were C1 tested on the smallest B_t only, a chunk cheaper to
++ * empty that the shrink could not take after its drain would hold the pick: no chunk would be
++ * drained while the view stood, not even one C1 passed.  C1 needs D_t, so it is tested after
++ * cpte_spill_cons_bytes.
++ *
++ * A pick that C1 refused a candidate in (c1_out) is made again cons_c1_retry_secs
++ * later through next_expiry, folded in with the skips and the busy retry.
++ */
++static void cons_pick(const struct cpte_file_view *v, int n, u64 free_segs, unsigned long now)
++{
++	struct size_cons_ent *ents = NULL;
++	unsigned long expiry = 0;
++	struct cpte_size_chunk *c;
++	int i, ret, best = -1;
++	bool best_c1 = false;
++	u64 best_b = 0;
++
++	cons.picks++;
++	cons.target = -1;
++	cons.used = 0;
++	cons.segs = 0;
++	cons.bytes = 0;
++	cons.d = 0;
++	cons.c1 = false;
++	cons.c1_out = 0;
++	if (n) {
++		ents = kvmalloc_array(n, sizeof(*ents), GFP_KERNEL);
++		if (!ents) {
++			cons.valid = false;
++			return;
++		}
++	}
++	mutex_lock(&cpte_size_chunks_lock);
++	for (i = 0; i < n; i++) {
++		unsigned long until;
++
++		c = xa_load(&cpte_size_chunks, v[i].id);
++		until = c ? c->cons_skip_until : 0;
++		ents[i] = (struct size_cons_ent) {
++			.id = v[i].id, .nr_free = v[i].nr_free, .nr_segs = v[i].nr_segs,
++			.bad_live = v[i].bad_live, .bad_dead = v[i].bad_dead,
++			.skip = until && time_before(now, until),
++		};
++		if (ents[i].skip && (!expiry || time_before(until, expiry)))
++			expiry = until;
++	}
++	mutex_unlock(&cpte_size_chunks_lock);
++
++	for (i = 0; i < n; i++) {
++		const struct size_cons_ent *e = &ents[i];
++		bool c1;
++		u64 b;
++
++		/*
++		 * A chunk whose used segments are all dead BAD ones is empty: the shrink's,
++		 * and a drain of it would move nothing.
++		 */
++		if (!cpte_cons_cand(e->nr_free, e->bad_dead, e->nr_segs, e->bad_live, e->skip))
++			continue;
++		ret = cpte_spill_cons_bytes(e->id, &b);
++		if (ret == -EAGAIN) {
++			unsigned long retry = (now + CPTE_CONS_BUSY_RETRY_SECS * HZ) | 1;
++
++			if (!expiry || time_before(retry, expiry))
++				expiry = retry;
++		}
++		if (ret)
++			continue;
++		c1 = cons_c1(free_segs, cpte_chunk_used(e->nr_free, e->bad_dead, e->nr_segs),
++			     cons_d(b), e->nr_segs);
++		if (!c1)
++			cons.c1_out++;
++		if (cons_takes(c1, b, best >= 0, best_c1, best_b)) {
++			best = i;
++			best_b = b;
++			best_c1 = c1;
++		}
++	}
++	if (best >= 0) {
++		cons.target = ents[best].id;
++		cons.used = cpte_chunk_used(ents[best].nr_free, ents[best].bad_dead,
++					    ents[best].nr_segs);
++		cons.segs = ents[best].nr_segs;
++		cons.bytes = best_b;
++		cons.d = cons_d(best_b);
++	}
++	kvfree(cons.ents);
++	cons.ents = ents;
++	cons.nents = n;
++	if (cons.c1_out) {
++		unsigned long r = cons_c1_retry_at(now);
++
++		if (!expiry || time_before(r, expiry))
++			expiry = r;
++	}
++	cons.next_expiry = expiry;
++	cons.valid = true;
++	cons.repick = false;
++}
++
++/*
++ * The start.  @rest0 is the rest stamp the
++ * gate read: the drain ends at any other (cpte_gc.c gc_drain_pressure).
++ */
++static int cons_drain_start(u32 t, u32 *seq, unsigned long rest0)
++{
++	return cpte_gc_drain_start(t, true, seq, rest0);
++}
++
++/*
++ * The spill/consolidator_off switch (cpte_file.c).  A level, read at each tick; the store kicks the
++ * tick so an off is seen at once.  cons_off is a lock-free word, as gc_cons_battery.
++ */
++void cpte_size_cons_off_set(bool off)
++{
++	WRITE_ONCE(cons_off, off);
++	cpte_size_kick();
++}
++
++bool cpte_size_cons_off_get(void)
++{
++	return READ_ONCE(cons_off);
++}
++
++/* The consolidator's step, once per tick (__cpte_size_tick). */
++static void size_cons(const struct cpte_file_view *v, int n, u64 free_segs, int target,
++		      u64 grow, unsigned long now)
++{
++	unsigned long rest_s, max_s, rest0;
++	bool done, off = READ_ONCE(cons_off);
++	u32 seq;
++	int i, ret;
++
++	if (cons.seq) {
++		/* The stop of an earlier tick's poll: this tick's poll, if any, comes after. */
++		bool stopped = cons.off_stop;
++
++		if (!cpte_gc_drain_ended(cons.seq, &done)) {
++			cons.off_stop = off;
++			cpte_gc_cons_power(off || cons_on_battery());
++			return;
++		}
++		if (done) {
++			cons.done_id = cons.t;
++			cons.done_at = now;
++		} else if (!stopped) {
++			/*
++			 * An end off did not stop is a skip, as on.
++			 * Not exact: an end of a drain the stop
++			 * was reported to that is not that stop's PRESSURE end (GONE, FENCED or WM
++			 * at its next run, an in-run NODEST, or a STUCK racing the
++			 * report) is not a skip either, one extra start at most; and a PRESSURE end
++			 * on the stop is a skip when an on poll found the drain between its
++			 * pressure test and its end (cpte_gc.c gc_drain_pick), one cons_skip_secs.
++			 * Both need the end's cause from cpte_gc_drain_ended; not taken for a
++			 * manual switch.
++			 */
++			cons_skip(cons.t, now);
++		}
++		cons.off_stop = false;
++		cons.seq = 0;
++	}
++	if (off)
++		return;
++	/* The done hold: a done drain's chunk the shrink did not name (or take) in the hold. */
++	if (cons.done_at) {
++		if ((int)cons.done_id == target || !size_view(v, n, cons.done_id)) {
++			cons.done_at = 0;
++		} else if (!time_before(now, cons.done_at + CPTE_SIZE_DRAINED_HOLD_SECS * HZ)) {
++			pr_info("cpte cons: chunk %u drained done, not named for the shrink in %lu s: skipped\n",
++				cons.done_id, CPTE_SIZE_DRAINED_HOLD_SECS);
++			cons_skip(cons.done_id, now);
++			cons.done_miss++;
++			cons.done_at = 0;
++		}
++	}
++
++	/* C3. */
++	if (target >= 0 || grow || cpte_file_grow_pending())
++		return;
++	for (i = 0; i < n; i++)
++		if (v[i].drained)
++			return;
++	/* The stamp this rest is counted from is the start's rest0. */
++	cpte_rest_read(&rest_s, &max_s, &rest0);
++	if (rest_s < READ_ONCE(cons_rest_secs))
++		return;
++	cons.gate_ticks++;
++
++	/* C2, made again only on a change. */
++	if (cons.repick || !cons_view_same(v, n) ||
++	    (cons.next_expiry && !time_before(now, cons.next_expiry)))
++		cons_pick(v, n, free_segs, now);
++	if (!cons.valid || cons.target < 0)
++		return;
++
++	cons.c1 = cons_c1(free_segs, cons.used, cons.d, cons.segs);
++	if (!cons.c1) {
++		/*
++		 * H rose after the pick, which no word of the view shows: the pick is
++		 * made again.  Armed once, a later tick's time is later.
++		 */
++		unsigned long r = cons_c1_retry_at(now);
++
++		if (!cons.next_expiry || time_before(r, cons.next_expiry))
++			cons.next_expiry = r;
++		return;
++	}
++	if (cons_on_battery()) {
++		cpte_gc_note_cons_battery();
++		return;
++	}
++	ret = cons_drain_start(cons.target, &seq, rest0);
++	if (!ret) {
++		cons.seq = seq;
++		cons.t = cons.target;
++		cons.done_at = 0;
++		cons.repick = true;	/* the next pick is made after this drain */
++		cons.start_rest_s = rest_s;
++	} else if (ret != -EBUSY && ret != -ENODEV) {
++		/*
++		 * -ENODEV (the GC not ready yet) is a busy GC, as -EBUSY: the
++		 * pick stands, and the next tick tries the start again with no walk of the
++		 * candidates' tables.
++		 */
++		cons.repick = true;
++	}
++}
++
+ static void __cpte_size_tick(void)
+ {
+ 	const struct cpte_file_view *tv;
+diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
+index d3192dd6d..ae7e1ee76 100644
+--- a/mm/cpte_spill.c
++++ b/mm/cpte_spill.c
+@@ -1054,6 +1054,19 @@ static atomic_long_t cpte_drain_backoff_max_n = ATOMIC_LONG_INIT(0);
+ /* The segments a drain pass flushed, and their bytes (fill) at the flush. */
+ static atomic_long_t cpte_drain_seg_n = ATOMIC_LONG_INIT(0);
+ static atomic_long_t cpte_drain_seg_bytes_n = ATOMIC_LONG_INIT(0);
++
++/*
++ * The objects one pass may copy: about one staging buffer of compressed objects, at the
++ * ~1 KiB an object takes (measured 1113 bytes per moved object).  The scan's budget
++ * counts objects, not pages: a budget of 16 pages' worth (16 objects) sealed each segment with
++ * about 16 KiB of its 64 KiB, so one pass per completion wrote a segment three-quarters empty.
++ */
++#define CPTE_DRAIN_PASS_OBJS (CPTE_STAGE_BYTES / 1024)
++/*
++ * The drain retry back-off's cap.  A run that moved nothing doubles the retry delay from
++ * CPTE_STAGE_FLUSH_MS up to this; a run that moved something, and an arm, reset it.
++ */
++#define CPTE_DRAIN_RETRY_MAX_MS 1000
+ #endif
+ 
+ /* The fault's reads from DISK: where the object came from, and the re-reads. */
+@@ -1388,6 +1401,220 @@ static u64 cpte_fchunk_live_bytes(struct cpte_fchunk *fc)
+ 	return live;
+ }
+ 
++/*
++ * The chunk side of a drain, the GC of all of a file chunk being shrunk
++ * (cpte_gc.c gc_drain_*).  The mark is set and cleared under fc->lock, the lock seg_alloc takes it
++ * under, so a store either sees it or took its segment before it was set.  fc->lock is taken
++ * under no cpte_gc_lock: the drain state is changed under cpte_gc_lock before or after these, never
++ * around them.  The chunk is named by id and looked up under RCU each time (it may be detached and
++ * its id reused); no pointer is kept.
++ *
++ * Mark: the drain's sequence @seq (never 0) is the mark.  0, -ENOENT with no chunk @id, -EINVAL
++ * when it is fenced or being detached.
++ */
++int cpte_drain_mark(u32 id, u32 seq)
++{
++	struct cpte_fchunk *fc;
++	int ret = -ENOENT;
++
++	rcu_read_lock();
++	fc = cpte_fchunk_lookup(id);
++	if (fc) {
++		spin_lock(&fc->lock);
++		if (fc->fenced || fc->detaching) {
++			ret = -EINVAL;
++		} else {
++			WRITE_ONCE(fc->draining, seq);
++			WRITE_ONCE(fc->drain_done, 0);	/* not done yet */
++			ret = 0;
++		}
++		spin_unlock(&fc->lock);
++	}
++	rcu_read_unlock();
++	return ret;
++}
++
++/*
++ * Clears the mark of chunk @id, or of every chunk with @id ~0U, if the drain
++ * @seq set it; @seq 0 clears any drain's mark (the cancel).  An abort unmarks after it
++ * dropped cpte_gc_lock, and a cancel and a new start of the same chunk could run in between: the
++ * new drain's mark carries its own sequence, so this stale unmark leaves it.  No start
++ * is taken while a work run is in progress (cpte_gc_drain_start), so that window is closed; the
++ * sequence check stays.
++ */
++void cpte_drain_unmark(u32 id, u32 seq)
++{
++	bool any = !seq;
++	struct cpte_fchunk *fc;
++	unsigned long i;
++
++	rcu_read_lock();
++	xa_for_each(&cpte_fchunks, i, fc) {
++		if (xa_is_zero(fc) || (id != ~0U && i != id))
++			continue;
++		spin_lock(&fc->lock);
++		if (any || fc->draining == seq) {
++			WRITE_ONCE(fc->draining, 0);
++			WRITE_ONCE(fc->drain_done, 0);	/* with the mark */
++		}
++		spin_unlock(&fc->lock);
++	}
++	rcu_read_unlock();
++}
++
++/*
++ * The drain @seq of chunk @id ended done.  Its mark stays (the shrink decides)
++ * and is stamped with the end's time, for the sizing tick: a drained chunk is named for the
++ * shrink once it is empty, and its mark is released CPTE_SIZE_DRAINED_HOLD_SECS after the end
++ * (cpte_size.c).  Only while the mark is still that drain's: a store's fallback or a cancel may
++ * have cleared it since the end, and a new drain of the chunk carries its own.  Called after
++ * gc_drain_end dropped cpte_gc_lock (fc->lock never nests with it).
++ */
++void cpte_drain_note_done(u32 id, u32 seq)
++{
++	struct cpte_fchunk *fc;
++
++	rcu_read_lock();
++	fc = cpte_fchunk_lookup(id);
++	if (fc) {
++		spin_lock(&fc->lock);
++		if (fc->draining == seq)
++			WRITE_ONCE(fc->drain_done, jiffies | 1);
++		spin_unlock(&fc->lock);
++	}
++	rcu_read_unlock();
++}
++
++/*
++ * The sizing tick releases the mark of chunk @id, whose drain ended done at @stamp (its
++ * drain_done as the tick read it), CPTE_SIZE_DRAINED_HOLD_SECS after that end: the chunk is a
++ * store's again.  Only that mark: once it was cleared, or a new drain marked the chunk (its
++ * drain_done 0), or the id is another chunk's now, the stamp differs and nothing is changed.
++ * True when the mark was released.  Called with no cpte lock held.
++ */
++bool cpte_drain_release(u32 id, unsigned long stamp)
++{
++	struct cpte_fchunk *fc;
++	bool ret = false;
++
++	rcu_read_lock();
++	fc = cpte_fchunk_lookup(id);
++	if (fc) {
++		spin_lock(&fc->lock);
++		if (stamp && fc->drain_done == stamp) {
++			WRITE_ONCE(fc->draining, 0);
++			WRITE_ONCE(fc->drain_done, 0);
++			ret = true;
++		}
++		spin_unlock(&fc->lock);
++	}
++	rcu_read_unlock();
++	return ret;
++}
++
++/*
++ * A drain's sample of chunk @id: its used segments (U_t) and live bytes (L_t, as the chunk table).
++ * -ENOENT when the chunk is gone or its mark is (a store's fallback took it, or a detach), -EIO
++ * when it is fenced.  A sample, taken again each run.
++ *
++ * U_t is nr_segs - nr_free - the FREE segments being punched.  The discard worker takes
++ * a FREE segment off nr_free while its punch runs (disc_busy, cpte_discard_fn), so without that
++ * term a drained chunk reads used 1, live 0 and no victim, and ends stuck.  nr_free and disc_busy
++ * change together under fc->lock, so the read is made under it (taken under no cpte lock, as in
++ * cpte_drain_mark), where a lock-free read can see the bit and the count from either side of the
++ * punch's end and read -1.  Not exact even so: the free paths (seg_move,
++ * cpte_seg_live_sub) raise nr_free after their cmpxchg to FREE, without fc->lock, so U_t can read
++ * one high for an instant.  That delays done by one run and never reads low: harmless.
++ * U_t is also less the BAD segments with no live object (cpte_fchunk_bad_dead), which hold
++ * nothing to move.  It reads low only on a late add into such a word (a counted bug path,
++ * live_add_late); a done then names a chunk whose detach refuses it (its walk decides).
++ */
++int cpte_drain_sample(u32 id, u32 *used, u64 *live)
++{
++	struct cpte_fchunk *fc;
++	int ret = -ENOENT;
++
++	rcu_read_lock();
++	fc = cpte_fchunk_lookup(id);
++	if (fc && READ_ONCE(fc->draining)) {
++		if (READ_ONCE(fc->fenced)) {
++			ret = -EIO;
++		} else {
++			u32 busy = 0, dead = 0;
++
++			spin_lock(&fc->lock);
++			busy = bitmap_weight(fc->disc_busy, fc->nr_segs);
++			/*
++			 * A BAD segment with no live object holds nothing to move, so it is not
++			 * used: else a drain of its chunk ends stuck with every object moved.
++			 * Not clamped: a sample high for an instant wraps to a large U_t, not
++			 * done (the safe side).
++			 */
++			dead = cpte_fchunk_bad_dead(fc);
++			*used = fc->nr_segs - atomic_read(&fc->nr_free) - busy - dead;
++			spin_unlock(&fc->lock);
++			*live = cpte_fchunk_live_bytes(fc);
++			ret = 0;
++		}
++	}
++	rcu_read_unlock();
++	return ret;
++}
++
++/*
++ * The consolidator's cost of draining chunk @id for its target pick, B_t: its live bytes
++ * as the chunk table and the drain count them (cpte_fchunk_live_bytes: a resubmit's hold unit is
++ * no object).  -ENOENT when it is gone; -EBUSY when it is fenced, being detached or marked (a
++ * drain runs, or a done one's mark is not released yet): the tick tries again later.  -EINVAL
++ * when a segment that is not FREE is quarantined (gc_bad) or under a resubmit's hold: the GC
++ * never takes such a victim, so a drain of the chunk could not end done.  One walk of the
++ * table, lock-free under RCU (fc is freed after a grace period): a sample, like the table.
++ *
++ * -EAGAIN at the first OPEN or IN_FLIGHT segment.  A drain moves
++ * FULL segments only, so it could not end done while one is there; such a segment is sealed by
++ * its buffer within a flush and completes with its write, so the tick tries again soon
++ * (cpte_size.c cons_pick: CPTE_CONS_BUSY_RETRY_SECS), not at a view change: an OPEN -> IN_FLIGHT
++ * -> FULL seal changes no word of the view.
++ */
++int cpte_spill_cons_bytes(u32 id, u64 *bytes)
++{
++	struct cpte_fchunk *fc;
++	int ret = -ENOENT;
++	u64 live = 0;
++	u32 seg = 0;
++
++	rcu_read_lock();
++	fc = cpte_fchunk_lookup(id);
++	if (!fc)
++		goto out;
++	ret = -EBUSY;
++	if (READ_ONCE(fc->fenced) || READ_ONCE(fc->detaching) || READ_ONCE(fc->draining))
++		goto out;
++	ret = 0;
++	for (; seg < fc->nr_segs; seg++) {
++		u32 w = READ_ONCE(fc->segtab[seg]);
++		u32 units = seg_live(w);
++
++		if (seg_flags(w) == CPTE_SEG_FREE)
++			continue;
++		if (test_bit(seg, fc->gc_bad) || test_bit(seg, fc->resub_held)) {
++			seg++;
++			ret = -EINVAL;
++			break;
++		}
++		if (seg_flags(w) == CPTE_SEG_OPEN || seg_flags(w) == CPTE_SEG_IN_FLIGHT) {
++			seg++;
++			ret = -EAGAIN;
++			break;
++		}
++		live += (u64)units * CPTE_SEG_UNIT;
++	}
++	*bytes = live;
++out:
++	rcu_read_unlock();
++	return ret;
++}
++
+ void cpte_spill_totals(struct cpte_disk_totals *t)
+ {
+ 	struct cpte_fchunk *fc;
+@@ -1445,6 +1672,52 @@ void cpte_spill_totals(struct cpte_disk_totals *t)
+ 	t->full_bytes = (unsigned long long)t->full_segs * CPTE_STAGE_BYTES;
+ }
+ 
++/*
++ * The rest.  One jiffies stamp, written at each event that ends it (the first
++ * object in a store's segment (a rescue is a store too), a rescue's resubmit
++ * (spill_resubmit_start), a spill shrinker scan that moved objects (a scan that moves nothing is
++ * no activity of the tier), a grow refusal, a grow: cpte_rest_note), and the
++ * longest rest seen.  Both are lock-free (WRITE_ONCE / READ_ONCE): a lost race moves either by
++ * a tick, and nothing decides on them in this step.  The rest runs from boot until the first
++ * event (INITIAL_JIFFIES is jiffies at boot).
++ */
++static unsigned long cpte_rest_stamp = INITIAL_JIFFIES;
++static unsigned long cpte_rest_max;
++
++void cpte_rest_note(void)
++{
++	unsigned long now = jiffies, last = READ_ONCE(cpte_rest_stamp);
++
++	/* The same tick, or a later one stamped by another CPU in between: nothing to add. */
++	if (!time_after(now, last))
++		return;
++	if (now - last > READ_ONCE(cpte_rest_max))
++		WRITE_ONCE(cpte_rest_max, now - last);
++	WRITE_ONCE(cpte_rest_stamp, now);
++}
++
++/*
++ * Whole seconds since the last event, and the longest rest including the one running.
++ * *@stamp (when not NULL) is the stamp the age was computed from, so the consolidator's drain can
++ * compare the rest it was started on (cpte_gc_drain_start's rest0), not a later jiffies value.
++ */
++void cpte_rest_read(unsigned long *age_s, unsigned long *max_s, unsigned long *stamp)
++{
++	unsigned long now = jiffies, last = READ_ONCE(cpte_rest_stamp);
++	unsigned long age = time_after(now, last) ? now - last : 0;
++
++	*age_s = jiffies_to_msecs(age) / MSEC_PER_SEC;
++	*max_s = jiffies_to_msecs(max(age, READ_ONCE(cpte_rest_max))) / MSEC_PER_SEC;
++	if (stamp)
++		*stamp = last;
++}
++
++/* The jiffies of the last event that ended a rest (the drain's pressure test). */
++unsigned long cpte_rest_since(void)
++{
++	return READ_ONCE(cpte_rest_stamp);
++}
++
+ /*
+  * One line per attached chunk for sysfs spill/chunk_table:
+  * "id N nr_free F used U live_bytes L eligible E draining D".  nr_free counts the FREE
+@@ -2726,6 +2999,33 @@ static bool scan_owns(struct cpte_stage *b, u64 seq)
+ 	return own;
+ }
+ 
++#ifdef CONFIG_MEMCG
++/*
++ * One segment of a drain pass, and its fill.  Counted at either end
++ * of a pass that moved objects, its own flush and the tick's seal after its walk.  The fill is read
++ * under b->lock while the buffer is still this open (the token, and not FREE): before the seal it
++ * is the current fill, as the flush takes it; after the seal it is final, and only the free and the
++ * next open reset it.  A buffer that its completion has already freed is not counted.
++ */
++static void drain_seg_note(struct cpte_stage *b, u64 seq)
++{
++	u32 fill = 0;
++	bool same;
++
++	spin_lock(&b->lock);
++	same = b->open_seq == seq && b->state != CPTE_STAGE_FREE;
++	if (same)
++		fill = b->fill;
++	spin_unlock(&b->lock);
++	if (!same)
++		return;
++	atomic_long_inc(&cpte_drain_seg_n);
++	atomic_long_add(fill, &cpte_drain_seg_bytes_n);
++}
++#else
++static inline void drain_seg_note(struct cpte_stage *b, u64 seq) { }
++#endif
++
+ /*
+  * What a scan does when it lost its buffer after the walk (the tick sealed it; it is the IO's now,
+  * so the scan treats it as a full buffer already flushed).  @moved: the walk moved objects into it;
+@@ -3295,6 +3595,415 @@ static bool spill_reappend(struct cpte_stage *b, bool *noroom)
+ 	return spill_walk_kept(b, false, noroom);
+ }
+ 
++#ifdef CONFIG_MEMCG
++/*
++ * The over-high drain.  The spill shrinker frees RAM only when a
++ * staging buffer's IO completes, and reclaim never counts that.  So a memcg above its memory.high
++ * whose RAM the shrinker was refused (no staging room) keeps that RAM once reclaim gives up.  A
++ * pending entry says: (memcg, this node) is above high and was refused.  A successful completion
++ * of a staging buffer on the node frees a buffer, and runs one pass for a pending memcg (round
++ * robin).  The passes never wait for IO or for room.
++ *
++ * A kick buys one pass, and a pass that moves nothing makes no completion.
++ * So the run sweeps the list (each entry at most one attempt per run, until one moves),
++ * and a run that moved nothing while entries remain retries after retry_ms (50 ms,
++ * doubling to 1 s while nothing moves).  A failed write
++ * queues the retry, and an arm queues the run.
++ * GC completions kick too: a GC buffer is a buffer the passes could use.  The retry is
++ * the only timer, and queue_delayed_work() makes at most one per node pending, so it cannot spin.
++ *
++ * Lock: d->lock (cpte_drain): a leaf, never held across a pass or with another cpte
++ * lock.  Each entry holds one css reference on its memcg (dropped when the entry goes).
++ */
++struct cpte_drain_ent {
++	struct list_head node;
++	struct mem_cgroup *memcg;	/* css reference held */
++};
++
++/* The caller holds d->lock. */
++static bool cpte_drain_has(struct cpte_drain *d, struct mem_cgroup *memcg)
++{
++	struct cpte_drain_ent *e;
++
++	list_for_each_entry(e, &d->pend, node)
++		if (e->memcg == memcg)
++			return true;
++	return false;
++}
++
++/*
++ * Arms the over-high drain.  Called by the shrinker when count() or scan() refuses for want of
++ * staging room, and @memcg is above its memory.high.  Reclaim context: no sleep, and the
++ * allocation may not enter reclaim (GFP_NOWAIT); a failed allocation just does not arm.
++ */
++void cpte_drain_arm(int nid, struct mem_cgroup *memcg)
++{
++	struct cpte_stage_node *n;
++	struct cpte_drain *d;
++	struct cpte_drain_ent *e;
++	unsigned int delay;
++
++	if (!memcg || nid < 0 || nid >= MAX_NUMNODES)
++		return;
++	n = READ_ONCE(cpte_stage_tab[nid]);
++	if (!n || !mem_cgroup_over_high(memcg))
++		return;
++	d = &n->drain;
++	/*
++	 * The cheap test first.  A refused count of an over-high memcg
++	 * that is already pending is the common case, and it must not walk the memcg's LRU on the
++	 * node (cpte_spill_ram_count) for nothing.  The walk takes list_lru locks, so it stays
++	 * outside d->lock.
++	 */
++	spin_lock(&d->lock);
++	if (cpte_drain_has(d, memcg)) {
++		spin_unlock(&d->lock);
++		return;
++	}
++	spin_unlock(&d->lock);
++	/*
++	 * A memcg with no RAM on this node has nothing for a pass to move.
++	 * The drop rule would remove its entry at the next attempt, and each arm would reset the
++	 * node's back-off for the entries that do wait.  No arm for it.
++	 */
++	if (!cpte_spill_ram_count(nid, memcg))
++		return;
++
++	e = kmalloc_obj(*e, GFP_NOWAIT | __GFP_NOWARN);
++	if (!e)
++		return;
++	spin_lock(&d->lock);
++	/*
++	 * Checked again under the lock: two reclaimers may have armed the same pair meanwhile.
++	 * css_tryget_online(), not css_tryget().  An arm that succeeds is in the
++	 * list before the offline walk (cpte_drain_offline, under the same d->lock).  The walk
++	 * runs after the css's percpu_ref kill (css offline follows the kill), so an arm that
++	 * runs after the walk sees the dead css and fails.  A plain tryget let an arm pin a
++	 * zombie memcg until a later completion on the node.
++	 */
++	if (cpte_drain_has(d, memcg) || !css_tryget_online(&memcg->css)) {
++		spin_unlock(&d->lock);
++		kfree(e);
++		return;
++	}
++	e->memcg = memcg;
++	/*
++	 * The arm resets the back-off only when the list was empty.  An arm
++	 * for another memcg must not hasten the retries of the entries already waiting.
++	 */
++	if (list_empty(&d->pend)) {
++		d->retry_ms = CPTE_STAGE_FLUSH_MS;
++		d->wfail = false;
++	}
++	list_add_tail(&e->node, &d->pend);
++	/*
++	 * Nothing else starts a run for a new entry.  If the room that
++	 * refused the count came back with no IO in flight, no completion kicks the node, and the
++	 * entry would wait for one.  The run is queued with the node's current delay (a no-op while
++	 * a retry is pending).  Queued from reclaim: queue_delayed_work() does not sleep.
++	 */
++	delay = d->retry_ms;
++	spin_unlock(&d->lock);
++	atomic_long_inc(&cpte_drain_arm_n);
++	atomic_long_inc(&cpte_drain_pending_n);
++	queue_delayed_work(cpte_spill_wq, &d->work, msecs_to_jiffies(delay));
++}
++
++/* The caller holds d->lock. */
++static int cpte_drain_count(struct cpte_drain *d)
++{
++	struct cpte_drain_ent *e;
++	int n = 0;
++
++	list_for_each_entry(e, &d->pend, node)
++		n++;
++	return n;
++}
++
++/*
++ * One pass of the drain: one segment.  spill_scan_scope stops at the pass's first
++ * flush, so the pass writes one buffer, full or not.
++ */
++static int cpte_drain_pass(int nid, struct mem_cgroup *memcg)
++{
++	int ret = spill_scan_scope(nid, memcg, false, CPTE_DRAIN_PASS_OBJS, true);
++
++	/* As cpte_spill_scan, the GC trigger is looked at where the tier moves. */
++	cpte_gc_kick();
++	return ret;
++}
++
++/*
++ * The kept-buffer skip: true while a buffer of
++ * @n is kept and has no resubmit in progress.  Only such a buffer needs a buffer: its
++ * re-append takes an OPEN buffer with room or a FREE one, so a drain pass kicked by the completion
++ * that freed one takes it first.  A buffer in WRITING or WRITTEN needs a segment, not a buffer
++ * (the drain does not yield to it).  The flag is read without the buffer lock: the
++ * tick clears it after the re-append, and the next drain attempt or the nothing-moved retry sees
++ * the result.
++ */
++static bool cpte_drain_node_kept(struct cpte_stage_node *n)
++{
++	int i;
++
++	for (i = 0; i < CPTE_STAGE_NR; i++)
++		if (READ_ONCE(n->buf[i].kept) && READ_ONCE(n->buf[i].rs) == CPTE_RS_NONE)
++			return true;
++	return false;
++}
++
++/*
++ * One attempt at the head of @d's list, which is removed only here (this is the
++ * only work item of the node).  Returns false when the list is empty.  *moved is the objects the
++ * attempt queued.  An entry kept without a move goes to the tail, so the next attempt in the same
++ * run is another entry.  A dropped entry is gone and the next attempt is the next entry.
++ */
++static bool cpte_drain_one(struct cpte_drain *d, int *moved)
++{
++	struct cpte_drain_ent *e;
++	struct mem_cgroup *m;
++	/* DRAIN_STOP_NR: the entry stays pending, at the tail (no pass, or a pass that moved). */
++	int stop = DRAIN_STOP_NR;
++
++	*moved = 0;
++	spin_lock(&d->lock);
++	e = list_first_entry_or_null(&d->pend, struct cpte_drain_ent, node);
++	spin_unlock(&d->lock);
++	if (!e)
++		return false;
++	m = e->memcg;
++
++	/* The drop rules, checked before the pass. */
++	if (!mem_cgroup_online(m)) {
++		stop = DRAIN_STOP_OFFLINE;
++	} else if (!mem_cgroup_over_high(m)) {
++		stop = DRAIN_STOP_UNDER;
++	} else if (!cpte_spill_ram_count(d->nid, m)) {
++		stop = DRAIN_STOP_EMPTY;
++	} else if (cpte_drain_node_kept(container_of(d, struct cpte_stage_node, drain))) {
++		/*
++		 * Skipped, not dropped.  The kept buffer's re-append (the
++		 * tick) gets the freed buffer and segments first; the nothing-moved retry runs
++		 * this again.
++		 */
++		atomic_long_inc(&cpte_drain_skip_kept_n);
++	} else {
++		*moved = cpte_drain_pass(d->nid, m);
++		atomic_long_inc(&cpte_drain_pass_n);
++		atomic_long_add(*moved, &cpte_drain_moved_n);
++		/*
++		 * After the pass: a pass that moved nothing while this memcg still has RAM
++		 * on the node was refused a buffer, or its candidates were in flight.  Other
++		 * buffers' completions may still come, so the entry stays: it waits for them and
++		 * never spins.  Dropping it there would leave the memcg above its high.
++		 */
++		if (*moved <= 0) {
++			if (cpte_spill_ram_count(d->nid, m) == 0)
++				stop = DRAIN_STOP_NOMOVE;
++			else
++				atomic_long_inc(&cpte_drain_keep_n);
++		}
++	}
++
++	spin_lock(&d->lock);
++	if (stop == DRAIN_STOP_NR)
++		list_move_tail(&e->node, &d->pend);
++	else
++		list_del(&e->node);
++	spin_unlock(&d->lock);
++	if (stop == DRAIN_STOP_NR)
++		return true;
++	atomic_long_inc(&cpte_drain_stop_n[stop]);
++	atomic_long_dec(&cpte_drain_pending_n);
++	css_put(&m->css);
++	kfree(e);
++	return true;
++}
++
++/*
++ * The node's work.  The offline entries go first, whatever the head is:
++ * they pin the css of a removed cgroup, and no completion may come to drop them.  Then one sweep of
++ * the list: an attempt that moves nothing does not end the run, so a memcg whose pass is refused
++ * does not hold up the next one.  An attempt that moves something ends the run: its
++ * buffer's completion kicks the node again, and while wfail is set the run queues the retry too
++ * A run that moved nothing with entries still pending
++ * retries after CPTE_STAGE_FLUSH_MS.  queue_delayed_work() does nothing while a
++ * retry is pending, so the retry fires at most once per retry_ms per node.
++ */
++static void cpte_drain_work(struct work_struct *work)
++{
++	struct cpte_drain *d = container_of(to_delayed_work(work), struct cpte_drain, work);
++	struct cpte_drain_ent *e, *tmp;
++	LIST_HEAD(gone);
++	int tries, moved, moved_total = 0;
++	unsigned int delay;
++	bool pending;
++
++	spin_lock(&d->lock);
++	list_for_each_entry_safe(e, tmp, &d->pend, node)
++		if (!mem_cgroup_online(e->memcg))
++			list_move_tail(&e->node, &gone);
++	tries = cpte_drain_count(d);
++	spin_unlock(&d->lock);
++	list_for_each_entry_safe(e, tmp, &gone, node) {
++		list_del(&e->node);
++		atomic_long_inc(&cpte_drain_stop_n[DRAIN_STOP_OFFLINE]);
++		atomic_long_dec(&cpte_drain_pending_n);
++		css_put(&e->memcg->css);
++		kfree(e);
++	}
++
++	/* Each entry gets at most one attempt in this run. */
++	for (; tries > 0; tries--) {
++		if (!cpte_drain_one(d, &moved))
++			break;
++		moved_total += moved;
++		if (moved > 0)
++			break;
++	}
++
++	/*
++	 * The retry, with the back-off.  A run that moved something ends here, with the
++	 * delay as it is: its buffer's completion kicks the node, and a successful drain write
++	 * resets the delay (cpte_drain_kick).  A run that moved nothing retries
++	 * after retry_ms and doubles it, up to CPTE_DRAIN_RETRY_MAX_MS: a memcg whose RAM stays
++	 * refused costs one sweep a second, not twenty.  retry_ms is read and written under d->lock
++	 * (the arm, the kick and the write failure touch it too).
++	 *
++	 * While wfail is set, a run that moved queues its retry too, at
++	 * retry_ms.  The buffer's completion is not the only timer: the buffer may have been sealed
++	 * by someone else, and its completion may not kick (wfail).  A failing drain always keeps a
++	 * timer; the retry is not doubled here (only a failed write doubles it).
++	 */
++	spin_lock(&d->lock);
++	if (moved_total) {
++		bool retry = d->wfail && !list_empty(&d->pend);
++
++		delay = d->retry_ms;
++		spin_unlock(&d->lock);
++		if (retry && queue_delayed_work(cpte_spill_wq, &d->work, msecs_to_jiffies(delay)))
++			atomic_long_inc(&cpte_drain_retry_n);
++		return;
++	}
++	delay = d->retry_ms;
++	pending = !list_empty(&d->pend);
++	d->retry_ms = min_t(unsigned int, 2 * delay, CPTE_DRAIN_RETRY_MAX_MS);
++	spin_unlock(&d->lock);
++	if (!pending)
++		return;
++	if (queue_delayed_work(cpte_spill_wq, &d->work, msecs_to_jiffies(delay))) {
++		atomic_long_inc(&cpte_drain_retry_n);
++		if (delay >= CPTE_DRAIN_RETRY_MAX_MS)
++			atomic_long_inc(&cpte_drain_backoff_max_n);
++	}
++}
++
++/*
++ * The kick: a successful completion of a staging buffer on @n frees a buffer, so it
++ * queues the node's pass if a memcg is pending.  GC completions kick too (a GC
++ * buffer is a buffer the pass could use; GC is bounded, so this cannot spin).  A failed write is no
++ * kick: its copies keep their RAM, so a pass would find them again.  The chain is continued by the
++ * delayed retry instead (cpte_drain_write_failed).  The kick is never made from
++ * stage_discard's completion: that buffer held nothing, so a pass that moved nothing would kick
++ * itself again.
++ * mod_delayed_work() with 0 runs the work now, and pulls a pending retry forward.
++ *
++ * @drained is the buffer a drain pass wrote.  Only its successful write
++ * resets the back-off to CPTE_STAGE_FLUSH_MS and clears wfail.  While wfail (a drain write failed
++ * and none has succeeded since), another writer's completion does not kick: the kick would run a
++ * pass at once, that pass's write would fail too, and the back-off would not bound the passes (the
++ * retry is the only timer for a failing drain).  Not static: the KUnit case calls it.
++ */
++void cpte_drain_kick(struct cpte_stage_node *n, bool drained)
++{
++	struct cpte_drain *d = &n->drain;
++	bool any;
++
++	spin_lock(&d->lock);
++	any = !list_empty(&d->pend);
++	if (drained) {
++		d->retry_ms = CPTE_STAGE_FLUSH_MS;
++		d->wfail = false;
++	}
++	any = any && !d->wfail;
++	spin_unlock(&d->lock);
++	if (any) {
++		atomic_long_inc(&cpte_drain_kick_n);
++		mod_delayed_work(cpte_spill_wq, &d->work, 0);
++	}
++}
++
++/*
++ * A failed write ends the chain only if nothing retries.  A pass that moved
++ * objects ends its run on the move, and queues no retry unless wfail is set.
++ * Its buffer's completion is this error, and it kicks nothing (its copies keep their RAM).  With
++ * the disk failing, the entries would wait for a completion that never comes, so the node's retry
++ * is queued here.  Not
++ * mod_delayed_work(0): a failing disk must not spin, and the retry is one run per delay at most
++ * (queue_delayed_work does nothing while one is pending).
++ *
++ * A drain buffer's failure doubles the delay, as a run that moved nothing
++ * does, up to CPTE_DRAIN_RETRY_MAX_MS.  Intermittent errors then cost a retry per doubled delay,
++ * not one per 50 ms: 5 failures in a row retry at 100, 200, 400, 800, 1000 ms.  The delay is read
++ * and written under d->lock, and the retry is queued at the new value.
++ *
++ * @drained is the failed buffer a drain pass wrote.  Only that failure
++ * doubles the delay and sets wfail.  A GC, shrinker or direct write that fails while the drain
++ * is healthy queues the retry at the current delay and leaves wfail clear: the drain did not fail,
++ * and the back-off is for the drain's own writes.  The retry is kept either way.
++ */
++static void cpte_drain_write_failed(struct cpte_stage_node *n, bool drained)
++{
++	struct cpte_drain *d = &n->drain;
++	unsigned int delay = CPTE_STAGE_FLUSH_MS;
++	bool any;
++
++	spin_lock(&d->lock);
++	any = !list_empty(&d->pend);
++	if (any) {
++		if (drained) {
++			delay = min_t(unsigned int, 2 * d->retry_ms, CPTE_DRAIN_RETRY_MAX_MS);
++			d->retry_ms = delay;
++			d->wfail = true;
++		} else {
++			delay = d->retry_ms;
++		}
++	}
++	spin_unlock(&d->lock);
++	if (!any)
++		return;
++	if (queue_delayed_work(cpte_spill_wq, &d->work, msecs_to_jiffies(delay)))
++		atomic_long_inc(&cpte_drain_retry_n);
++}
++
++/*
++ * The offline drop: @memcg's css went offline (its cgroup was removed).  Its entries
++ * pin the css, and only a drain pass drops them, a pass needs a completion, and a memcg that has
++ * gone may have none coming.  So each node that holds one of its entries queues its drain work,
++ * which drops the offline entries first.  Called from mem_cgroup_css_offline (process context).
++ */
++void cpte_drain_offline(struct mem_cgroup *memcg)
++{
++	int nid;
++
++	for (nid = 0; nid < MAX_NUMNODES; nid++) {
++		struct cpte_stage_node *n = READ_ONCE(cpte_stage_tab[nid]);
++		bool has;
++
++		if (!n)
++			continue;
++		spin_lock(&n->drain.lock);
++		has = cpte_drain_has(&n->drain, memcg);
++		spin_unlock(&n->drain.lock);
++		if (has)
++			mod_delayed_work(cpte_spill_wq, &n->drain.work, 0);
++	}
++}
++
++#else
++static inline void cpte_drain_write_failed(struct cpte_stage_node *n, bool drained) { }
++#endif
++
+ /*
+  * A completion is a drain completion iff the buffer
+  * holds at least one object that the drain's walk moved into it.  b->drain is the open's mark
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index c1fcec88e..6425ebb67 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -2567,6 +2567,22 @@ static u64 mem_find_max_overage(struct mem_cgroup *memcg)
+ 	return max_overage;
+ }
+ 
++/*
++ * The over-high drain: is @memcg, or an ancestor below the root, above
++ * its memory.high?  mem_find_max_overage()'s condition without its delay (calculate_overage() is 0
++ * exactly when usage <= high).  cpte asks this from the shrinker and from the drain, where a
++ * throttled sleep is not wanted.
++ */
++bool mem_cgroup_over_high(struct mem_cgroup *memcg)
++{
++	do {
++		if (page_counter_read(&memcg->memory) > READ_ONCE(memcg->memory.high))
++			return true;
++	} while ((memcg = parent_mem_cgroup(memcg)) && !mem_cgroup_is_root(memcg));
++
++	return false;
++}
++
+ static u64 swap_find_max_overage(struct mem_cgroup *memcg)
+ {
+ 	u64 overage, max_overage = 0;
+@@ -4482,6 +4498,13 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
+ 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+ 
+ 	memcg1_css_offline(memcg);
++	/*
++	 * cpte: the pending drain entries of this memcg are dropped now (they pin its css).
++	 * The drain work runs from here, before offline_css() clears CSS_ONLINE, so
++	 * mem_cgroup_online() is still true for this memcg in that run.  The run may keep its entry
++	 * once; the next run drops it (the retry, or cpte_drain_write_failed's retry).
++	 */
++	cpte_drain_offline(memcg);
+ 
+ 	page_counter_set_min(&memcg->memory, 0);
+ 	page_counter_set_low(&memcg->memory, 0);
+-- 
+2.98.0
+

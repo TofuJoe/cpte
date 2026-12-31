@@ -1,0 +1,10 @@
+METATRIAL killroom fixture (trial): 4 samples, one OOM kill between n=1 and n=2, no disk room left.
+16 GiB ext4 (fs_blocks 4194304 x 4096): floor max(5%, 2 GiB) = 2 GiB.  F = fs_bavail x 4096 - 2 GiB:
+n=0,1 fs_bavail 601088 -> F 300 MiB; n=2,3 fs_bavail 549888 -> F 100 MiB.  cpte_free_segs 40 throughout.
+Expected: 1 kill, room=none (A: min(300, 100) MiB < 512 MiB; B: 40 < 8194 free segments).
+PUBBENCH-SAMPLE n=0 t=10000000000 phase=3 edge=- vm_oom_kill=0 fs_blocks=4194304 fs_bfree=601088 fs_bavail=601088 fs_bsize=4096 cpte_disk_entries=1000 cpte_free_segs=40
+PUBBENCH-SAMPLE n=1 t=40000000000 phase=3 edge=- vm_oom_kill=0 fs_blocks=4194304 fs_bfree=601088 fs_bavail=601088 fs_bsize=4096 cpte_disk_entries=1000 cpte_free_segs=40
+[   55.000000] oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/,task=pubgen,pid=200,uid=0
+[   55.000100] Out of memory: Killed process 200 (pubgen) total-vm:270000kB, anon-rss:1000kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:600kB oom_score_adj:0
+PUBBENCH-SAMPLE n=2 t=70000000000 phase=3 edge=- vm_oom_kill=1 fs_blocks=4194304 fs_bfree=549888 fs_bavail=549888 fs_bsize=4096 cpte_disk_entries=1000 cpte_free_segs=40
+PUBBENCH-SAMPLE n=3 t=100000000000 phase=3 edge=- vm_oom_kill=1 fs_blocks=4194304 fs_bfree=549888 fs_bavail=549888 fs_bsize=4096 cpte_disk_entries=1000 cpte_free_segs=40

@@ -1,0 +1,98 @@
+PUBBENCH-FS-BASE path=/data f_blocks=4084447 f_bfree=4083929 f_bavail=3870118 bsize=4096 swap_bytes=13690208256 swap_mib=13056
+PUBBENCH-SWAP-BYTES 13690208256
+PUBBENCH-SETUP-DONE arm=4 case=main swap_bytes=13690208256 zram_mib=2048 prov_pid=191
+PUBBENCH-CONFIG arm=4 case=main memtotal_kb=2002632 memavail_kb=1866160 app_mb=256 fill_x=2.00 cap_x=12.00 switches=200 add_sw=2 idle_s=1800 stall_s=60 sample_s=30 phases=1,2,3,4,5 prov_pid=191 kswapd_pid=56 oom_base=0 mix=20/40/30/10
+PUBBENCH-CLK B0 4783253589
+PUBBENCH-SAMPLE n=0 t=4783254651 phase=0 edge=B0 cpu_user=21 cpu_nice=0 cpu_sys=88 cpu_idle=699 cpu_iowait=68 cpu_irq=28 cpu_softirq=1 cpu_steal=0 vda_rd_ios=536 vda_rd_sec=4306 vda_wr_ios=1 vda_wr_sec=8 vm_pswpin=0 vm_pswpout=0 vm_zswpin=0 vm_zswpout=0 vm_zswpwb=0 vm_oom_kill=0 vm_pgsteal_kswapd=0 vm_pgsteal_direct=0 vm_pgscan_kswapd=0 vm_pgscan_direct=0 vm_pgfault=5053 vm_pgmajfault=0 vm_workingset_refault_anon=0 vm_workingset_refault_file=0 vm_cpte_disk_refault=0 vm_swpout_zero=0 vm_swpin_zero=0 mi_MemTotal=2002632 mi_MemFree=1938880 mi_MemAvailable=1866028 mi_SwapTotal=0 mi_SwapFree=0 mi_AnonPages=2260 mi_Shmem=4992 mi_Cached=5936 mi_Mlocked=4448 mi_Zswap=0 mi_Zswapped=0 mi_Cpte=0 mi_Cpted=0 mi_CpteSpill=0 mi_CpteSpillFile=0 psi_mem_some=0 psi_mem_full=0 psi_io_some=454055 psi_io_full=447337 fs_blocks=4084447 fs_bfree=4083928 fs_bavail=3870117 fs_bsize=4096 zram_orig=0 zram_compr=0 zram_memused=0 cpte_disk_entries=0 cpte_gc_live_bytes=0 cpte_spill_live_bytes=0 cpte_cons_w_used=0 cpte_chunks_freed=0 cpte_chunks=0 cpte_free_segs=0 cpte_enabled=1 held_kb=0 apps_alive=0 apps_started=0 killed=0 kswapd_ticks=0 prov_ticks=0 prov_uticks=0 drv_ticks=0
+PUBBENCH-CLK p1.start 4796981002
+PUBBENCH-SAMPLE n=1 t=4796981794 phase=1 edge=p1.start cpu_user=21 cpu_nice=0 cpu_sys=88 cpu_idle=700 cpu_iowait=68 cpu_irq=30 cpu_softirq=1 cpu_steal=0 vda_rd_ios=536 vda_rd_sec=4306 vda_wr_ios=1 vda_wr_sec=8 vm_pswpin=0 vm_pswpout=0 vm_zswpin=0 vm_zswpout=0 vm_zswpwb=0 vm_oom_kill=0 vm_pgsteal_kswapd=0 vm_pgsteal_direct=0 vm_pgscan_kswapd=0 vm_pgscan_direct=0 vm_pgfault=5053 vm_pgmajfault=0 vm_workingset_refault_anon=0 vm_workingset_refault_file=0 vm_cpte_disk_refault=0 vm_swpout_zero=0 vm_swpin_zero=0 mi_MemTotal=2002632 mi_MemFree=1938880 mi_MemAvailable=1866028 mi_SwapTotal=0 mi_SwapFree=0 mi_AnonPages=2260 mi_Shmem=4992 mi_Cached=5936 mi_Mlocked=4448 mi_Zswap=0 mi_Zswapped=0 mi_Cpte=0 mi_Cpted=0 mi_CpteSpill=0 mi_CpteSpillFile=0 psi_mem_some=0 psi_mem_full=0 psi_io_some=454055 psi_io_full=447337 fs_blocks=4084447 fs_bfree=4083928 fs_bavail=3870117 fs_bsize=4096 zram_orig=0 zram_compr=0 zram_memused=0 cpte_disk_entries=0 cpte_gc_live_bytes=0 cpte_spill_live_bytes=0 cpte_cons_w_used=0 cpte_chunks_freed=0 cpte_chunks=0 cpte_free_segs=0 cpte_enabled=1 held_kb=0 apps_alive=0 apps_started=0 killed=0 kswapd_ticks=0 prov_ticks=0 prov_uticks=0 drv_ticks=0
+PUBBENCH-CLK p1.end 16387874837
+PUBBENCH-SAMPLE n=2 t=16387877542 phase=1 edge=p1.end cpu_user=53 cpu_nice=0 cpu_sys=1977 cpu_idle=1032 cpu_iowait=97 cpu_irq=65 cpu_softirq=1 cpu_steal=0 vda_rd_ios=536 vda_rd_sec=4306 vda_wr_ios=2462 vda_wr_sec=323760 vm_pswpin=0 vm_pswpout=0 vm_zswpin=0 vm_zswpout=0 vm_zswpwb=0 vm_oom_kill=0 vm_pgsteal_kswapd=313739 vm_pgsteal_direct=408692 vm_pgscan_kswapd=384046 vm_pgscan_direct=474918 vm_pgfault=1055281 vm_pgmajfault=0 vm_workingset_refault_anon=34 vm_workingset_refault_file=18 vm_cpte_disk_refault=0 vm_swpout_zero=0 vm_swpin_zero=0 mi_MemTotal=2002632 mi_MemFree=53076 mi_MemAvailable=0 mi_SwapTotal=0 mi_SwapFree=0 mi_AnonPages=1313420 mi_Shmem=2620 mi_Cached=2632 mi_Mlocked=5476 mi_Zswap=0 mi_Zswapped=0 mi_Cpte=557547 mi_Cpted=2888172 mi_CpteSpill=152373 mi_CpteSpillFile=786240 psi_mem_some=7531571 psi_mem_full=7467926 psi_io_some=1175545 psi_io_full=534655 fs_blocks=4084447 fs_bfree=3887320 fs_bavail=3673509 fs_bsize=4096 zram_orig=0 zram_compr=0 zram_memused=0 cpte_disk_entries=51362 cpte_gc_live_bytes=155906832 cpte_spill_live_bytes=156030192 cpte_cons_w_used=0 cpte_chunks_freed=0 cpte_chunks=3 cpte_free_segs=9778 cpte_enabled=1 held_kb=4194304 apps_alive=16 apps_started=16 killed=0 kswapd_ticks=671 prov_ticks=1 prov_uticks=0 drv_ticks=5
+PUBBENCH-CLK p2.start 16388211176
+PUBBENCH-SAMPLE n=3 t=16388211617 phase=2 edge=p2.start cpu_user=53 cpu_nice=0 cpu_sys=1977 cpu_idle=1032 cpu_iowait=97 cpu_irq=65 cpu_softirq=1 cpu_steal=0 vda_rd_ios=536 vda_rd_sec=4306 vda_wr_ios=2462 vda_wr_sec=323760 vm_pswpin=0 vm_pswpout=0 vm_zswpin=0 vm_zswpout=0 vm_zswpwb=0 vm_oom_kill=0 vm_pgsteal_kswapd=313739 vm_pgsteal_direct=408692 vm_pgscan_kswapd=384046 vm_pgscan_direct=474918 vm_pgfault=1055282 vm_pgmajfault=0 vm_workingset_refault_anon=34 vm_workingset_refault_file=18 vm_cpte_disk_refault=0 vm_swpout_zero=0 vm_swpin_zero=0 mi_MemTotal=2002632 mi_MemFree=53076 mi_MemAvailable=0 mi_SwapTotal=0 mi_SwapFree=0 mi_AnonPages=1313420 mi_Shmem=2620 mi_Cached=2632 mi_Mlocked=5476 mi_Zswap=0 mi_Zswapped=0 mi_Cpte=557547 mi_Cpted=2888172 mi_CpteSpill=152373 mi_CpteSpillFile=786240 psi_mem_some=7531571 psi_mem_full=7467926 psi_io_some=1175545 psi_io_full=534655 fs_blocks=4084447 fs_bfree=3887320 fs_bavail=3673509 fs_bsize=4096 zram_orig=0 zram_compr=0 zram_memused=0 cpte_disk_entries=51362 cpte_gc_live_bytes=155906832 cpte_spill_live_bytes=156030192 cpte_cons_w_used=0 cpte_chunks_freed=0 cpte_chunks=3 cpte_free_segs=9778 cpte_enabled=1 held_kb=4194304 apps_alive=16 apps_started=16 killed=0 kswapd_ticks=671 prov_ticks=1 prov_uticks=0 drv_ticks=5
+PUBBENCH-CLK p2.end 425890515198
+PUBBENCH-SAMPLE n=17 t=425890517552 phase=2 edge=p2.end cpu_user=185 cpu_nice=0 cpu_sys=7979 cpu_idle=7029 cpu_iowait=68639 cpu_irq=890 cpu_softirq=97 cpu_steal=1 vda_rd_ios=529354 vda_rd_sec=4234850 vda_wr_ios=11507 vda_wr_sec=1496560 vm_pswpin=0 vm_pswpout=0 vm_zswpin=0 vm_zswpout=0 vm_zswpwb=0 vm_oom_kill=0 vm_pgsteal_kswapd=2015140 vm_pgsteal_direct=409140 vm_pgscan_kswapd=3285809 vm_pgscan_direct=475366 vm_pgfault=2759666 vm_pgmajfault=0 vm_workingset_refault_anon=1704394 vm_workingset_refault_file=24 vm_cpte_disk_refault=0 vm_swpout_zero=0 vm_swpin_zero=0 mi_MemTotal=2002632 mi_MemFree=77148 mi_MemAvailable=3672 mi_SwapTotal=0 mi_SwapFree=0 mi_AnonPages=1323988 mi_Shmem=2300 mi_Cached=2300 mi_Mlocked=5476 mi_Zswap=0 mi_Zswapped=0 mi_Cpte=521389 mi_Cpted=2877908 mi_CpteSpill=238417 mi_CpteSpillFile=1048320 psi_mem_some=31712137 psi_mem_full=31525900 psi_io_some=347745383 psi_io_full=343002458 fs_blocks=4084447 fs_bfree=3821784 fs_bavail=3607973 fs_bsize=4096 zram_orig=0 zram_compr=0 zram_memused=0 cpte_disk_entries=86619 cpte_gc_live_bytes=244139184 cpte_spill_live_bytes=244139184 cpte_cons_w_used=0 cpte_chunks_freed=0 cpte_chunks=4 cpte_free_segs=12067 cpte_enabled=1 held_kb=4194304 apps_alive=16 apps_started=16 killed=0 kswapd_ticks=3622 prov_ticks=15 prov_uticks=4 drv_ticks=10
+PUBBENCH-CLK p3.start 425890882005
+PUBBENCH-SAMPLE n=18 t=425890882496 phase=3 edge=p3.start cpu_user=185 cpu_nice=0 cpu_sys=7979 cpu_idle=7029 cpu_iowait=68639 cpu_irq=890 cpu_softirq=97 cpu_steal=1 vda_rd_ios=529355 vda_rd_sec=4234858 vda_wr_ios=11507 vda_wr_sec=1496560 vm_pswpin=0 vm_pswpout=0 vm_zswpin=0 vm_zswpout=0 vm_zswpwb=0 vm_oom_kill=0 vm_pgsteal_kswapd=2015140 vm_pgsteal_direct=409140 vm_pgscan_kswapd=3285809 vm_pgscan_direct=475366 vm_pgfault=2759666 vm_pgmajfault=0 vm_workingset_refault_anon=1704394 vm_workingset_refault_file=24 vm_cpte_disk_refault=0 vm_swpout_zero=0 vm_swpin_zero=0 mi_MemTotal=2002632 mi_MemFree=77148 mi_MemAvailable=3672 mi_SwapTotal=0 mi_SwapFree=0 mi_AnonPages=1323988 mi_Shmem=2300 mi_Cached=2300 mi_Mlocked=5476 mi_Zswap=0 mi_Zswapped=0 mi_Cpte=521389 mi_Cpted=2877908 mi_CpteSpill=238417 mi_CpteSpillFile=1048320 psi_mem_some=31712137 psi_mem_full=31525900 psi_io_some=347745383 psi_io_full=343002458 fs_blocks=4084447 fs_bfree=3821784 fs_bavail=3607973 fs_bsize=4096 zram_orig=0 zram_compr=0 zram_memused=0 cpte_disk_entries=86619 cpte_gc_live_bytes=244139184 cpte_spill_live_bytes=244139184 cpte_cons_w_used=0 cpte_chunks_freed=0 cpte_chunks=4 cpte_free_segs=12067 cpte_enabled=1 held_kb=4194304 apps_alive=16 apps_started=16 killed=0 kswapd_ticks=3622 prov_ticks=15 prov_uticks=4 drv_ticks=10
+PUBBENCH-STOP phase 3 reason oom held_before_bytes 21206401024
+PUBBENCH-KILLED app 0 pid 208 signal 9
+PUBBENCH-CLK p3.end 1855842087109
+PUBBENCH-SAMPLE n=66 t=1855842088091 phase=3 edge=p3.end cpu_user=394 cpu_nice=0 cpu_sys=32266 cpu_idle=33093 cpu_iowait=299783 cpu_irq=3750 cpu_softirq=386 cpu_steal=5 vda_rd_ios=2116096 vda_rd_sec=16928786 vda_wr_ios=101133 vda_wr_sec=13777968 vm_pswpin=0 vm_pswpout=0 vm_zswpin=0 vm_zswpout=0 vm_zswpwb=0 vm_oom_kill=1 vm_pgsteal_kswapd=6254091 vm_pgsteal_direct=2674846 vm_pgscan_kswapd=17400454 vm_pgscan_direct=5906344 vm_pgfault=8944653 vm_pgmajfault=0 vm_workingset_refault_anon=3688760 vm_workingset_refault_file=174 vm_cpte_disk_refault=0 vm_swpout_zero=0 vm_swpin_zero=0 mi_MemTotal=2002632 mi_MemFree=52824 mi_MemAvailable=0 mi_SwapTotal=0 mi_SwapFree=0 mi_AnonPages=31692 mi_Shmem=2264 mi_Cached=2264 mi_Mlocked=9508 mi_Zswap=0 mi_Zswapped=0 mi_Cpte=1692741 mi_Cpted=20695476 mi_CpteSpill=4293051 mi_CpteSpillFile=5765760 psi_mem_some=145943589 psi_mem_full=144268703 psi_io_some=1528395308 psi_io_full=1497841867 fs_blocks=4084447 fs_bfree=2642136 fs_bavail=2428325 fs_bsize=4096 zram_orig=0 zram_compr=0 zram_memused=0 cpte_disk_entries=2563368 cpte_gc_live_bytes=4396084560 cpte_spill_live_bytes=4396084560 cpte_cons_w_used=0 cpte_chunks_freed=0 cpte_chunks=22 cpte_free_segs=11780 cpte_enabled=1 held_kb=20709376 apps_alive=79 apps_started=80 killed=1 kswapd_ticks=12492 prov_ticks=81 prov_uticks=12 drv_ticks=35
+PUBBENCH-CLK p4.start 1855843244810
+PUBBENCH-SAMPLE n=67 t=1855843245371 phase=4 edge=p4.start cpu_user=394 cpu_nice=0 cpu_sys=32266 cpu_idle=33093 cpu_iowait=299783 cpu_irq=3750 cpu_softirq=386 cpu_steal=5 vda_rd_ios=2116096 vda_rd_sec=16928786 vda_wr_ios=101133 vda_wr_sec=13777968 vm_pswpin=0 vm_pswpout=0 vm_zswpin=0 vm_zswpout=0 vm_zswpwb=0 vm_oom_kill=1 vm_pgsteal_kswapd=6254091 vm_pgsteal_direct=2674846 vm_pgscan_kswapd=17400454 vm_pgscan_direct=5906344 vm_pgfault=8944654 vm_pgmajfault=0 vm_workingset_refault_anon=3688760 vm_workingset_refault_file=174 vm_cpte_disk_refault=0 vm_swpout_zero=0 vm_swpin_zero=0 mi_MemTotal=2002632 mi_MemFree=52560 mi_MemAvailable=0 mi_SwapTotal=0 mi_SwapFree=0 mi_AnonPages=31692 mi_Shmem=2264 mi_Cached=2264 mi_Mlocked=9508 mi_Zswap=0 mi_Zswapped=0 mi_Cpte=1692741 mi_Cpted=20695476 mi_CpteSpill=4293051 mi_CpteSpillFile=5765760 psi_mem_some=145943589 psi_mem_full=144268703 psi_io_some=1528395308 psi_io_full=1497841867 fs_blocks=4084447 fs_bfree=2642136 fs_bavail=2428325 fs_bsize=4096 zram_orig=0 zram_compr=0 zram_memused=0 cpte_disk_entries=2563368 cpte_gc_live_bytes=4396084560 cpte_spill_live_bytes=4396084560 cpte_cons_w_used=0 cpte_chunks_freed=0 cpte_chunks=22 cpte_free_segs=11780 cpte_enabled=1 held_kb=20709376 apps_alive=79 apps_started=80 killed=1 kswapd_ticks=12492 prov_ticks=81 prov_uticks=12 drv_ticks=35
+PUBBENCH-CLK p4.end 3655844483700
+PUBBENCH-SAMPLE n=128 t=3655844618667 phase=4 edge=p4.end cpu_user=395 cpu_nice=0 cpu_sys=32274 cpu_idle=392264 cpu_iowait=299783 cpu_irq=4133 cpu_softirq=444 cpu_steal=6 vda_rd_ios=2116096 vda_rd_sec=16928786 vda_wr_ios=101133 vda_wr_sec=13777968 vm_pswpin=0 vm_pswpout=0 vm_zswpin=0 vm_zswpout=0 vm_zswpwb=0 vm_oom_kill=1 vm_pgsteal_kswapd=6254091 vm_pgsteal_direct=2675021 vm_pgscan_kswapd=17400454 vm_pgscan_direct=5907581 vm_pgfault=8944655 vm_pgmajfault=0 vm_workingset_refault_anon=3688773 vm_workingset_refault_file=174 vm_cpte_disk_refault=0 vm_swpout_zero=0 vm_swpin_zero=0 mi_MemTotal=2002632 mi_MemFree=53248 mi_MemAvailable=0 mi_SwapTotal=0 mi_SwapFree=0 mi_AnonPages=30912 mi_Shmem=2376 mi_Cached=2376 mi_Mlocked=9508 mi_Zswap=0 mi_Zswapped=0 mi_Cpte=1692879 mi_Cpted=20696164 mi_CpteSpill=4293051 mi_CpteSpillFile=5765760 psi_mem_some=145951008 psi_mem_full=144276122 psi_io_some=1528395308 psi_io_full=1497841867 fs_blocks=4084447 fs_bfree=2642136 fs_bavail=2428325 fs_bsize=4096 zram_orig=0 zram_compr=0 zram_memused=0 cpte_disk_entries=2563368 cpte_gc_live_bytes=4396084560 cpte_spill_live_bytes=4396084560 cpte_cons_w_used=0 cpte_chunks_freed=0 cpte_chunks=22 cpte_free_segs=11780 cpte_enabled=1 held_kb=20709376 apps_alive=79 apps_started=80 killed=1 kswapd_ticks=12492 prov_ticks=167 prov_uticks=25 drv_ticks=42
+PUBBENCH-CLK p5.start 3655846740630
+PUBBENCH-SAMPLE n=129 t=3655846743085 phase=5 edge=p5.start cpu_user=395 cpu_nice=0 cpu_sys=32274 cpu_idle=392264 cpu_iowait=299783 cpu_irq=4133 cpu_softirq=444 cpu_steal=6 vda_rd_ios=2116096 vda_rd_sec=16928786 vda_wr_ios=101133 vda_wr_sec=13777968 vm_pswpin=0 vm_pswpout=0 vm_zswpin=0 vm_zswpout=0 vm_zswpwb=0 vm_oom_kill=1 vm_pgsteal_kswapd=6254091 vm_pgsteal_direct=2675021 vm_pgscan_kswapd=17400454 vm_pgscan_direct=5907581 vm_pgfault=8944655 vm_pgmajfault=0 vm_workingset_refault_anon=3688773 vm_workingset_refault_file=174 vm_cpte_disk_refault=0 vm_swpout_zero=0 vm_swpin_zero=0 mi_MemTotal=2002632 mi_MemFree=53248 mi_MemAvailable=0 mi_SwapTotal=0 mi_SwapFree=0 mi_AnonPages=30912 mi_Shmem=2376 mi_Cached=2376 mi_Mlocked=9508 mi_Zswap=0 mi_Zswapped=0 mi_Cpte=1692879 mi_Cpted=20696164 mi_CpteSpill=4293051 mi_CpteSpillFile=5765760 psi_mem_some=145951008 psi_mem_full=144276122 psi_io_some=1528395308 psi_io_full=1497841867 fs_blocks=4084447 fs_bfree=2642136 fs_bavail=2428325 fs_bsize=4096 zram_orig=0 zram_compr=0 zram_memused=0 cpte_disk_entries=2563368 cpte_gc_live_bytes=4396084560 cpte_spill_live_bytes=4396084560 cpte_cons_w_used=0 cpte_chunks_freed=0 cpte_chunks=22 cpte_free_segs=11780 cpte_enabled=1 held_kb=20709376 apps_alive=79 apps_started=80 killed=1 kswapd_ticks=12492 prov_ticks=167 prov_uticks=25 drv_ticks=42
+PUBBENCH-VERIFY 0 59 48200986981 oom pages 65536
+PUBBENCH-VERIFY 1 62 51539529481 oom pages 65536
+PUBBENCH-VERIFY 2 25 32897041814 oom pages 65536
+PUBBENCH-VERIFY 3 49 55389670136 oom pages 65536
+PUBBENCH-VERIFY 4 32 58821365000 oom pages 65536
+PUBBENCH-VERIFY 5 21 51137359355 oom pages 65536
+PUBBENCH-VERIFY 6 65 51706325735 oom pages 65536
+PUBBENCH-VERIFY 7 74 57524627686 oom pages 65536
+PUBBENCH-VERIFY 8 68 44200007568 oom pages 65536
+PUBBENCH-VERIFY 9 20 63334784063 oom pages 65536
+PUBBENCH-VERIFY 10 30 52998534196 oom pages 65536
+PUBBENCH-VERIFY 11 47 50885462909 oom pages 65536
+PUBBENCH-VERIFY 12 54 58213280178 oom pages 65536
+PUBBENCH-KILLED app 66 pid 285 signal 9
+PUBBENCH-VERIFY 13 66 0 dead pages 0
+PUBBENCH-NOTE app 66 died during the final verify (OOM victim)
+PUBBENCH-VERIFY 14 27 44855952901 oom pages 65536
+PUBBENCH-VERIFY 15 75 68249055922 oom pages 65536
+PUBBENCH-VERIFY 16 51 72351889954 oom pages 65536
+PUBBENCH-VERIFY 17 1 163059017513 oom pages 65536
+PUBBENCH-VERIFY 18 76 148499397721 oom pages 65536
+PUBBENCH-VERIFY 19 26 54905380915 oom pages 65536
+PUBBENCH-KILLED app 55 pid 271 signal 9
+PUBBENCH-VERIFY 20 55 0 dead pages 0
+PUBBENCH-NOTE app 55 died during the final verify (OOM victim)
+PUBBENCH-VERIFY 21 58 65497192194 oom pages 65536
+PUBBENCH-VERIFY 22 36 65677683675 oom pages 65536
+PUBBENCH-VERIFY 23 11 111197314318 oom pages 65536
+PUBBENCH-VERIFY 24 70 131719860070 oom pages 65536
+PUBBENCH-KILLED app 2 pid 210 signal 9
+PUBBENCH-VERIFY 25 2 0 dead pages 0
+PUBBENCH-NOTE app 2 died during the final verify (OOM victim)
+PUBBENCH-VERIFY 26 78 155149079280 oom pages 65536
+PUBBENCH-VERIFY 27 64 141493779935 oom pages 65536
+PUBBENCH-VERIFY 28 48 106308461320 oom pages 65536
+PUBBENCH-VERIFY 29 24 108266806148 oom pages 65536
+PUBBENCH-VERIFY 30 35 143081698814 oom pages 65536
+PUBBENCH-VERIFY 31 17 61821498756 oom pages 65536
+PUBBENCH-VERIFY 32 60 144229310575 oom pages 65536
+PUBBENCH-VERIFY 33 39 123714050756 oom pages 65536
+PUBBENCH-VERIFY 34 23 128314968714 oom pages 65536
+PUBBENCH-VERIFY 35 42 151233982546 oom pages 65536
+PUBBENCH-VERIFY 36 63 149132391304 oom pages 65536
+PUBBENCH-VERIFY 37 57 124963600756 oom pages 65536
+PUBBENCH-VERIFY 38 44 127469577434 oom pages 65536
+PUBBENCH-VERIFY 39 33 126421036628 oom pages 65536
+PUBBENCH-VERIFY 40 5 159109174786 oom pages 65536
+PUBBENCH-VERIFY 41 15 194896000490 oom pages 65536
+PUBBENCH-VERIFY 42 73 177910549357 oom pages 65536
+PUBBENCH-VERIFY 43 14 161878786556 oom pages 65536
+PUBBENCH-VERIFY 44 8 170891691650 oom pages 65536
+PUBBENCH-VERIFY 45 12 190433452186 oom pages 65536
+PUBBENCH-VERIFY 46 3 198572495210 oom pages 65536
+PUBBENCH-VERIFY 47 31 175992273521 oom pages 65536
+PUBBENCH-VERIFY 48 43 168473706816 oom pages 65536
+PUBBENCH-VERIFY 49 45 149854997146 oom pages 65536
+PUBBENCH-VERIFY 50 18 145589830873 oom pages 65536
+PUBBENCH-VERIFY 51 38 151444259804 oom pages 65536
+PUBBENCH-VERIFY 52 19 100172076527 oom pages 65536
+PUBBENCH-VERIFY 53 4 132477421849 oom pages 65536
+PUBBENCH-VERIFY 54 29 105950022979 oom pages 65536
+PUBBENCH-VERIFY 55 61 130489716687 oom pages 65536
+PUBBENCH-VERIFY 56 22 63033447621 oom pages 65536
+PUBBENCH-VERIFY 57 53 96966742573 oom pages 65536
+PUBBENCH-VERIFY 58 9 140942422015 oom pages 65536
+PUBBENCH-VERIFY 59 7 130248188929 oom pages 65536
+PUBBENCH-VERIFY 60 10 163278122651 oom pages 65536
+PUBBENCH-VERIFY 61 13 135822291788 oom pages 65536
+PUBBENCH-VERIFY 62 34 129228367077 oom pages 65536
+PUBBENCH-VERIFY 63 67 182586382725 oom pages 65536
+PUBBENCH-VERIFY 64 71 137891230248 oom pages 65536
+PUBBENCH-SAMPLE n=366 t=10783491232491 phase=5 edge=- cpu_user=571 cpu_nice=0 cpu_sys=78801 cpu_idle=462961 cpu_iowait=1590400 cpu_irq=14023 cpu_softirq=1620 cpu_steal=22 vda_rd_ios=7755617 vda_rd_sec=62044954 vda_wr_ios=224263 vda_wr_sec=29573080 vm_pswpin=0 vm_pswpout=0 vm_zswpin=0 vm_zswpout=0 vm_zswpwb=0 vm_oom_kill=7 vm_pgsteal_kswapd=6254091 vm_pgsteal_direct=6624182 vm_pgscan_kswapd=17400454 vm_pgscan_direct=22168553 vm_pgfault=13028481 vm_pgmajfault=0 vm_workingset_refault_anon=7772740 vm_workingset_refault_file=217 vm_cpte_disk_refault=0 vm_swpout_zero=0 vm_swpin_zero=0 mi_MemTotal=2002632 mi_MemFree=53272 mi_MemAvailable=0 mi_SwapTotal=0 mi_SwapFree=0 mi_AnonPages=530536 mi_Shmem=2260 mi_Cached=2260 mi_Mlocked=9124 mi_Zswap=0 mi_Zswapped=0 mi_Cpte=1215335 mi_Cpted=18623132 mi_CpteSpill=3818240 mi_CpteSpillFile=6289920 psi_mem_some=308516251 psi_mem_full=306296575 psi_io_some=8115509185 psi_io_full=7940721709 fs_blocks=4084447 fs_bfree=2511064 fs_bavail=2297253 fs_bsize=4096 zram_orig=0 zram_compr=0 zram_memused=0 cpte_disk_entries=2563366 cpte_cons_w_used=0 cpte_chunks_freed=0 cpte_chunks=24 cpte_free_segs=9797 cpte_enabled=1 held_kb=19922944 apps_alive=76 apps_started=80 killed=4 kswapd_ticks=12492 prov_ticks=490 prov_uticks=70 drv_ticks=76

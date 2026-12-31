@@ -1,0 +1,1563 @@
+From a9fbeeba5fa2d8606a9b9513891fb3e4196210c2 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:22 +0000
+Subject: [PATCH 18/29] mm/cpte: disk GC and discard
+
+Freed disk objects leave holes in their segments, and a segment is only
+reused once all of its objects are gone.  Add the garbage collector
+that rewrites the live objects of sparse segments, so that the disk
+tier keeps free segments, and its accounting of the segments it frees
+and discards.
+
+A pass starts when the free segments fall below 10% of the usable
+attached segments and the fragmentation of the FULL segments is above
+25%.  The watermark is never lower than the stores' reserve plus two
+segments, so the stores keep their reserve.  A pass stops when the
+fragmentation is back at 20%, when the free segments are back at the
+watermark, or when no set of victims is left that gains a segment.
+These are constants, not tunables.
+
+A pass picks its victims as a set: at least two FULL segments, the
+sparsest first, each with live bytes below 75% of its capacity, whose
+live bytes together fit in one segment fewer than the set holds, so the
+pass frees at least one segment.  Segments of a chunk that is fenced or
+detaching, and quarantined segments, are never victims.  One work run
+takes at most 16 victims and then requeues itself.
+
+The pass moves objects with the same protocol as the spill mover.  For
+each object of a victim it claims the entry (LOCK and MOVE in one
+cmpxchg) only while the entry is DISK and its word names that exact
+location, and it releases the claim if the victim's segment was reused
+since it was read (the segment's generation and allocation sequence
+are compared, since the generation wraps).  The object is copied into
+the node's GC buffer under LOCK, and LOCK is dropped with MOVE kept.
+The GC buffer is written as one segment, and its completion worker
+commits each move: it takes LOCK with no pinner, frees an entry that
+died meanwhile, or points the word at the new location and moves the
+live bytes from the victim to the destination.  A victim becomes FREE
+when its last live object leaves (rule L7).  A failed GC write releases
+its moves, and the victims keep their objects: the GC buffer holds only
+copies, so it is never kept.  A victim that cannot be read, or whose
+objects fail the header check of the segment walk, is quarantined: the
+segment is reported (rate-limited), stays readable for its other
+objects, and is not picked as a victim again until it is reused.  A pass
+that finds more than 64 of its victims freed or reused under it backs
+off for 500 ms and resumes.  The work run also has a mode that takes
+every FULL segment of one named chunk as its victims, and the
+destination choice skips a chunk that is being drained; the entry for
+that mode comes with the consolidator in the next patch.
+
+The counters (passes and how they ended, victims, moved, abandoned and
+skipped objects, quarantined segments, discarded segments) are in
+debugfs.  The rules are documented in
+Documentation/admin-guide/mm/cpte.rst ("Disk tier"; "Locking and
+lifetime rules": L6, L7), added later in this series.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ mm/Makefile        |    1 +
+ mm/cpte_gc.c       | 1247 ++++++++++++++++++++++++++++++++++++++++++++
+ mm/cpte_internal.h |   10 +
+ mm/cpte_spill.c    |  164 ++++++
+ 4 files changed, 1422 insertions(+)
+ create mode 100644 mm/cpte_gc.c
+
+diff --git a/mm/Makefile b/mm/Makefile
+index bf7023a6e..904efb996 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -124,6 +124,7 @@ obj-$(CONFIG_CPTE)	+= cpte_ctab.o
+ obj-$(CONFIG_CPTE)	+= cpte.o
+ obj-$(CONFIG_CPTE)	+= cpte_spill.o
+ obj-$(CONFIG_CPTE)	+= cpte_shmem.o
++obj-$(CONFIG_CPTE)	+= cpte_gc.o
+ obj-$(CONFIG_CPTE_FILE)	+= cpte_file.o
+ obj-$(CONFIG_CPTE_FILE)	+= cpte_size.o
+ obj-$(CONFIG_GENERIC_EARLY_IOREMAP) += early_ioremap.o
+diff --git a/mm/cpte_gc.c b/mm/cpte_gc.c
+new file mode 100644
+index 000000000..15f42d632
+--- /dev/null
++++ b/mm/cpte_gc.c
+@@ -0,0 +1,1247 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * cpte disk GC.  The constants, the counters and their readouts
++ * (cpte/spill and cpte/stats).  The GC pass itself is in the steps that follow.
++ *
++ * The GC's three numbers are constants, not knobs (there is no user knob).  A test sees them
++ * through cpte/spill.
++ */
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/nodemask.h>
++#include <linux/seq_file.h>
++#include <linux/unaligned.h>
++#include "cpte_file.h"
++#include "cpte_internal.h"
++#include "internal.h"
++
++/* An estimate, not a measured value. */
++#define CPTE_GC_WATERMARK_PCT	10	/* free segments below this share of the attached ones */
++
++/*
++ * The watermark, in segments: a share of the usable attached segments, but never at or
++ * below the reserve plus 2.  The stores keep the free count at the reserve or above
++ * (cpte_seg_reserve), so a watermark at or below the reserve could never be crossed: a small tier
++ * (one 1 MiB chunk: 15 usable segments, 10% of them 1) never collected.
++ */
++#define GC_WM_FLOOR_OFF	0
++static unsigned long gc_watermark(unsigned long attached)
++{
++	unsigned long wm = attached * CPTE_GC_WATERMARK_PCT / 100;
++
++	if (GC_WM_FLOOR_OFF)
++		return wm;
++	return max(wm, (unsigned long)CPTE_GC_RESERVE_SEGS + 2);
++}
++/* fragmentation over the FULL segments above this starts a pass */
++#define CPTE_GC_TRIGGER_PCT	25
++#define CPTE_GC_STOP_PCT	20	/* a pass stops at or below this */
++#define CPTE_GC_VICTIMS_RUN	16	/* victims per work run, then the work requeues itself */
++/* a FULL segment is a victim below this share of its capacity */
++#define CPTE_GC_VICTIM_LIVE_PCT	75
++
++enum cpte_gc_stat {
++	CPTE_GC_SPILL_BYTES,	/* object bytes written by the spill and the direct stores */
++	/* object bytes rewritten by the GC or by a resubmit */
++	CPTE_GC_GC_BYTES,
++	CPTE_GC_VICTIMS,	/* victim segments picked */
++	CPTE_GC_MOVED,		/* objects retargeted to the destination */
++	CPTE_GC_ABANDONED,	/* moves abandoned at commit (PIN > 0) */
++	/*
++	 * the entry moved, died or names another location.  gc_skipped is the sum of
++	 * the reasons below and of CPTE_GC_COMMIT_DEAD (the commit's dead-since-claim path), each
++	 * counted once.
++	 */
++	CPTE_GC_SKIPPED,
++	/* a victim header failed its crc: the walk of that segment stops */
++	CPTE_GC_CRC_ERR,
++	CPTE_GC_FREED,		/* victim segments freed by a commit (the segment went FREE) */
++	/* Why gc_skipped, by the first check that failed (gc_skipped is their sum) */
++	CPTE_GC_SKIP_GONE,	/* no entry for the cid */
++	CPTE_GC_SKIP_STATE,	/* the entry is not DISK (faulted in, or in flight) */
++	CPTE_GC_SKIP_COUNT,	/* COUNT 0 (dead): the object is not wanted */
++	CPTE_GC_SKIP_LOC,	/* the word names another location (moved or reused) */
++	CPTE_GC_SKIP_CLAIM,	/* the claim failed: PIN, LOCK or MOVE is held */
++	/*
++	 * The victim's segment was reused between the read and the claim: the
++	 * location names an object of the new generation, not the snapshot's.
++	 */
++	CPTE_GC_SKIP_GEN,
++	/* COUNT went to 0 after the claim: the commit frees the object, no retarget */
++	CPTE_GC_COMMIT_DEAD,
++	/* FREE segments discarded by the discard worker */
++	CPTE_GC_DISCARD_SEGS,
++	/* A victim whose segment changed (freed or reused) between its pick and its read */
++	CPTE_GC_VICTIM_STALE,
++	/*
++	 * Segments quarantined (a crc failure): never a victim.  They are freed by live_sub
++	 * like any other; the mark is cleared when the segment is allocated again.
++	 */
++	CPTE_GC_QUARANTINED,
++	/*
++	 * A victim whose read failed.  Not stale: the segment is quarantined, and
++	 * the pass takes the next victim.
++	 */
++	CPTE_GC_READ_ERR,
++	/* The pass gave up after 64 stale victims; a work item ran after that */
++	CPTE_GC_STALE_CAP,
++	CPTE_GC_RESUME_CAP,
++	/* Claims made while the victim's generation differs */
++	CPTE_GC_REGEN_CLAIMS,
++	/*
++	 * How a pass starts and ends.  A pass starts when gc_running goes from false to
++	 * true (the trigger) and ends when it goes back to false.  A pass that
++	 * is only suspended (a stale cap, a buffer that could not open, a full buffer being
++	 * written) has not ended: its completion or a kick runs it on.  So starts == end_* + (1
++	 * if a pass is running).
++	 */
++	CPTE_GC_PASS_START,
++	CPTE_GC_PASS_START_KICK,
++	CPTE_GC_END_FRAG,
++	CPTE_GC_END_NOVICTIM,
++	/*
++	 * No destination: no chunk has a free segment, or the node the GC opens on has no stage
++	 * table.  Both end the pass; neither is retried at the back-off.
++	 */
++	CPTE_GC_END_NODEST,
++	/* The pass ended with no pair of victims that fits one segment (no gain). */
++	CPTE_GC_END_NOGAIN,
++	/* The pass ended because the free segments are back above the watermark. */
++	CPTE_GC_END_WM,
++	/* A set that a full buffer split (its victims go to a later batch). */
++	CPTE_GC_SET_PARTIAL,
++	/* A quarantine not made: the segment was reused since the victim's read */
++	CPTE_GC_QUAR_STALE,
++	/* A kick the walk window refused: the delayed kick was armed (once per window) */
++	CPTE_GC_KICK_DEFERRED,
++	/* a pass requeued because no GC buffer could be opened */
++	CPTE_GC_NOBUF,
++	/*
++	 * A drain of one chunk (gc_drain_pick).  It starts at gc_drain_start and ends
++	 * once: done (no used segment left, the mark stays), an abort (stuck, wm, nodest, fenced,
++	 * cancel: the mark is cleared), or gone (the mark was taken away: a store's fallback, or a
++	 * detach), or pressure (a consolidator's drain met activity; the mark is
++	 * cleared).  start == done + the aborts + end_gone + abort_pressure + (1 if a drain runs).
++	 * The order of DONE .. ABORT_PRESSURE is enum gc_drain_end's.
++	 */
++	CPTE_GC_DRAIN_START,
++	CPTE_GC_DRAIN_DONE,
++	CPTE_GC_DRAIN_ABORT_STUCK,
++	CPTE_GC_DRAIN_ABORT_WM,
++	CPTE_GC_DRAIN_ABORT_NODEST,
++	CPTE_GC_DRAIN_ABORT_FENCED,
++	CPTE_GC_DRAIN_ABORT_CANCEL,
++	CPTE_GC_DRAIN_END_GONE,
++	CPTE_GC_DRAIN_ABORT_PRESSURE,
++	/*
++	 * A store took a segment of a draining chunk because no other chunk had
++	 * one (stage_alloc_seg pass 2); that took the chunk's draining mark away.
++	 */
++	CPTE_GC_DRAIN_FALLBACK,
++	/* Drain runs whose live bytes did not fall (the stuck count rose) */
++	CPTE_GC_DRAIN_RESCANS,
++	CPTE_GC_DRAIN_RELEASED,
++	/* Drains the consolidator started; its ticks deferred on battery */
++	CPTE_GC_CONS_START,
++	CPTE_GC_CONS_BATTERY,
++	/*
++	 * The GC buffers a consolidator's drains submitted (the w_used window counts
++	 * each as CPTE_STAGE_BYTES), and the bios built for them at best effort level 7.
++	 */
++	CPTE_GC_CONS_BUFS,
++	CPTE_GC_CONS_LOWPRIO_BIOS,
++	/*
++	 * The chunks the shrink detached with a consolidator drain's done mark
++	 * (cpte_gc_note_cons_detach), since boot: spill/consolidator's chunks_freed.
++	 */
++	CPTE_GC_CONS_FREED,
++	/*
++	 * The segment writes submitted since boot, one per cpte_gc_note_write call, by the
++	 * class of its @gc: the rewrite class (gc_segs) and the first-write class (spill_segs).
++	 * spill/consolidator's gc_total_bytes and spill_total_bytes.
++	 */
++	CPTE_GC_GC_SEGS,
++	CPTE_GC_SPILL_SEGS,
++	CPTE_GC_ST_NR,
++};
++
++static const char * const cpte_gc_stat_name[CPTE_GC_ST_NR] = {
++	"spill_bytes",
++	"spill_gc_bytes",
++	"gc_victims",
++	"gc_moved",
++	"gc_abandoned",
++	"gc_skipped",
++	"gc_crc_err",
++	"gc_freed",
++	"gc_skip_gone",
++	"gc_skip_state",
++	"gc_skip_count",
++	"gc_skip_loc",
++	"gc_skip_claim",
++	"gc_skip_gen",
++	"gc_commit_dead",
++	"discard_segs",
++	"gc_victim_stale",
++	"gc_quarantined",
++	"gc_read_err",
++	"gc_stale_cap",
++	"gc_resume_after_cap",
++	"gc_regen_claims",
++	"gc_pass_start",
++	"gc_pass_start_kick",
++	"gc_end_frag",
++	"gc_end_novictim",
++	"gc_end_nodest",
++	"gc_end_nogain",
++	"gc_end_wm",
++	"gc_set_partial",
++	"gc_quarantine_stale",
++	"gc_kick_deferred",
++	"gc_nobuf",
++	"gc_drain_start",
++	"gc_drain_done",
++	"gc_drain_abort_stuck",
++	"gc_drain_abort_wm",
++	"gc_drain_abort_nodest",
++	"gc_drain_abort_fenced",
++	"gc_drain_abort_cancel",
++	"gc_drain_end_gone",
++	"gc_drain_abort_pressure",
++	"gc_drain_fallback",
++	"gc_drain_rescans",
++	"gc_drain_released",
++	"gc_cons_start",
++	"gc_cons_battery",
++	"gc_cons_bufs",
++	"gc_cons_lowprio_bios",
++	"gc_cons_freed",
++	"gc_segs",
++	"spill_segs",
++};
++
++static atomic_long_t cpte_gc_stat[CPTE_GC_ST_NR];
++
++/* One segment quarantined. */
++void cpte_gc_note_quarantine(void)
++{
++	atomic_long_inc(&cpte_gc_stat[CPTE_GC_QUARANTINED]);
++}
++
++/* A crc failure not quarantined: the victim's segment was reused since its read. */
++void cpte_gc_note_quar_stale(void)
++{
++	atomic_long_inc(&cpte_gc_stat[CPTE_GC_QUAR_STALE]);
++}
++
++/* One FREE segment discarded. */
++void cpte_gc_note_discard(void)
++{
++	atomic_long_inc(&cpte_gc_stat[CPTE_GC_DISCARD_SEGS]);
++}
++
++/*
++ * Object bytes (header and payload) written to the disk: the spill and direct stores (@gc
++ * false), or the GC and a kept buffer's resubmit (@gc true: a rewrite).  Also one segment
++ * write of the same class, whatever its fill (a segment write is CPTE_STAGE_BYTES).
++ */
++void cpte_gc_note_write(unsigned int bytes, bool gc)
++{
++	atomic_long_add(bytes, &cpte_gc_stat[gc ? CPTE_GC_GC_BYTES : CPTE_GC_SPILL_BYTES]);
++	atomic_long_inc(&cpte_gc_stat[gc ? CPTE_GC_GC_SEGS : CPTE_GC_SPILL_SEGS]);
++}
++
++void cpte_gc_stats_show(struct seq_file *m)
++{
++	int i;
++
++	for (i = 0; i < CPTE_GC_ST_NR; i++)
++		seq_printf(m, "%s %ld\n", cpte_gc_stat_name[i], atomic_long_read(&cpte_gc_stat[i]));
++	/* The identity: gc_skipped is the sum of the counts after it. */
++	seq_printf(m, "gc_skipped %ld = gone %ld + state %ld + count %ld + loc %ld + claim %ld + gen %ld + commit_dead %ld\n",
++		   atomic_long_read(&cpte_gc_stat[CPTE_GC_SKIPPED]),
++		   atomic_long_read(&cpte_gc_stat[CPTE_GC_SKIP_GONE]),
++		   atomic_long_read(&cpte_gc_stat[CPTE_GC_SKIP_STATE]),
++		   atomic_long_read(&cpte_gc_stat[CPTE_GC_SKIP_COUNT]),
++		   atomic_long_read(&cpte_gc_stat[CPTE_GC_SKIP_LOC]),
++		   atomic_long_read(&cpte_gc_stat[CPTE_GC_SKIP_CLAIM]),
++		   atomic_long_read(&cpte_gc_stat[CPTE_GC_SKIP_GEN]),
++		   atomic_long_read(&cpte_gc_stat[CPTE_GC_COMMIT_DEAD]));
++	/* The disk totals, all chunks and the usable ones (the trigger reads usable). */
++	{
++		struct cpte_disk_totals t;
++
++		cpte_spill_totals(&t);
++		seq_printf(m, "totals_all attached_segs %lu free_segs %lu\n",
++			   t.attached_segs, t.free_segs);
++		seq_printf(m, "totals_usable attached_segs %lu free_segs %lu\n",
++			   t.u_attached_segs, t.u_free_segs);
++	}
++	/*
++	 * Write amplification = spill_gc_bytes / spill_bytes, 3 decimals.
++	 * Both count the object bytes (header and payload) of the stage buffers at submit:
++	 * spill_bytes is every buffer the stores, the mover and the direct stores wrote (gc false);
++	 * spill_gc_bytes is the rewrite buffers: the GC's (gc true) and a resubmit's (a write
++	 * that rewrites objects already counted in spill_bytes).  The ratio is over the
++	 * cumulative counters since boot.
++	 */
++	{
++		unsigned long sb = atomic_long_read(&cpte_gc_stat[CPTE_GC_SPILL_BYTES]);
++		unsigned long gb = atomic_long_read(&cpte_gc_stat[CPTE_GC_GC_BYTES]);
++		unsigned long r = sb ? gb * 1000 / sb : 0;
++
++		seq_printf(m, "write_amp %lu.%03lu\n", r / 1000, r % 1000);
++	}
++}
++
++/* cpte/spill: the constants and the disk tier's numbers that the trigger reads. */
++void cpte_gc_spill_show(struct seq_file *m)
++{
++	struct cpte_disk_totals t;
++	unsigned long frag10;
++
++	cpte_spill_totals(&t);
++	/* Fragmentation over the FULL segments: 1 - live/used, in tenths of a percent. */
++	frag10 = t.full_bytes ? 1000 * (t.full_bytes - t.live_bytes) / t.full_bytes : 0;
++	seq_printf(m, "gc_watermark_pct %d gc_trigger_pct %d gc_stop_pct %d ",
++		   CPTE_GC_WATERMARK_PCT, CPTE_GC_TRIGGER_PCT, CPTE_GC_STOP_PCT);
++	seq_printf(m, "gc_victims_per_run %d gc_victim_live_pct %d\n",
++		   CPTE_GC_VICTIMS_RUN, CPTE_GC_VICTIM_LIVE_PCT);
++	seq_printf(m, "gc_watermark_segs %lu gc_free_segs %lu attached_segs %lu gc_reserve_segs %d\n",
++		   gc_watermark(t.u_attached_segs), t.free_segs, t.attached_segs,
++		   CPTE_GC_RESERVE_SEGS);
++	seq_printf(m, "gc_full_segs %lu gc_full_bytes %llu gc_live_bytes %llu ",
++		   t.full_segs, t.full_bytes, t.live_bytes);
++	seq_printf(m, "gc_frag_pct %lu.%lu\n", frag10 / 10, frag10 % 10);
++	/* The live bytes of every non-FREE segment, /proc/meminfo CpteSpill. */
++	seq_printf(m, "spill_live_bytes %llu\n", t.spill_live_bytes);
++	/* The usable chunks (not fenced, not detaching): what the trigger reads. */
++	frag10 = t.u_full_bytes ? 1000 * (t.u_full_bytes - t.u_live_bytes) / t.u_full_bytes : 0;
++	seq_printf(m, "gc_usable_attached_segs %lu gc_usable_free_segs %lu ",
++		   t.u_attached_segs, t.u_free_segs);
++	seq_printf(m, "gc_usable_full_bytes %llu gc_usable_live_bytes %llu ",
++		   t.u_full_bytes, t.u_live_bytes);
++	seq_printf(m, "gc_usable_frag_pct %lu.%lu\n", frag10 / 10, frag10 % 10);
++}
++
++/*
++ * The GC pass (the mover protocol, one rule for spill, GC and
++ * promotion).  Per object of a victim: a claim (LOCK|MOVE, one cmpxchg, ctab_claim_move) with the
++ * entry DISK and its word naming the object's exact location; the copy into the GC buffer under
++ * LOCK (cpte_gc_append, move mode: not live yet); LOCK dropped with MOVE kept.  The GC buffer is
++ * written as one segment; its completion (cpte_stage_done_work) commits the moves in process
++ * context (cpte_gc_commit): LOCK with PIN == 0, else abandon; a dead entry (COUNT 0) is freed; else
++ * the word is retargeted, the destination takes the object's live and the victim loses it.  The
++ * victim is freed by cpte_seg_live_sub when its live reaches 0 (L7, DISK).  A write error is
++ * handled by spill_write_failed: its moves are released (MOVE cleared), and the victim keeps its
++ * objects.
++ */
++
++#define CPTE_GC_VICTIM_BYTES	(CPTE_STAGE_BYTES * CPTE_GC_VICTIM_LIVE_PCT / 100)
++
++/* The pass's state: the flags and the victims of the open batch and of the batch in flight. */
++static DEFINE_SPINLOCK(cpte_gc_lock);
++static bool gc_running;
++static bool gc_inflight;
++/*
++ * The stale victims of the current pass.  The pass's stale cap bounds them: the 65th
++ * gives up the work run and the pass backs off (gc_capped), so one pass cannot spend unbounded
++ * work on victims that were freed or reused under it.  Per pass, not per work run: a work run
++ * takes at most CPTE_GC_VICTIMS_RUN victims, so a per-run count could never reach the cap.  Reset
++ * where a pass starts (gc_running goes false -> true, under cpte_gc_lock); gc_work_fn counts them.
++ *
++ * Locking: the reset is made only on the gc_running false -> true edge, under
++ * cpte_gc_lock.  The increment is made with no lock, and only in gc_work_fn.
++ * That is safe: the work item is not reentrant (one run at a time), and only
++ * gc_work_fn clears gc_running, without touching the count after that.  A
++ * change that breaks one of these needs a lock or an atomic.
++ */
++static unsigned int gc_pass_stale;
++/*
++ * The drain, a GC pass whose
++ * victims are every FULL segment of one named chunk, gc_drain_id (~0U: no drain).  Under
++ * cpte_gc_lock: the id, the sequence of the drain (each start takes a new one, so a work run that
++ * outlived its drain cannot end the next; never 0, and it is t's mark, fc->draining, so
++ * such a run cannot unmark the next either), the rescans counted since L_t last fell
++ * (gc_drain_rescans) and the jiffies of the start, of that fall or of the last counted rescan
++ * (gc_drain_stamp; a rescan counts once CPTE_GC_DRAIN_RESCAN_MS have passed since it, so
++ * a kick's run in between does not), L_t at the last run, and how the last drain ended (enum
++ * gc_drain_end, GC_DRAIN_NONE before the first).
++ * A drain is a pass: gc_running is set while it runs, so no normal pass starts beside it, and
++ * gc_running with gc_drain_id set means the work runs in drain mode.  gc_drain_id set with
++ * gc_running clear is a start in progress (the mark not set yet): nothing starts a pass then.
++ */
++enum gc_drain_end {
++	GC_DRAIN_DONE,
++	GC_DRAIN_STUCK,
++	GC_DRAIN_WM,
++	GC_DRAIN_NODEST,
++	GC_DRAIN_FENCED,
++	GC_DRAIN_CANCEL,
++	GC_DRAIN_GONE,
++	GC_DRAIN_PRESSURE,
++	GC_DRAIN_NONE,
++};
++
++static u32 gc_drain_id = ~0U;
++static u32 gc_drain_seq;
++/*
++ * The consolidator: whether the running drain is the sizing tick's
++ * (cpte_size.c), and the rest stamp its rest gate read (gc_drain_rest0, the start's
++ * rest0); set with the start and cleared at its end, under cpte_gc_lock.
++ * gc_drain_end_seq is the sequence of the last drain that ended, so the tick can tell its own
++ * drain's end (cpte_gc_drain_ended).  gc_cons_battery is the tick's stop reading while a
++ * drain runs (cpte_gc_cons_power): battery or the consolidator off.  Lock-free, a
++ * tick late at worst.
++ */
++static bool gc_drain_auto;
++static unsigned long gc_cons_next;	/* jiffies: the auto drain's next buffer, not before */
++struct gc_mark {
++	u32 fchunk;
++	u32 seg;
++};
++
++static struct gc_mark gc_cur[CPTE_GC_VICTIMS_RUN];
++static struct gc_mark gc_fly[CPTE_GC_VICTIMS_RUN];
++static unsigned int gc_ncur, gc_nfly;
++/*
++ * A work run is past its entry check (gc_work_run) and owns gc_cur, gc_dest and gc_buf
++ * until it returns.  Under cpte_gc_lock; set by the run's entry, cleared by gc_work_fn after it.
++ */
++static bool gc_in_run;
++/*
++ * The sequence of a drain cancelled while a work run was in progress, 0 for none.  The
++ * run owns gc_cur and gc_buf, so the cancel leaves the end to the run's exit (gc_work_fn), which
++ * ends that drain unless it ended on its own meanwhile.  Under cpte_gc_lock.
++ */
++static u32 gc_drain_cancel_seq;
++static u32 gc_dest;		/* the chunk the open GC buffer writes to (any with room) */
++static struct cpte_stage *gc_buf;	/* the open GC buffer; only the GC work uses it */
++/* The read buffers (cpte_gc_init), and gc_ready once they exist. */
++static struct page *gc_pages[CPTE_FILE_SEG_PAGES];
++static u8 *gc_rbuf;		/* CPTE_STAGE_BYTES: the victim segment, copied from gc_pages */
++static bool gc_ready;
++static unsigned long gc_walk_next;	/* jiffies: the next fragmentation walk from cpte_gc_kick */
++/*
++ * A kick inside the walk window does nothing, and no later kick may come
++ * while the tier is idle (the last free before an idle period).  A kick refused only by the
++ * window arms one delayed kick at gc_walk_next; queue_delayed_work on the pending work is a
++ * no-op, so one per window.
++ */
++static void gc_kick_defer_fn(struct work_struct *w);
++static DECLARE_DELAYED_WORK(gc_kick_defer_work, gc_kick_defer_fn);
++#define GC_WALK_WINDOW_MS	CPTE_STAGE_FLUSH_MS
++
++static void gc_work_fn(struct work_struct *w);
++static DECLARE_WORK(cpte_gc_work, gc_work_fn);
++
++/*
++ * A pass capped by stale victims resumes after a back-off, and so does a running
++ * pass whose batch found no GC buffer.  Either leaves gc_running set, and no completion
++ * kicks the worker when its batch submits nothing.  A pass ends when fragmentation is at the
++ * stop level, when free segments are back at the watermark, or when no victim is left; a capped
++ * pass or a pass without a buffer is none of these, so it resumes.  500 ms: a stale victim was
++ * freed or reused between its pick and its read.  The back-off bounds only this self-requeue, which
++ * runs at most twice a second; kicks resume a running pass as before (cpte_gc_kick queues the work
++ * when gc_running && !gc_inflight), and nothing rate-limits them.  Not the walk window
++ * (CPTE_STAGE_FLUSH_MS, 50 ms), and not gc_kick_defer_work: its kick is gated by the walk
++ * window and counted in CPTE_GC_KICK_DEFERRED.  A normal pass's empty batch
++ * (every claim refused) resumes after it too, queued directly (gc_work_run).
++ */
++#define GC_CAP_BACKOFF_MS	500
++
++static void gc_cap_resume_fn(struct work_struct *w)
++{
++	cpte_spill_queue_work(&cpte_gc_work);
++}
++
++static DECLARE_DELAYED_WORK(gc_cap_resume_work, gc_cap_resume_fn);
++/* An auto drain's run that the R_max gate deferred runs again at gc_cons_next. */
++static DECLARE_DELAYED_WORK(gc_cons_rate_work, gc_cap_resume_fn);
++
++static void gc_backoff_requeue(void)
++{
++	/* queue_delayed_work on a pending timer keeps its time: it fires within the back-off. */
++	cpte_spill_queue_delayed(&gc_cap_resume_work, msecs_to_jiffies(GC_CAP_BACKOFF_MS));
++}
++
++static bool gc_marked(u32 fchunk, u32 seg)
++{
++	unsigned int i;
++
++	for (i = 0; i < gc_ncur; i++)
++		if (gc_cur[i].fchunk == fchunk && gc_cur[i].seg == seg)
++			return true;
++	for (i = 0; i < gc_nfly; i++)
++		if (gc_fly[i].fchunk == fchunk && gc_fly[i].seg == seg)
++			return true;
++	return false;
++}
++
++static bool gc_skip(u32 fchunk, u32 seg)
++{
++	bool skip;
++
++	spin_lock(&cpte_gc_lock);
++	skip = gc_marked(fchunk, seg);
++	spin_unlock(&cpte_gc_lock);
++	return skip;
++}
++
++/*
++ * The rule is the usable chunks: a fenced or detaching chunk's segments are no
++ * pass's to take.
++ */
++#define GC_TOTALS_ALL	0
++
++/* The totals the trigger and the stop read. */
++struct gc_view {
++	unsigned long attached, free;
++	unsigned long long full, live;
++};
++
++static void gc_view_of(const struct cpte_disk_totals *t, struct gc_view *v)
++{
++	if (GC_TOTALS_ALL) {
++		v->attached = t->attached_segs;
++		v->free = t->free_segs;
++		v->full = t->full_bytes;
++		v->live = t->live_bytes;
++	} else {
++		v->attached = t->u_attached_segs;
++		v->free = t->u_free_segs;
++		v->full = t->u_full_bytes;
++		v->live = t->u_live_bytes;
++	}
++}
++
++/* The fragmentation over the FULL segments, in tenths of a percent (1 - live/used). */
++static unsigned long long gc_frag10(unsigned long long full, unsigned long long live)
++{
++	return full ? 1000 * (full - live) / full : 0;
++}
++
++/*
++ * The trigger: the free segments below the watermark and the fragmentation above the
++ * trigger.
++ */
++static bool gc_trigger(const struct cpte_disk_totals *t)
++{
++	struct gc_view v;
++
++	gc_view_of(t, &v);
++	if (!v.full)
++		return false;
++	return v.free < gc_watermark(v.attached) &&
++	       gc_frag10(v.full, v.live) > 10 * CPTE_GC_TRIGGER_PCT;
++}
++
++/* A pass stops at the stop fragmentation (or earlier, see the work: no victim left). */
++static bool gc_stop_now(const struct cpte_disk_totals *t)
++{
++	struct gc_view v;
++
++	gc_view_of(t, &v);
++	return gc_frag10(v.full, v.live) <= 10 * CPTE_GC_STOP_PCT;
++}
++
++/*
++ * The watermark from O(1) counters.  The kick runs on every new segment and every scan;
++ * the fragmentation walk (cpte_spill_totals) is O(segments), so it runs only below the watermark
++ * and at most once per spill tick.
++ */
++static bool gc_below_watermark(void)
++{
++	/* The fenced chunks leave the attached count as they leave the free one. */
++	long free = atomic_long_read(&cpte_disk_free_segs) - (long)cpte_disk_fenced_free();
++	long attached = atomic_long_read(&cpte_disk_attached_segs) - (long)cpte_disk_fenced_segs();
++
++	/*
++	 * No usable chunk is attached.  The floor of the watermark
++	 * would make 0 < 4 true, and a kick with nothing attached would start a pass.
++	 */
++	if (attached <= 0)
++		return false;
++	return free < (long)gc_watermark((unsigned long)attached);
++}
++
++static void gc_kick_defer_fn(struct work_struct *w)
++{
++	cpte_gc_kick();
++}
++
++/*
++ * The trigger, at the points where the tier moves its objects (cpte_spill_scan, the completion
++ * of a write).  Starts the pass once; the work requeues itself while it runs.
++ */
++void cpte_gc_kick(void)
++{
++	struct cpte_disk_totals t;
++	bool walk = false, start = false;
++
++	if (!READ_ONCE(gc_ready))
++		return;
++	spin_lock(&cpte_gc_lock);
++	if (!gc_running && gc_below_watermark()) {
++		if (time_after_eq(jiffies, gc_walk_next)) {
++			gc_walk_next = jiffies + msecs_to_jiffies(GC_WALK_WINDOW_MS);
++			walk = true;
++		} else if (cpte_spill_queue_delayed(&gc_kick_defer_work, gc_walk_next - jiffies)) {
++			/*
++			 * Refused by the window only.  The trigger may hold now, and no
++			 * other kick comes while the tier is idle: one delayed kick at the
++			 * window's end.
++			 */
++			atomic_long_inc(&cpte_gc_stat[CPTE_GC_KICK_DEFERRED]);
++		}
++	}
++	spin_unlock(&cpte_gc_lock);
++	if (walk)
++		cpte_spill_totals(&t);
++	spin_lock(&cpte_gc_lock);
++	/* Not while a drain is being started (gc_drain_id set, gc_running not yet). */
++	if (walk && !gc_running && gc_drain_id == ~0U && gc_trigger(&t)) {
++		gc_running = true;
++		gc_pass_stale = 0;	/* A new pass has its own stale budget */
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_PASS_START]);
++		start = true;
++	}
++	if (gc_running && !gc_inflight)
++		start = true;
++	spin_unlock(&cpte_gc_lock);
++	if (start)
++		cpte_spill_queue_work(&cpte_gc_work);
++}
++
++/*
++ * The worker's read buffers are allocated once, at init, not per victim.
++ * One pass runs at a time, so one set serves every victim; the worker runs in WQ_MEM_RECLAIM, when
++ * memory is short, and must not allocate there.  A failed allocation leaves the GC off, with a log
++ * line; the tier works without it.
++ */
++int cpte_gc_init(void)
++{
++	int i;
++
++	gc_rbuf = kvmalloc(CPTE_STAGE_BYTES, GFP_KERNEL);
++	for (i = 0; gc_rbuf && i < CPTE_FILE_SEG_PAGES; i++) {
++		gc_pages[i] = alloc_page(GFP_KERNEL);
++		if (!gc_pages[i])
++			break;
++	}
++	if (!gc_rbuf || !gc_pages[CPTE_FILE_SEG_PAGES - 1]) {
++		for (i = 0; i < CPTE_FILE_SEG_PAGES; i++) {
++			if (gc_pages[i])
++				__free_page(gc_pages[i]);
++			gc_pages[i] = NULL;
++		}
++		kvfree(gc_rbuf);
++		gc_rbuf = NULL;
++		pr_warn("cpte: disk GC off: no read buffers at init\n");
++		return -ENOMEM;
++	}
++	WRITE_ONCE(gc_ready, true);
++	return 0;
++}
++
++/* Reads the victim segment into gc_rbuf (CPTE_STAGE_BYTES): the file's pages, copied. */
++static int gc_read_segment(u32 fchunk, u32 seg)
++{
++	return cpte_seg_read(fchunk, seg, gc_pages, gc_rbuf);
++}
++
++enum gc_res { GC_MOVED, GC_SKIPPED, GC_FULL };
++
++/* One object of a victim: the claim, the location check under LOCK, the copy into the GC buffer. */
++/* A skipped object: counted in gc_skipped and in its reason (the first check that failed). */
++static enum gc_res gc_skipped_for(enum cpte_gc_stat why)
++{
++	atomic_long_inc(&cpte_gc_stat[why]);
++	atomic_long_inc(&cpte_gc_stat[CPTE_GC_SKIPPED]);
++	return GC_SKIPPED;
++}
++
++/*
++ * A location names no generation.  A new object at the same
++ * (segment, offset, clen, raw) after a reuse matches the location, and the cid can be the same, so
++ * the snapshot's bytes would be copied over the new object.  Under LOCK|MOVE the word is fixed, and
++ * C's units are in V's live (L7); MOVE holds off V's free (L3).  So V is not FREE, and not reused,
++ * from here to the commit: the generation and the sequence that equal gen0 and seq0 here are the
++ * allocation the snapshot was read in (the sequence, since the generation wraps).  Any other
++ * one means the reuse came before this check, so the claim is released.
++ */
++static enum gc_res gc_move_one(u32 cid, const struct cpte_disk_loc *want, const void *payload,
++			       int gen0, u32 seq0)
++{
++	struct ctab_entry *e;
++	struct cpte_disk_loc cur;
++	unsigned long w1;
++	long dw;
++	u32 seqc = 0;
++	int gen;
++
++	rcu_read_lock();
++	e = ctab_lookup(cid);
++	if (!e) {
++		rcu_read_unlock();
++		return gc_skipped_for(CPTE_GC_SKIP_GONE);
++	}
++	w1 = atomic_long_read(&e->w1);
++	cur = cpte_disk_decode(READ_ONCE(e->w0));
++	if (cw1_state(w1) != CST_DISK) {
++		rcu_read_unlock();
++		return gc_skipped_for(CPTE_GC_SKIP_STATE);
++	}
++	if (cw1_count(w1) == 0) {
++		rcu_read_unlock();
++		return gc_skipped_for(CPTE_GC_SKIP_COUNT);
++	}
++	if (!cpte_disk_loc_same(&cur, want)) {
++		rcu_read_unlock();
++		return gc_skipped_for(CPTE_GC_SKIP_LOC);
++	}
++	if (!ctab_claim_move(e, CST_DISK)) {
++		rcu_read_unlock();
++		return gc_skipped_for(CPTE_GC_SKIP_CLAIM);
++	}
++	/* MOVE keeps the entry, and so its chunk, alive after the unlock (L3). */
++	rcu_read_unlock();
++	/* Under LOCK|MOVE the word cannot change: a move needs MOVE. */
++	cur = cpte_disk_decode(READ_ONCE(e->w0));
++	if (!cpte_disk_loc_same(&cur, want)) {
++		if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++			cpte_entry_free(cid, e);
++		return gc_skipped_for(CPTE_GC_SKIP_LOC);
++	}
++	gen = cpte_seg_full_id(want->fchunk, want->segment, &seqc);
++	if (!cpte_seg_id_same(gen, seqc, gen0, seq0, true)) {
++		if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++			cpte_entry_free(cid, e);
++		return gc_skipped_for(CPTE_GC_SKIP_GEN);
++	}
++	dw = cpte_gc_append(gc_buf, cid, want->raw, payload, want->clen);
++	if (dw < 0) {
++		if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++			cpte_entry_free(cid, e);
++		return GC_FULL;
++	}
++	/* The copy is in the buffer: LOCK off, MOVE kept until the commit. */
++	ctab_release_bits(e, CW1_LOCK);
++	return GC_MOVED;
++}
++
++/*
++ * The commit, in the completion worker (process context; never under PTL or in end_io), per move.
++ * Abandon when a pinner appeared; free when the entry died; else retarget the word,
++ * add the object to the destination's live, and remove it from the victim's (its word named the
++ * victim until now).
++ */
++void cpte_gc_commit(struct cpte_stage *b)
++{
++	u32 i;
++
++	for (i = 0; i < b->npend; i++) {
++		u32 cid = b->pend[i].cid;
++		unsigned long dw = b->pend[i].dw;
++		struct ctab_entry *e;
++		struct cpte_disk_loc old, nw;
++		struct cpte_fchunk *fc_old;
++
++		rcu_read_lock();
++		e = ctab_lookup(cid);
++		rcu_read_unlock();
++		if (!ctab_lock_for_commit(e)) {
++			atomic_long_inc(&cpte_gc_stat[CPTE_GC_ABANDONED]);
++			if (ctab_release_bits(e, CW1_MOVE) == CPUT_FREE)
++				cpte_entry_free(cid, e);
++			continue;
++		}
++		if (cw1_count(atomic_long_read(&e->w1)) == 0) {
++			/* Dead since the claim: the copy is dead from birth, never counted. */
++			atomic_long_inc(&cpte_gc_stat[CPTE_GC_SKIPPED]);
++			atomic_long_inc(&cpte_gc_stat[CPTE_GC_COMMIT_DEAD]);
++			if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++				cpte_entry_free(cid, e);
++			continue;
++		}
++		old = cpte_disk_decode(READ_ONCE(e->w0));
++		nw = cpte_disk_decode(dw);
++		rcu_read_lock();
++		fc_old = cpte_fchunk_lookup(old.fchunk);
++		rcu_read_unlock();
++		WRITE_ONCE(e->w0, dw);
++		cpte_seg_live_add(b->fc, b->seg, CPTE_OBJ_HDR_BYTES + nw.clen);
++		if (fc_old) {
++			/*
++			 * The count is this call's: the segment this sub made FREE.
++			 * A free or an allocation of another segment in the chunk does not count.
++			 */
++			if (cpte_seg_live_sub(fc_old, old.segment,
++					      CPTE_OBJ_HDR_BYTES + old.clen, NULL))
++				atomic_long_inc(&cpte_gc_stat[CPTE_GC_FREED]);
++		}
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_MOVED]);
++		if (ctab_release_bits(e, CW1_LOCK | CW1_MOVE) == CPUT_FREE)
++			cpte_entry_free(cid, e);
++	}
++	b->npend = 0;
++}
++
++/*
++ * The completion of a GC buffer, whether it committed or failed: the batch is no longer in
++ * flight.
++ */
++void cpte_gc_batch_done(void)
++{
++	spin_lock(&cpte_gc_lock);
++	gc_inflight = false;
++	gc_nfly = 0;
++	spin_unlock(&cpte_gc_lock);
++}
++
++/*
++ * One victim: walk its headers and move each object.  Returns true when the GC buffer is
++ * full: the victim is partly moved and the batch ends (the rest is picked again next pass).
++ */
++static bool gc_last_stale;	/* set by gc_victim: its read was stale */
++static bool gc_last_bad;	/* Set by gc_victim: its read failed (quarantined) */
++/*
++ * The last work run of the current pass gave up at the stale cap.
++ */
++static bool gc_capped;
++
++/* The walk's state for one victim (gc_walk_obj): its identity, and whether the batch filled. */
++struct gc_walk {
++	u32 fchunk, seg;
++	int gen0;
++	u32 seq0;
++	bool full;
++};
++
++/*
++ * cpte_seg_walk's visitor: moves one object of the victim.  False (stop) when the GC buffer is
++ * full.
++ */
++static bool gc_walk_obj(u32 cid, u32 off, u32 clen, bool raw, const u8 *payload, void *arg)
++{
++	struct gc_walk *w = arg;
++	struct cpte_disk_loc want = { .fchunk = w->fchunk, .segment = w->seg, .offset = off,
++				      .clen = clen, .raw = raw };
++
++	if (gc_move_one(cid, &want, payload, w->gen0, w->seq0) != GC_FULL)
++		return true;
++	w->full = true;
++	return false;
++}
++
++static bool gc_victim(u32 fchunk, u32 seg)
++{
++	u8 *buf = gc_rbuf;
++	int gen0, gen1, ret;
++	u32 seq0 = 0, seq1 = 0;
++
++	/*
++	 * The victim was picked under RCU, and the read comes later.  Between the two the
++	 * segment can go FREE and be reused (a write in flight).  So the read is checked: FULL with
++	 * the same generation and sequence before and after it (both change at every allocation;
++	 * the sequence is the one that cannot wrap).  Else the read is stale, and the victim
++	 * is dropped.
++	 */
++	gen0 = cpte_seg_full_id(fchunk, seg, &seq0);
++	gc_last_stale = true;
++	gc_last_bad = false;
++	if (gen0 < 0) {
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_VICTIM_STALE]);
++		return false;
++	}
++	ret = gc_read_segment(fchunk, seg);
++	/*
++	 * A read error is not stale.  The segment is quarantined (gc_bad: never a
++	 * victim again until it is reused); its objects are freed by their own deaths, and the pass
++	 * takes the next victim.  A persistent error must not be picked again (the livelock).
++	 */
++	if (ret) {
++		gc_last_stale = false;
++		gc_last_bad = true;
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_READ_ERR]);
++		cpte_gc_quarantine(fchunk, seg, gen0, seq0);
++		return false;
++	}
++	gen1 = cpte_seg_full_id(fchunk, seg, &seq1);
++	if (!cpte_seg_id_same(gen1, seq1, gen0, seq0, false)) {
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_VICTIM_STALE]);
++		return false;
++	}
++	gc_last_stale = false;
++	atomic_long_inc(&cpte_gc_stat[CPTE_GC_VICTIMS]);
++	{
++		struct gc_walk w = { .fchunk = fchunk, .seg = seg, .gen0 = gen0, .seq0 = seq0 };
++		u32 off = 0;
++
++		/* A bad header quarantines the victim; GC_FULL stops the walk without one. */
++		if (cpte_seg_walk(buf, &off, gc_walk_obj, &w) == CPTE_WALK_BAD) {
++			atomic_long_inc(&cpte_gc_stat[CPTE_GC_CRC_ERR]);
++			cpte_gc_quarantine(fchunk, seg, gen0, seq0);
++		}
++		return w.full;
++	}
++}
++
++/* Seals the open GC buffer and writes it; its completion commits or fails the moves. */
++static void gc_submit_batch(void)
++{
++	struct cpte_stage *b = gc_buf;
++	unsigned int i;
++	bool cons;
++	int ret;
++
++	spin_lock(&cpte_gc_lock);
++	gc_inflight = true;
++	for (i = 0; i < gc_ncur; i++)
++		gc_fly[i] = gc_cur[i];
++	gc_nfly = gc_ncur;
++	gc_ncur = 0;
++	/*
++	 * A consolidator's buffer.  Set before the flush, which takes b->lock, so
++	 * cpte_stage_submit (and its -ENOMEM resubmit from the node tick) reads it.
++	 */
++	cons = gc_drain_auto;
++	b->cons = cons;
++	if (cons)
++		gc_cons_submit_locked();
++	spin_unlock(&cpte_gc_lock);
++	if (cons)
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_CONS_BUFS]);
++	gc_buf = NULL;
++	ret = cpte_stage_flush(b);
++	/* -ENOMEM: the tick submits the buffer again (submit_retry). */
++	WARN_ONCE(ret && ret != -ENOMEM, "cpte gc: flush of the GC buffer failed: %d\n", ret);
++}
++
++/* The pass: up to CPTE_GC_VICTIMS_RUN victims into one GC buffer, then the buffer is written. */
++/*
++ * The set rule.
++ */
++
++static unsigned int gc_set_min(void)
++{
++	return 2;
++}
++
++/* Whether the n victims (lowest live first) with live sum @sum may be a set. */
++static bool gc_set_fits(unsigned int n, u32 sum)
++{
++	return n >= 2 && sum <= (u64)(n - 1) * CPTE_STAGE_BYTES;
++}
++
++/* One run of the GC work; gc_in_run is set from its entry check on (see gc_work_fn). */
++static void gc_work_run(void)
++{
++	struct cpte_disk_totals t;
++	bool full = false, no_victim = false, exhausted;
++	bool drop[CPTE_GC_VICTIMS_RUN] = { false };
++	unsigned int n = 0, picked = 0, i, done = 0;
++	unsigned long now, wait = 0;
++	u32 sum = 0, drain, dseq;
++
++	spin_lock(&cpte_gc_lock);
++	if (!gc_running || gc_inflight) {
++		spin_unlock(&cpte_gc_lock);
++		return;
++	}
++	gc_in_run = true;
++	drain = gc_drain_id;
++	dseq = gc_drain_seq;
++	/* One reading of jiffies, so the wait is the gap the test saw. */
++	now = jiffies;
++	if (drain != ~0U && gc_drain_auto && time_before(now, gc_cons_next))
++		wait = gc_cons_next - now;
++	spin_unlock(&cpte_gc_lock);
++	if (gc_capped) {
++		/* A work item ran after the cap (by a kick or a completion) */
++		gc_capped = false;
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_RESUME_CAP]);
++	}
++	/*
++	 * A drain picks its own victims, and has its own ends; the batch below is the
++	 * normal pass's (claim, copy, commit and abandon unchanged).  no_victim stays false:
++	 * a drain is never exhausted by its batch, only by its next run.
++	 */
++	if (drain != ~0U) {
++		/*
++		 * The R_max gate: a consolidator's drain picks no victim before gc_cons_next
++		 * (its last buffer's submit and CPTE_STAGE_BYTES / R_max); the run comes back then.
++		 * A kick in between finds the gate again.
++		 */
++		if (wait) {
++			cpte_spill_queue_delayed(&gc_cons_rate_work, wait);
++			return;
++		}
++		n = gc_drain_pick(drain, dseq);
++		if (!n)
++			return;
++		goto batch;
++	}
++	cpte_spill_totals(&t);
++	if (gc_stop_now(&t) || !gc_below_watermark()) {
++		/*
++		 * The pass is over: the fragmentation is at the stop level, or the free segments
++		 * are back above the watermark (a pass needs both conditions to start, so both
++		 * end it).  Each stop is counted on its own.
++		 */
++		atomic_long_inc(&cpte_gc_stat[gc_stop_now(&t) ? CPTE_GC_END_FRAG : CPTE_GC_END_WM]);
++		spin_lock(&cpte_gc_lock);
++		gc_running = false;
++		spin_unlock(&cpte_gc_lock);
++		return;
++	}
++
++	/*
++	 * As gc_drain_pick, the marks an empty batch left in gc_cur (each claim refused)
++	 * are dropped before the pick; no batch is open or in flight here: the entry check needs
++	 * !gc_inflight.  Kept, the pick would append to them and, with CPTE_GC_VICTIMS_RUN of
++	 * them, end the pass at its first victim.
++	 */
++	spin_lock(&cpte_gc_lock);
++	gc_ncur = 0;
++	spin_unlock(&cpte_gc_lock);
++	/*
++	 * A set is n >= 2 victims, lowest live first, whose live fits
++	 * in n - 1 segments.  The set is picked first and moved only if taken: a lone victim moves
++	 * its object into a new segment and frees nothing.
++	 * The live of an object counts its 16-byte rounding, which is more than the buffer's fill,
++	 * so the test is conservative.  The largest n that fits is taken; the victims picked after
++	 * it are dropped from the batch and picked again by a later pass.
++	 */
++	while (picked < CPTE_GC_VICTIMS_RUN) {
++		u32 fchunk, seg, live;
++
++		if (!cpte_spill_victim(&fchunk, &seg, &live, CPTE_GC_VICTIM_BYTES, gc_skip, ~0U)) {
++			no_victim = true;
++			break;
++		}
++		spin_lock(&cpte_gc_lock);
++		if (WARN_ON_ONCE(gc_ncur >= CPTE_GC_VICTIMS_RUN)) {
++			spin_unlock(&cpte_gc_lock);
++			break;
++		}
++		gc_cur[gc_ncur].fchunk = fchunk;
++		gc_cur[gc_ncur].seg = seg;
++		gc_ncur++;
++		spin_unlock(&cpte_gc_lock);
++		sum += live;
++		picked++;
++		if (gc_set_fits(picked, sum))
++			n = picked;
++	}
++	if (n < picked) {
++		/* Picked but not in the set: not moved, and victims remain for a later pass. */
++		spin_lock(&cpte_gc_lock);
++		gc_ncur = n;
++		spin_unlock(&cpte_gc_lock);
++		no_victim = false;
++	}
++	if (n < gc_set_min()) {
++		/* No set fits: no gain, so the pass ends (the set is dropped). */
++		spin_lock(&cpte_gc_lock);
++		gc_ncur = 0;
++		gc_running = false;
++		spin_unlock(&cpte_gc_lock);
++		atomic_long_inc(&cpte_gc_stat[picked ? CPTE_GC_END_NOGAIN : CPTE_GC_END_NOVICTIM]);
++		return;
++	}
++batch:
++	/*
++	 * The GC opens on first_online_node, and a node with no stage table (a lower node
++	 * hot-added after init, say) never gets one.  Retrying at the back-off would not change
++	 * that, so the pass ends here; a later kick starts a new pass, counted on its own.  A full
++	 * buffer or a busy node is different: those are no-buffer requeues (gc_nobuf).
++	 */
++	if (!cpte_spill_has_stage(first_online_node)) {
++		if (drain != ~0U) {
++			spin_lock(&cpte_gc_lock);
++			gc_ncur = 0;
++			spin_unlock(&cpte_gc_lock);
++			gc_drain_end(drain, dseq, GC_DRAIN_NODEST);
++			return;
++		}
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_END_NODEST]);
++		spin_lock(&cpte_gc_lock);
++		gc_ncur = 0;
++		gc_running = false;
++		spin_unlock(&cpte_gc_lock);
++		return;
++	}
++	/* The destination skips a draining chunk, the drained one included. */
++	gc_dest = cpte_spill_dest_from(0);
++	if (gc_dest == ~0U) {
++		if (drain != ~0U) {
++			spin_lock(&cpte_gc_lock);
++			gc_ncur = 0;
++			spin_unlock(&cpte_gc_lock);
++			gc_drain_end(drain, dseq, GC_DRAIN_NODEST);
++			return;
++		}
++		/* The destination: no chunk has a free segment.  The pass ends. */
++		spin_lock(&cpte_gc_lock);
++		gc_ncur = 0;
++		gc_running = false;
++		spin_unlock(&cpte_gc_lock);
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_END_NODEST]);
++		return;
++	}
++		gc_buf = cpte_gc_open_buf(first_online_node, gc_dest);
++	if (!gc_buf) {
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_NOBUF]);
++		/*
++		 * No GC buffer (see cpte_gc_open_buf: no FREE buffer on the node, or no
++		 * free segment on the destination; a missing stage node ends the pass above).
++		 * Nothing is in flight, so no GC completion kicks the pass: it resumes after the
++		 * back-off, as a capped pass does.
++		 */
++		spin_lock(&cpte_gc_lock);
++		gc_ncur = 0;
++		spin_unlock(&cpte_gc_lock);
++		gc_backoff_requeue();
++		return;
++	}
++
++	for (i = 0; i < n && !full; i++) {
++		u32 fchunk, seg;
++
++		spin_lock(&cpte_gc_lock);
++		fchunk = gc_cur[i].fchunk;
++		seg = gc_cur[i].seg;
++		spin_unlock(&cpte_gc_lock);
++		done = i + 1;
++		full = gc_victim(fchunk, seg);
++		if (gc_last_bad) {
++			/* A quarantined victim moved nothing: it leaves the batch. */
++			drop[i] = true;
++			continue;
++		}
++		/*
++		 * A stale victim (freed or reused between pick and read) moved nothing: it
++		 * leaves the batch.  The pass gives up after 64 of them (per pass, not per
++		 * work run; gc_pass_stale is reset when the pass starts).  A pass that resumes
++		 * after its cap has spent its budget, so its next stale victim caps it again.
++		 */
++		if (gc_last_stale) {
++			drop[i] = true;
++			if (++gc_pass_stale > 64) {
++				atomic_long_inc(&cpte_gc_stat[CPTE_GC_STALE_CAP]);
++				gc_capped = true;
++				break;
++			}
++		}
++	}
++	if (full && done < n)
++		atomic_long_inc(&cpte_gc_stat[CPTE_GC_SET_PARTIAL]);
++	/*
++	 * The pass is exhausted when every candidate was in this set and the whole set moved.
++	 * A set the buffers split (done < n) leaves victims for the next batch: the pass goes on.
++	 * A capped pass is not exhausted, even when the stale victim was the last of the
++	 * set: a stale victim is not "no victim", so the pass resumes after its back-off.
++	 */
++	exhausted = no_victim && done == n && !gc_capped;
++	/* The victims not moved (the buffer filled, or the pass gave up) are not in the batch. */
++	for (i = done; i < n; i++)
++		drop[i] = true;
++	spin_lock(&cpte_gc_lock);
++	for (i = 0, n = 0; i < gc_ncur; i++) {
++		if (!drop[i])
++			gc_cur[n++] = gc_cur[i];
++	}
++	gc_ncur = n;
++	spin_unlock(&cpte_gc_lock);
++	/*
++	 * A batch with no object writes no segment.  Its buffer is released (the segment
++	 * goes back FREE).
++	 */
++	if (!cpte_gc_buf_release(gc_buf)) {
++		if (exhausted) {
++			/*
++			 * The pass ends after its batch; the completion's kick does not
++			 * resume it.
++			 */
++			atomic_long_inc(&cpte_gc_stat[CPTE_GC_END_NOVICTIM]);
++			spin_lock(&cpte_gc_lock);
++			gc_running = false;
++			spin_unlock(&cpte_gc_lock);
++		}
++		gc_submit_batch();
++		return;
++	}
++	gc_buf = NULL;
++	if (!exhausted) {
++		if (!gc_capped && drain != ~0U) {
++			/*
++			 * A drain's empty batch (every claim refused: a PIN) looks again
++			 * after the rescan delay, not at once: a reader may hold its pin for long.
++			 */
++			gc_drain_requeue();
++		} else if (!gc_capped) {
++			/*
++			 * A normal pass's empty batch submitted nothing, so no completion
++			 * kicks the worker, and at once the run would find the same refused claims
++			 * (a spin).  It looks again after the back-off.
++			 */
++			cpte_spill_queue_delayed(&gc_cap_resume_work,
++						 msecs_to_jiffies(GC_CAP_BACKOFF_MS));
++		} else {
++			/*
++			 * An empty batch under the cap submits nothing, so no completion
++			 * kicks the worker.  A capped batch that did submit is resumed by its
++			 * completion's kick, as before: it wrote a segment, so it is not a spin.
++			 */
++			gc_backoff_requeue();
++		}
++		return;
++	}
++	atomic_long_inc(&cpte_gc_stat[CPTE_GC_END_NOVICTIM]);
++	spin_lock(&cpte_gc_lock);
++	gc_running = false;
++	spin_unlock(&cpte_gc_lock);
++}
++
++/*
++ * The work item.  gc_in_run is cleared after the run returns; a run that left at its entry
++ * check never set it.  The work item is not reentrant, so one run at a time sets and clears it.
++ * L2: a cancel made during the run is ended here, once the run no longer holds gc_cur or gc_buf.
++ * gc_drain_end does nothing unless (t, pend) still runs, so an end the run made on its own
++ * stands.  t ~0U is no drain: a normal pass (a wm end's kick may start one) is not a cancel's.
++ */
++static void gc_work_fn(struct work_struct *w)
++{
++	u32 t, pend;
++
++	gc_work_run();
++	spin_lock(&cpte_gc_lock);
++	gc_in_run = false;
++	pend = gc_drain_cancel_seq;
++	gc_drain_cancel_seq = 0;
++	t = gc_drain_id;
++	spin_unlock(&cpte_gc_lock);
++	if (pend && t != ~0U)
++		gc_drain_end(t, pend, GC_DRAIN_CANCEL);
++}
++
++/*
++ * A segment's live dropped.  The kick is queued, once, from the
++ * free path (which may hold an entry LOCK or the PTL): the work runs the trigger in process context.
++ */
++static atomic_t gc_free_pending = ATOMIC_INIT(0);
++
++static void gc_free_kick_fn(struct work_struct *w)
++{
++	atomic_set(&gc_free_pending, 0);
++	cpte_gc_kick();
++}
++
++static DECLARE_WORK(gc_free_kick_work, gc_free_kick_fn);
++
++void cpte_gc_note_free(void)
++{
++	if (!atomic_xchg(&gc_free_pending, 1))
++		cpte_spill_queue_work(&gc_free_kick_work);
++}
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+index bec629385..5efdd2f84 100644
+--- a/mm/cpte_internal.h
++++ b/mm/cpte_internal.h
+@@ -727,6 +727,9 @@ struct cpte_disk_totals {
+ void cpte_spill_totals(struct cpte_disk_totals *t);
+ ssize_t cpte_spill_chunk_table(char *buf);
+ void cpte_rest_note(void);
++struct cpte_stage *cpte_gc_open_buf(int nid, u32 want);
++bool cpte_gc_buf_release(struct cpte_stage *b);
++long cpte_gc_append(struct cpte_stage *b, u32 cid, bool raw, const void *src, u32 clen);
+ void cpte_spill_queue_work(struct work_struct *w);
+ bool cpte_spill_queue_delayed(struct delayed_work *dw, unsigned long delay);
+ void cpte_gc_note_free(void);
+@@ -736,13 +739,20 @@ void cpte_gc_batch_done(void);
+ void cpte_gc_kick(void);
+ int cpte_gc_init(void);
+ int cpte_file_discard(struct cpte_file *f, u32 seg, sector_t *sect, u32 *nsect, u32 *nreq);
++bool cpte_spill_victim(u32 *fchunk, u32 *seg, u32 *live_bytes, u32 thresh_bytes,
++		       bool (*skip)(u32 fchunk, u32 seg), u32 only);
++u32 cpte_spill_dest_from(u32 from);
+ bool cpte_drain_release(u32 id, unsigned long stamp);
+ void cpte_gc_note_cons_lowprio_bio(void);
+ void cpte_gc_note_discard(void);
++void cpte_gc_note_quarantine(void);
++void cpte_gc_note_quar_stale(void);
+ void cpte_gc_note_drain_fallback(void);
+ void cpte_gc_note_drain_released(void);
+ void cpte_gc_note_cons_detach(u32 seq);
++void cpte_gc_quarantine(u32 fchunk, u32 seg, int gen0, u32 seq0);
+ void cpte_gc_note_write(unsigned int bytes, bool gc);
++void cpte_gc_stats_show(struct seq_file *m);
+ void cpte_gc_spill_show(struct seq_file *m);
+ int cpte_spill_attach(struct cpte_file *f, u32 id, u32 nr_segs);
+ int cpte_spill_detach(u32 id, struct cpte_fchunk **fcp);
+diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
+index c1c9a2a08..d3192dd6d 100644
+--- a/mm/cpte_spill.c
++++ b/mm/cpte_spill.c
+@@ -1226,6 +1226,70 @@ static const char * const cpte_seg_names[] = {
+ 	"FREE", "OPEN", "IN_FLIGHT", "FULL", "BAD",
+ };
+ 
++/*
++ * /sys/kernel/debug/cpte/spill: per node its buffers (state, fill,
++ * readers), and per attached chunk nr_free and the segments in each state.
++ */
++/*
++ * The disk tier over the attached chunks.  Under RCU: a chunk can detach while it is read,
++ * and its segment table is only read (READ_ONCE), so the sums are a snapshot for the readout and
++ * the trigger, not an exact count.
++ */
++/*
++ * The victim of a GC pass, a snapshot under RCU: the FULL segment with the
++ * fewest live bytes, below @thresh_bytes.  Segments of a fenced or detaching chunk are not
++ * candidates.  The GC claims each object of the segment before its move, so a stale pick costs only
++ * skipped objects.  False when no FULL segment is below the threshold.  @only names the
++ * one chunk a drain takes its victims from (~0U: any chunk).
++ *
++ * This walks every segment of every chunk per victim.  That is accepted for the prototype (it runs
++ * in the GC worker, one pass at a time); a bucketed index by live bytes replaces it later.
++ */
++bool cpte_spill_victim(u32 *fchunk, u32 *seg, u32 *live_bytes, u32 thresh_bytes,
++		       bool (*skip)(u32 fchunk, u32 seg), u32 only)
++{
++	struct cpte_fchunk *fc;
++	unsigned long id, s;
++	u32 best_live = ~0U;
++	bool found = false;
++
++	rcu_read_lock();
++	xa_for_each(&cpte_fchunks, id, fc) {
++		if (xa_is_zero(fc) || READ_ONCE(fc->fenced) || READ_ONCE(fc->detaching))
++			continue;
++		if (only != ~0U && id != only)
++			continue;
++		for (s = 0; s < fc->nr_segs; s++) {
++			u32 w = READ_ONCE(fc->segtab[s]);
++			u32 bytes;
++
++			if (seg_flags(w) != CPTE_SEG_FULL || test_bit(s, fc->gc_bad))
++				continue;
++			bytes = seg_live(w) * CPTE_SEG_UNIT;
++			if (bytes >= thresh_bytes || bytes >= best_live)
++				continue;
++			/*
++			 * A segment under a resubmit's hold is no victim.  The skip
++			 * is counted (victim_held in the spill readout): the test sees it happen.
++			 */
++			if (test_bit(s, fc->resub_held)) {
++				atomic_long_inc(&cpte_victim_held);
++				continue;
++			}
++			if (skip && skip(fc->id, s))
++				continue;
++			best_live = bytes;
++			*fchunk = fc->id;
++			*seg = s;
++			found = true;
++		}
++	}
++	rcu_read_unlock();
++	if (found)
++		*live_bytes = best_live;
++	return found;
++}
++
+ /*
+  * A GC victim's object failed its crc.  The segment is reported and quarantined: it
+  * stays where it is (its other objects are still readable) and is never picked as a victim again,
+@@ -1240,6 +1304,67 @@ static const char * const cpte_seg_names[] = {
+  * The sequence, not the 8-bit generation: the generation wraps after 256 reuses.
+  */
+ 
++void cpte_gc_quarantine(u32 fchunk, u32 seg, int gen0, u32 seq0)
++{
++	struct cpte_fchunk *fc;
++	bool stale = false, set = false;
++
++	rcu_read_lock();
++	fc = xa_load(&cpte_fchunks, fchunk);
++	if (fc && !xa_is_zero(fc) && seg < CPTE_SEG_NR) {
++		u32 w;
++
++		spin_lock(&fc->lock);
++		w = READ_ONCE(fc->segtab[seg]);
++		stale = seg_flags(w) != CPTE_SEG_FULL || READ_ONCE(fc->seg_seq[seg]) != seq0;
++		if (!stale)
++			set = !test_and_set_bit(seg, fc->gc_bad);
++		spin_unlock(&fc->lock);
++	}
++	rcu_read_unlock();
++	if (set) {
++		cpte_gc_note_quarantine();
++		pr_warn_ratelimited("cpte gc: segment %u of chunk %u failed an object crc: quarantined\n",
++				    seg, fchunk);
++	} else if (stale) {
++		cpte_gc_note_quar_stale();
++		pr_info_ratelimited("cpte gc: segment %u of chunk %u failed an object crc after a reuse: not quarantined\n",
++				    seg, fchunk);
++	}
++}
++
++/*
++ * The first chunk with a free segment at or after @from (~0 when none): the GC's destination
++ * scan.  Any attached chunk qualifies, the victim's own included: a victim is FULL and the
++ * destination segment is FREE, so they never coincide.  Fenced and detaching chunks are excluded.
++ */
++u32 cpte_spill_dest_from(u32 from)
++{
++	struct cpte_fchunk *fc;
++	unsigned long id;
++
++	rcu_read_lock();
++	xa_for_each(&cpte_fchunks, id, fc) {
++		u32 did;
++
++		if (id < from || xa_is_zero(fc) || READ_ONCE(fc->fenced) ||
++		    READ_ONCE(fc->detaching) || atomic_read(&fc->nr_free) == 0)
++			continue;
++		/*
++		 * The GC never writes into a chunk being drained: the drain empties it, and a
++		 * normal pass that fills it would undo that work.
++		 */
++		if (READ_ONCE(fc->draining))
++			continue;
++		/* The id is read under RCU; fc may be freed once it is unlocked. */
++		did = fc->id;
++		rcu_read_unlock();
++		return did;
++	}
++	rcu_read_unlock();
++	return ~0U;
++}
++
+ /*
+  * A chunk's live bytes, as the chunk table shows them and the drain counts them (L_t).
+  * The caller holds rcu_read_lock over cpte_fchunks (fc is freed only after a grace period).
+@@ -1807,6 +1932,26 @@ enum stage_kind { STAGE_DIRECT, STAGE_STORE, STAGE_MOVE, STAGE_GC };
+ static long stage_put(struct cpte_stage *b, u32 cid, bool raw, const void *src,
+ 		      u32 clen, enum stage_kind kind, u64 seq);
+ 
++/* A GC buffer's segment is on chunk @want, never the victim's; NULL if none. */
++struct cpte_stage *cpte_gc_open_buf(int nid, u32 want)
++{
++	struct cpte_stage *b;
++
++	/*
++	 * The node's GC buffer only, FREE, with a free segment on @want
++	 * (stage_alloc_seg returns NULL when none is left: usable free >= 1 is the open's test).
++	 */
++	b = stage_open(nid, (int)want, true, false, NULL);
++
++	return b;
++}
++
++/* A GC move's copy; not live until its commit (cpte_gc_commit). */
++long cpte_gc_append(struct cpte_stage *b, u32 cid, bool raw, const void *src, u32 clen)
++{
++	return stage_put(b, cid, raw, src, clen, STAGE_GC, 0);
++}
++
+ void cpte_spill_queue_work(struct work_struct *w)
+ {
+ 	if (cpte_spill_wq)
+@@ -2385,6 +2530,25 @@ static void stage_discard(struct cpte_stage *b)
+ 	cpte_stage_submit(b);
+ }
+ 
++/*
++ * A GC buffer with no object is released, not written: the write would put an empty
++ * segment on the device.  Returns false (nothing done) if the buffer holds an object.  The fill
++ * is final: stage_open() takes only FREE buffers, and stage_put() refuses a non-move append to a
++ * GC buffer, so the GC's pass is the only writer.
++ */
++bool cpte_gc_buf_release(struct cpte_stage *b)
++{
++	bool empty;
++
++	spin_lock(&b->lock);
++	empty = b->fill == 0;
++	spin_unlock(&b->lock);
++	if (!empty)
++		return false;
++	stage_discard(b);
++	return true;
++}
++
+ /*
+  * The counters of the shrinker, shown in debugfs cpte/spill: count()
+  * calls that reported work, scan() calls, and the copies scan() queued.
+-- 
+2.98.0
+

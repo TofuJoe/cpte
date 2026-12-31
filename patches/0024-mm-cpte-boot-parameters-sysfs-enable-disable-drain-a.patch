@@ -1,0 +1,2028 @@
+From a283a7b4ffccdbcb5b27bf5eb1a0827f69d76513 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:38 +0000
+Subject: [PATCH 24/29] mm/cpte: boot parameters, sysfs enable/disable/drain
+ and documentation
+
+Add the controls an administrator uses: the boot parameters, the sysfs
+switch that turns stores off and reads every stored page back, and the
+documentation.  Until this patch nothing turns the store on; a kernel
+booted with cpte=on stores pages from here.
+
+Boot parameters: cpte= (on or off, default off, any other value is
+ignored with a warning) sets up the table, the store path, the debugfs
+files and, with CONFIG_CPTE_FILE, the control device and the spill
+sysfs files; with off none of these exist.  The store path starts in
+commit mode, so stores are on from boot.  cpte.compressor= picks zstd
+(the default) or lz4 for the RAM tier, and falls back to lz4 with a
+message for a name cpte does not know or an algorithm the kernel does
+not provide.  At boot the store path also has the acomp layer allocate
+its compression stream on every online CPU (about 1.5 MiB each for
+zstd), so that a CPU's first store, which runs under reclaim, does not
+queue that allocation under memory pressure.  It also registers the
+spill shrinker, which moves RAM-tier objects to the disk tier.
+
+The debugfs file cpte/stats shows the store's counters by name.  Among
+them, file_read_calls, file_read_bios and file_read_gaps count the
+disk tier's reads, their bios and the extent boundaries they cross
+(each read's bios are one more than its gaps), and disk_load_pages and
+disk_load_freed the bounce pages a DISK object's fault allocates and
+frees (equal while no load is in flight).
+
+CONFIG_CPTE_KUNIT_TEST (mm/Kconfig) is for the KUnit suites added in
+the next patch.  It depends on KUNIT=y and CPTE, and defaults to
+KUNIT_ALL_TESTS.
+
+/sys/kernel/mm/cpte/:
+
+- enabled reads 1 while reclaim stores pages.  Writing 1 turns stores
+  back on (after a cpte=on boot only, else -ENODEV).  Writing 0 turns
+  stores off and then reads every stored page back: each mm on the
+  mmlist is walked for cpte PTEs, and shmem_cpte_unuse() reads the
+  shmem pages back.  The write returns when no page is left, and fails
+  with -ENOMEM up front when the stored pages exceed both the available
+  memory and the free swap space.  If the drain fails, stores resume
+  and the pages not yet read back stay stored.  An entry that cannot be
+  read becomes a poisoned one (an access gets SIGBUS) with a warning.
+  Three consecutive passes that do not lower the stored count fail the
+  drain with -EIO.
+- drain_left is the number of pages still stored, in either tier.
+- swp_type is the swap type of cpte entries, as /proc/PID/pagemap
+  reports it, so that tools can tell a cpte entry from a swap entry.
+
+swapoff's drain_mmlist() empties init_mm.mmlist once no swap is left;
+while the store holds the mmlist for the drain (cpte_holds_mmlist()),
+it leaves the list alone, because the drain walks it.  With
+CONFIG_CPTE=n the new check is a stub and drain_mmlist() is unchanged.
+
+Documentation: Documentation/admin-guide/mm/cpte.rst describes the
+design, the requirements, the boot parameters, the sysfs and
+/proc/meminfo interfaces, the disk tier and its provisioner interface,
+the debugfs files (unstable), the locking and lifetime rules L1 to L7
+that the earlier patches refer to, and the known limits.
+Documentation/ABI/testing/sysfs-kernel-mm-cpte describes every sysfs
+file, and kernel-parameters.txt the two parameters.
+
+The documentation gives the disk tier one limit, spill/max_bytes.  0,
+the default, means no limit.  A write takes a decimal number with an
+optional suffix K, M, G, T, P or E (powers of 1024, either case), and
+it reads back in bytes.  The ceiling on the attached size is the
+smallest of max_bytes (when it is not 0), the attached size plus the
+provisioner's last room report (while that report is fresh) and 16 TiB.
+A max_bytes below what is attached detaches nothing: it stops grows and
+refuses an attach past it.
+
+Every object in the disk tier keeps a 16-byte table entry (struct
+ctab_entry) in RAM, and takes 8 bytes of object header plus its
+compressed length C in the file, so a GiB of live objects needs
+16 * 2^30 / (8 + C) bytes of RAM for entries: about 16.6 MB (15.9 MiB)
+at C = 1024, about 8.0 MiB at C = 2048 and about 341 MiB at C = 40.
+Each attached chunk adds about 50 KiB of per-segment tables.  max_bytes
+bounds this cost, by bounding the file.  spill/meta_used_bytes reads
+the entries of the objects in the disk tier, and the CpteMeta line of
+/proc/meminfo the whole table.
+
+Nothing else caps the entries in RAM: the provisioner's floor on its
+filesystem, memory.swap.max (one page is charged for each stored page)
+and memory itself, where a table allocation that fails refuses the
+store and the page stays in RAM.  The table's pages are not charged to
+a memory cgroup.
+
+The disk-refault protection in cpte_shrink_count() is adapted from
+zswap_shrinker_count(); the comment above it names mm/zswap.c's
+copyright line.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ .../ABI/testing/sysfs-kernel-mm-cpte          | 219 ++++
+ .../admin-guide/kernel-parameters.txt         |  25 +
+ Documentation/admin-guide/mm/cpte.rst         | 487 +++++++++
+ Documentation/admin-guide/mm/index.rst        |   1 +
+ mm/Kconfig                                    |  14 +
+ mm/cpte.c                                     | 996 ++++++++++++++++++
+ mm/cpte_ctab.c                                |  12 +
+ mm/internal.h                                 |  14 +
+ mm/swapfile.c                                 |   6 +-
+ 9 files changed, 1772 insertions(+), 2 deletions(-)
+ create mode 100644 Documentation/ABI/testing/sysfs-kernel-mm-cpte
+ create mode 100644 Documentation/admin-guide/mm/cpte.rst
+
+diff --git a/Documentation/ABI/testing/sysfs-kernel-mm-cpte b/Documentation/ABI/testing/sysfs-kernel-mm-cpte
+new file mode 100644
+index 000000000..129e80c0b
+--- /dev/null
++++ b/Documentation/ABI/testing/sysfs-kernel-mm-cpte
+@@ -0,0 +1,219 @@
++What:		/sys/kernel/mm/cpte/swp_type
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) The swap type of compressed-page PTE (cpte) entries, as a
++		decimal number.  /proc/PID/pagemap reports a stored page as
++		swapped with this type and the object id as the offset, so
++		that tools can tell a cpte entry from a swap entry.  The type
++		is outside the range of real swap devices.
++		See Documentation/admin-guide/mm/cpte.rst.
++
++What:		/sys/kernel/mm/cpte/enabled
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RW) Whether reclaim stores pages in cpte.  Reads 1 while
++		stores are on (the store mode is commit), 0 otherwise.  A
++		write takes a boolean (kstrtobool(): 1/0, y/n, on/off);
++		anything else fails with -EINVAL.
++
++		Writing 1 turns stores on.  It fails with -ENODEV when the
++		store path was not set up at boot (no "cpte=on" on the
++		kernel command line, or its setup failed).
++
++		Writing 0 turns stores off and then reads every stored page
++		back into memory; the write returns when none is left.  It
++		fails with -ENOMEM, before anything changes, when the stored
++		pages exceed both the available memory and the free swap
++		space.  If the drain fails (-ENOMEM, -EINTR on a fatal signal,
++		which an OOM kill during the drain sends to the writer first,
++		-EIO when it stops making progress), stores resume in the
++		previous mode and the pages not yet read back stay stored.
++		An entry that cannot be read is replaced by a poisoned one, an
++		access to its page gets SIGBUS, and the kernel logs a warning.
++		Writing 0 while stores are off reads back anything still
++		stored.
++
++		A write while another write of this file is draining fails
++		with -EBUSY.  The file is notified (poll()) when a write
++		changes it.
++
++What:		/sys/kernel/mm/cpte/drain_left
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) The number of pages cpte holds, in either tier, as a
++		decimal number.  It reaches 0 after a successful write of 0 to
++		enabled.  The file is notified (poll()) at the end of such a
++		write.
++
++What:		/sys/kernel/mm/cpte/spill/want
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) What the kernel asks of the provisioner, the userspace
++		program that attaches file chunks through /dev/cpte-ctl.  One
++		line:
++
++		- "shrink <id>": give back the chunk with that id (detach it).
++		  A shrink is shown before a grow.
++		- "grow <bytes>": attach chunks of that many bytes in all.
++		- "idle": nothing.
++
++		The file is notified (poll()) when the request changes.
++		This directory exists with CONFIG_CPTE_FILE and "cpte=on".
++
++What:		/sys/kernel/mm/cpte/spill/chunks
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) One line per attached chunk:
++
++		"<id> <major>:<minor> <inode> <nr_segments> <enc>"
++
++		the chunk id, the device and inode number of its file, its
++		usable 64 KiB segments, and 1 if the chunk is encrypted, else
++		0.  The listing ends early when it would pass one page.
++
++What:		/sys/kernel/mm/cpte/spill/chunk_table
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) One line per attached chunk:
++
++		"id <id> nr_free <F> used <U> live_bytes <L> eligible <E>
++		draining <D> done <N> bad_dead <X> bad_live <B>"
++
++		(one line, wrapped here): the free segments, the segments not
++		free (segments whose write failed that hold no live object
++		included), the live bytes the chunk holds (its share of
++		CpteSpill in /proc/meminfo), 1 if every segment of the chunk is
++		free or is a segment whose write failed that holds no live
++		object, 1 while a drain of the chunk is marked, 1 if that drain
++		finished, the number of segments whose write failed that hold
++		no live object, and the number of segments whose write failed
++		that still hold live objects.
++		When the lines do not fit in one page the table ends with
++		"truncated shown <S> of <A>".
++
++What:		/sys/kernel/mm/cpte/spill/rest
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) "rest_age_s <N> rest_max_s <M>": whole seconds since the
++		last activity of the disk tier, and the longest such rest,
++		the current one included, since boot.  Activity is the first
++		object written to a store's segment, the resubmission of a
++		failed write, a spill shrinker scan that moved objects, a
++		refused grow and an asked or answered grow.
++
++What:		/sys/kernel/mm/cpte/spill/consolidator
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) The consolidator, which empties a chunk while the system
++		is idle so that it can be given back.  One line:
++
++		"w_used_bytes <U> r_max_bytes_s <R> ioprio be7
++		w_total_bytes <T> chunks_freed <F> gc_total_bytes <G>
++		spill_total_bytes <S>"
++
++		(one line, wrapped here).  U is the bytes its drains wrote
++		over the last 24 hours (a readout; there is no daily cap).
++		R is its rate cap in bytes per second (4194304).  "be7" is
++		the IO priority of its bios, best-effort level 7.  Since boot
++		and never reset: T is the bytes of every buffer its drains
++		submitted, F the chunks given back after one of its drains
++		emptied them (T / F is the cost of a chunk given back), G the
++		bytes of segment writes of the rewrite class (garbage
++		collection, the consolidator included, and resubmissions after
++		a write error) and S those of the first-write class (stores
++		and moves from the RAM tier).  G counts at submission and T
++		when a buffer is flushed, so G >= T at rest.
++
++What:		/sys/kernel/mm/cpte/spill/grow_free_segs
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) The headroom in free segments that the sizing tick last
++		used: a grow is asked while fewer segments are free.  At least
++		8190 (two chunks' worth); more when the disk tier fills fast
++		and grows are slow.
++
++What:		/sys/kernel/mm/cpte/spill/grow_cold_bytes
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) The compressed bytes the RAM tier must hold for a grow to
++		be asked.  Always 1: any data in the RAM tier can be moved to
++		the disk tier.
++
++What:		/sys/kernel/mm/cpte/spill/ceiling_bytes
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) The current ceiling of the attached size in bytes: the
++		smallest of 16 TiB, max_bytes when it is not 0,
++		and attached_bytes plus fs_room while the provisioner's room
++		report is less than 15 seconds old.  No grow is asked at or
++		above it.
++
++What:		/sys/kernel/mm/cpte/spill/shrink_idle_secs
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) How long, in seconds, a chunk must have had no segment
++		in use before the kernel asks for it back (600).
++
++What:		/sys/kernel/mm/cpte/spill/attached_bytes
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) The bytes of the attached chunks' segments, as the sizing
++		tick last saw them (at most a second old).
++
++What:		/sys/kernel/mm/cpte/spill/free_segs
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) The free segments of the attached chunks, as the sizing
++		tick last saw them (at most a second old).
++
++What:		/sys/kernel/mm/cpte/spill/fs_low_unmet
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) The number of times the provisioner reported its
++		filesystem under its floor (CPTE_FS_LOW) and no empty chunk
++		could be asked back.
++
++What:		/sys/kernel/mm/cpte/spill/cold_bytes
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) The compressed bytes the RAM tier held at the last sizing
++		tick (the Cpte line of /proc/meminfo).
++
++What:		/sys/kernel/mm/cpte/spill/fs_room
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) The provisioner's last room report (CPTE_FS_ROOM) in
++		bytes: its filesystem's free space minus its floor.
++
++What:		/sys/kernel/mm/cpte/spill/meta_used_bytes
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RO) The bytes of the table entries of the objects in the disk
++		tier (their number times 16).
++
++What:		/sys/kernel/mm/cpte/spill/max_bytes
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RW) A limit in bytes on the attached size; 0 (the default)
++		means none.  A write takes decimal digits with no leading zero,
++		then nothing or one suffix K, M, G, T, P or E (either case,
++		powers of 1024: "32G" is 32 GiB), and an optional trailing
++		newline.  A value past 64 bits fails with -ERANGE, any other
++		form with -EINVAL, and a failed write changes nothing.  Reads
++		give the limit in bytes ("32G" reads 34359738368).  The
++		ceiling (ceiling_bytes) is at most 16 TiB whatever is written.
++		A limit below the attached size detaches nothing: it stops
++		grows and refuses attaches past it.  A write makes the sizing
++		tick run at once.  Each object in the disk tier keeps a table
++		entry in RAM, and nothing else caps those entries: this limit
++		bounds their memory (Documentation/admin-guide/mm/cpte.rst
++		gives the cost per GiB).
++
++What:		/sys/kernel/mm/cpte/spill/consolidator_off
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RW) 1 while the consolidator is off, 0 (the default) while it
++		is on.  A write takes a boolean (kstrtobool()); anything else
++		fails with -EINVAL and changes nothing.  Writing 1 stops a
++		running drain and starts no new one; writing 0 lets it start
++		again.  A write makes the sizing tick run at once.
+diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/admin-guide/kernel-parameters.txt
+index 176648941..996816959 100644
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -8,6 +8,7 @@
+ 	ARM64	ARM64 architecture is enabled.
+ 	CLK	Common clock infrastructure is enabled.
+ 	CMA	Contiguous Memory Area support is enabled.
++	CPTE	Compressed-page PTE entries (cpte) support is enabled.
+ 	CPU_FREQ CPU frequency scaling is enabled.
+ 	CPU_IDLE CPU idle time management is enabled.
+ 	DRM	Direct Rendering Management support is enabled.
+@@ -1015,6 +1016,30 @@ Kernel parameters
+ 			Format:
+ 			<first_slot>,<last_slot>,<port>,<enum_bit>[,<debug>]
+ 
++	cpte=		[MM,CPTE] Compressed-page PTE entries ("cpte"): reclaim
++			stores anonymous and shmem pages compressed, in RAM and,
++			with CONFIG_CPTE_FILE, in file chunks.
++			Format: { "on" | "off" }
++			Default: off
++			on: set up the compressed object table and the store
++			path (stores are on from boot), the cpte debugfs files
++			and, with CONFIG_CPTE_FILE, /dev/cpte-ctl and
++			/sys/kernel/mm/cpte/spill/.
++			off: set up nothing; /sys/kernel/mm/cpte/enabled reads
++			0 and cannot be set to 1.
++			Any other value is ignored with a warning.
++			The CONFIG_CPTE_KUNIT_TEST tests run at boot; those that
++			use the table need cpte=on and skip otherwise.
++			See Documentation/admin-guide/mm/cpte.rst.
++
++	cpte.compressor=
++			[MM,CPTE] Compression algorithm of the cpte RAM tier.
++			Format: { "zstd" | "lz4" }
++			Default: zstd
++			A name cpte does not know, or an algorithm the kernel
++			does not provide, falls back to lz4 with a kernel
++			message.  Read only with cpte=on, at boot.
++
+ 	cpuidle.off=1	[CPU_IDLE]
+ 			disable the cpuidle sub-system
+ 
+diff --git a/Documentation/admin-guide/mm/cpte.rst b/Documentation/admin-guide/mm/cpte.rst
+new file mode 100644
+index 000000000..2f7f0972e
+--- /dev/null
++++ b/Documentation/admin-guide/mm/cpte.rst
+@@ -0,0 +1,487 @@
++.. SPDX-License-Identifier: GPL-2.0
++
++==================================
++Compressed-page PTE entries (cpte)
++==================================
++
++Overview
++========
++
++cpte lets reclaim store anonymous and shmem pages compressed without a
++fixed-size swap device.  It reserves one special swap type, outside the range
++of real swap devices, whose offset is a 32-bit compressed object id.  The page
++table entry of a stored anonymous page (or the page cache slot of a stored
++shmem page) holds such an entry, and a fault on it decompresses the page back.
++
++Each object id names a 16-byte entry in the compressed object table (the
++"ctab").  The entry records where the object is, its state and its reference
++counts.  An object lives in one of two tiers:
++
++RAM tier
++  Objects compressed with zstd or lz4 (see ``cpte.compressor=``) in one
++  zsmalloc pool per node, named ``cpte-<nid>``.  A page filled with one
++  repeated word needs no object: the entry holds the word.
++
++Disk tier (``CONFIG_CPTE_FILE``)
++  File chunks that a userspace provisioner attaches through
++  ``/dev/cpte-ctl``.  A chunk is cut into 64 KiB segments.  Under memory
++  pressure the spill shrinker moves objects from the RAM tier to the chunks,
++  and reclaim writes a page that compresses to more than three quarters of a
++  page to them directly (uncompressed when it does not compress).  A fault
++  reads the object back.  Without room in the disk tier such a page is not
++  stored.
++
++Each stored page is charged to its memory cgroup as one page of
++``memory.swap``, so ``memory.swap.max`` limits what a cgroup can store.  A
++swap device can be used at the same time.  Large anonymous folios are split
++before they are stored.
++
++Requirements
++============
++
++``CONFIG_CPTE`` needs ``CONFIG_64BIT``, ``CONFIG_SWAP``, ``CONFIG_ZSMALLOC``
++and ``CONFIG_LRU_GEN``, and is not available on sparc64 or with
++``CONFIG_KMSAN``:
++
++- KMSAN's shadow fields grow ``struct page``, which cpte needs to stay 64
++  bytes.
++- When memory runs out, the verify walk before an OOM kill walks the
++  multi-generational LRU generations.  ``lru_gen`` can still be switched off
++  at run time: the stored pages stay stored and reclaim falls back to the
++  classic verify.
++- cpte takes one page flag.  The build fails when the configuration leaves
++  too few bits in ``page->flags`` for it next to the multi-generational LRU
++  (``NR_CPUS=512`` and ``NODES_SHIFT=4`` without ``CONFIG_MAXSMP`` fit).
++
++The RAM tier compresses through the kernel's acomp interface:
++``CONFIG_CRYPTO_ZSTD`` or ``CONFIG_CRYPTO_LZ4`` must be built in.  Without
++either, ``cpte=on`` sets up no store path.
++
++The disk tier needs ``CONFIG_CPTE_FILE`` (it selects AES and XTS for
++encrypted chunks) and a provisioner in userspace, see `Disk tier`_.
++
++``CONFIG_CPTE_KUNIT_TEST`` builds the KUnit suites ``cpte_ctab`` and
++``cpte_spill``.  They run at boot; the tests that use the table need
++``cpte=on`` and skip without it.
++
++Boot parameters
++===============
++
++``cpte=``
++  ``on`` or ``off``, default ``off``.  With ``on`` the kernel sets up the
++  table (``cpte: ctab enabled`` in the kernel log), the store path
++  (``cpte: store path ready, compressor <name>``), the debugfs files and,
++  with ``CONFIG_CPTE_FILE``, ``/dev/cpte-ctl`` and
++  ``/sys/kernel/mm/cpte/spill/``.  Stores are on from boot.  With ``off``
++  none of these exist, and ``/sys/kernel/mm/cpte/enabled`` reads 0 and
++  cannot be set to 1.  Any other value is ignored with a warning.
++
++``cpte.compressor=``
++  The RAM tier's algorithm, ``zstd`` (the default) or ``lz4``.  A name that
++  cpte does not know, or an algorithm the kernel does not provide, falls back
++  to ``lz4`` with a kernel message.  Read only with ``cpte=on``; it cannot be
++  changed at run time.
++
++Sysfs interface
++===============
++
++``/sys/kernel/mm/cpte/`` exists whenever ``CONFIG_CPTE`` is set.  Its
++``spill/`` directory exists with ``CONFIG_CPTE_FILE`` and ``cpte=on``.  Every
++file is described in Documentation/ABI/testing/sysfs-kernel-mm-cpte.
++
++``enabled``
++  Reads 1 while reclaim stores pages.  Writing 1 turns stores back on (only
++  after a ``cpte=on`` boot, else ``-ENODEV``).  Writing 0 turns stores off and
++  then reads every stored page back into memory; the write returns when none
++  is left.  It fails with ``-ENOMEM`` up front when the stored pages exceed
++  both the available memory and the free swap space.  If the drain fails,
++  stores resume and the pages not yet read back stay stored.  An entry that
++  cannot be read is replaced by a poisoned one (an access to its page gets
++  ``SIGBUS``) and the kernel logs a warning.
++
++``drain_left``
++  The number of pages still stored, in either tier.
++
++``swp_type``
++  The swap type of cpte entries, as ``/proc/PID/pagemap`` reports it, so
++  that tools can tell a cpte entry from a swap entry.
++
++The ``spill/`` files report the disk tier: the provisioner's request
++(``want``), the attached chunks (``chunks``, ``chunk_table``), the sizing
++values the kernel last used and the consolidator.  Two of them are writable:
++``max_bytes`` and ``consolidator_off``.
++
++/proc/meminfo
++=============
++
++With ``CONFIG_CPTE``, ``/proc/meminfo`` has five lines, all in kB:
++
++``Cpte``
++  Compressed bytes the RAM tier holds.
++
++``Cpted``
++  Memory of the pages stored, in either tier.
++
++``CpteSpill``
++  Live bytes of the objects in the disk tier.
++
++``CpteSpillFile``
++  Size of the segments of the attached chunks.
++
++``CpteMeta``
++  Memory used by the table itself.
++
++Disk tier
++=========
++
++Chunks and the provisioner
++--------------------------
++
++The kernel decides when the disk tier needs a chunk and when one can go; a
++privileged userspace provisioner creates, attaches, detaches and deletes the
++files.  The control device is ``/dev/cpte-ctl`` (mode 0600; every ioctl
++needs ``CAP_SYS_ADMIN``), and the ioctls are in
++``include/uapi/linux/cpte.h``:
++
++``CPTE_PROV_HOLD``
++  Registers the open file as the provisioner's.  The provisioner keeps it open
++  for its whole run; a second registration from another file gets
++  ``-EBUSY``.  Closing it tells the kernel that the provisioner is gone: its
++  room report is forgotten and every task waiting for a grow is woken.
++
++``CPTE_ATTACH_CHUNK``
++  Attaches a regular file opened read-write.  The file must be at least
++  1 MiB, a multiple of 64 KiB, and fully mapped by its extents.  Its first
++  page is a header page; the rest gives at most 4096 segments, so a chunk
++  holds at most 256 MiB.  The file is activated as a swap file is
++  (``S_SWAPFILE`` is set) but does not appear in ``/proc/swaps``.  A swap
++  file, an fscrypt-encrypted file, a file on a filesystem that does its own
++  swap IO (NFS, CIFS) and an attach past the ceiling are refused.
++  ``CPTE_ATTACH_ENCRYPT`` encrypts the chunk's segments with AES-256-XTS under
++  a random key made at the first encrypting attach of the boot; the key is
++  never exported.  The call returns the chunk id (0 to 65535) and the number
++  of segments.
++
++``CPTE_DETACH_CHUNK``
++  Detaches a chunk.  It fails with ``-EBUSY`` while the chunk holds live
++  objects or a staging buffer is bound to it.  The kernel never detaches a
++  chunk by itself.
++
++``CPTE_FS_ROOM``
++  Reports the filesystem's free space minus the provisioner's floor, in
++  bytes.  The provisioner sends it at start, after every attach or detach,
++  and before it refuses a grow.  A report older than 15 seconds is not used.
++
++``CPTE_FS_LOW``
++  The filesystem is under the provisioner's floor: the next sizing tick asks
++  for an empty chunk back at once.
++
++``CPTE_WANT_GROW``
++  Asks for a grow of the given bytes.  The request is cut to the room under
++  the ceiling, rounded down to whole MiB; ``-ENOSPC`` when no room is left.
++
++The provisioner waits on ``spill/want`` (``poll()`` on the sysfs file) and
++answers ``grow <bytes>`` with an attach and ``shrink <id>`` with a detach of
++that chunk.
++
++Sizing
++------
++
++Once a second a sizing tick looks at the free segments of the attached
++chunks:
++
++- **Grow**: while they are below the headroom and the RAM tier holds any
++  compressed data, the tick asks for one chunk (256 MiB), or less near the
++  ceiling.  The headroom is at least two chunks' worth (8190 segments).  When
++  grows have been measured it is ``rate * latency + 4096`` segments if that
++  is more, where ``rate`` is the largest fill rate of the last 60 seconds in
++  segments per second and ``latency`` the 99th percentile of the time from a
++  want to its attach.
++- **Shrink**: a chunk with no segment in use for 600 seconds is asked back,
++  the highest id first, if the free segments left keep the headroom.  After
++  ``CPTE_FS_LOW`` an empty chunk is asked back at once.
++
++A store refused because the tier is at its floor kicks the tick at once.
++
++The ceiling bounds the attached size: 16 TiB, or less with
++``spill/max_bytes``, and at most the attached size plus the
++provisioner's last room report while that report is fresh.
++
++The disk tier costs RAM too.  Every object in it keeps its 16-byte table
++entry in RAM, plus under one byte of the header of the entry's table page and
++8/256 of a byte of the table's directory: about 16.5 bytes per object.  Each
++attached 256 MiB chunk adds about 50 KiB of segment tables.  Per GiB of disk
++tier that is 2^30 x 16.5 / (compressed size + 8) bytes, the 8 being each
++object's header on disk, plus about 0.2 MiB: about 12 MiB per GiB at a
++typical 1.4 KiB object, about 4.3 MiB for 4 KiB objects stored raw, and about
++64 MiB for 256-byte objects.  A freed entry keeps its 4 KiB table page while
++other entries on that page live, so a fragmented table costs more.  Nothing
++else caps this memory: ``spill/max_bytes`` bounds it, at ``max_bytes`` times
++the per-GiB figure.  ``spill/meta_used_bytes`` shows the entries of the
++objects on disk now, and ``CpteMeta`` in ``/proc/meminfo`` the whole table.
++
++Waiting for a grow
++------------------
++
++A grow takes time: the provisioner has to create and attach a file.  While
++the disk tier runs short of free segments and a grow is coming (the
++provisioner is registered, no swap device has free space, and stores are on),
++cpte lets some work wait for the attach instead of failing early:
++
++- A reclaim pass whose stores the tier refused (all staging buffers busy, or
++  no free segment while a grow is coming) sleeps once, as it would for
++  writeback (at most 100 ms; a free buffer or an attach wakes it).
++- The OOM killer holds a kill while the grow's window is open.  The window is
++  ``grow_wait_ms`` in debugfs (30 seconds by default).
++- A user task whose memory cgroup charge was forced while the tier grows, or
++  whose allocations came while the tier was short, waits at its next return
++  to user mode: the return-to-user wait.  It holds no lock there and sleeps
++  ``TASK_INTERRUPTIBLE | TASK_FREEZABLE``.  The wait ends at an attach, when no
++  grow is coming any more or the provisioner goes away, when the tier is seen
++  with room again, on any signal, and at the latest when the grow's budget
++  (the window plus 10 seconds, shared by every waiter of one grow) is spent.
++
++Kernel threads and the provisioner are not made to wait for a grow.
++
++While the tier grows, memory.max is not a hard limit.  A charge that
++would go to the memory cgroup's OOM killer after its reclaim is forced
++over the limit for as long as the grow's budget runs: the window plus
++10 seconds after the first force since the last attach, started again
++by an attach, by the tier seen with room again and by a provisioner's
++registration.  A task waits only at its return to user mode, so one
++long system call (a large tmpfs write, mmap() with MAP_POPULATE,
++mlock()) can charge past memory.max until it returns, and kernel
++threads, user workers and the provisioner's tasks do not wait at all.
++Nothing bounds the amount over the limit within that time; the memory
++comes from outside the cgroup.  Once the budget is spent, the charge
++goes to the OOM killer as before.
++
++The consolidator
++----------------
++
++Objects that are freed leave holes in their segments, and the disk tier's
++garbage collection rewrites the live objects of sparse segments.  A chunk
++gives no memory back until it is empty, so the consolidator empties whole
++chunks while the system is idle.
++
++It starts only when the tier has been at rest for 300 seconds (no tier
++activity, see ``spill/rest``), no shrink is named, no grow is asked, and the
++system runs on AC power.  It picks the chunk with the fewest live bytes among
++those whose move and return still leave free segments for the grow headroom
++plus 1024 segments (64 MiB), and moves that chunk's live objects to other
++chunks; the shrink then asks the emptied chunk back.  Its bios use IO
++priority class best-effort, level 7, and its rate is capped at 4 MiB/s.  Any
++tier activity, a grow, or battery power stops it; a chunk whose drain stopped
++is passed over for 1800 seconds.
++
++``spill/consolidator`` reports what it wrote and how many chunks it gave back.
++Writing 1 to ``spill/consolidator_off`` turns it off and stops a running
++drain.
++
++Debugfs interface (unstable)
++============================
++
++With ``cpte=on``, ``/sys/kernel/debug/cpte/`` holds debugging files.  Their
++names and formats are not a stable ABI and may change.  ``grow_wait_*`` and
++``size_*`` need ``CONFIG_CPTE_FILE``.
++
++``ctab`` (0444)
++  ``name: value`` lines about the table: ``chunks_allocated``,
++  ``entries_used``, ``meta_bytes``, ``chunks_listed``, ``disk_entries``,
++  ``chunk_ram_entries``, ``spare_refill_ok`` and ``spare_refill_fail``.
++
++``lru`` (0444)
++  One line ``<cgroup inode> <nid> <cold|warm> <count>`` per memory cgroup,
++  node and list that is not empty: the table chunks on the shrinker's cold
++  and warm lists (cgroup inode 0 without ``CONFIG_MEMCG``).
++
++``stats`` (0444)
++  ``name value`` lines: the store path's counters, ``count_overflow``, the
++  disk tier and garbage collection counters, ``cpte_thp_split`` and the pages
++  of each node's pool (``zs_pages_node<N>``).
++
++``spill`` (0444)
++  The disk tier's counters (``write_err`` first; write and read errors, the
++  spill shrinker, the drain of cgroups over ``memory.high``, direct stores),
++  ``spill_room <nid> <0|1>`` per node, then each node's staging buffers and
++  each chunk's segment counts by state.
++
++``disk_state`` (0444)
++  One line of ``key=value`` pairs: the disk tier's state for node 0 from one
++  evaluation that changes nothing.  ``state`` is one of ``ROOM``,
++  ``CATCHUP``, ``GROWING``, ``AT_LIMIT``, ``NONE`` or ``EXPIRED``; ``cap`` is
++  the capacity answer, ``OK``, ``NOCHUNK``, ``FLOOR`` or ``BUSY``;
++  the other keys are the inputs of the evaluation and ``holds``, whether it
++  holds an OOM kill.
++
++``store_mode`` (0644)
++  0 off, 1 abort, 2 commit (the mode ``cpte=on`` sets).  In abort mode each
++  store compresses the page and is then undone, and the page stays in memory.
++  Unlike writing 0 to ``enabled``, writing 0 here stops new stores and reads
++  nothing back.  Values above 2 get ``-EINVAL``, a write during a drain
++  ``-EBUSY``, and a nonzero write without a store path ``-ENODEV``.
++
++``grow_wait_ms`` (0644)
++  The grow window in milliseconds, 30000 by default.
++
++``grow_wait_off`` (0644)
++  Nonzero: no grow counts as coming, so nothing waits for one and the OOM
++  killer holds no kill for one.  0 by default.
++
++``grow_wait_nostore_off`` (0644)
++  Nonzero: a memory cgroup with no swap room left is treated as any other
++  when the kernel decides whether a forced charge waits for a grow.  By
++  default such a cgroup does not wait, since a grow cannot make its pages
++  storable.
++
++``size_headroom_segs`` (0400)
++  The headroom in segments the sizing tick last used.
++
++``size_rate_peak`` (0400)
++  The fill rate in segments per second the tick last used.
++
++``size_lat_p99_s`` (0400)
++  The grow latency in seconds the tick last used (0 before the first
++  measured grow).
++
++``size_rate_asks`` (0400)
++  The number of times the fill rate alone asked a grow (the free segments
++  were at or above the constant headroom), once per run of such ticks.
++
++``size_floor_kicks`` (0400)
++  Ticks run early because a store was refused at the floor.
++
++Locking and lifetime rules
++==========================
++
++These rules bind every path that touches a table entry.  A table entry has
++two words.  Word 0 is the object's location (the zsmalloc handle word in RAM,
++the disk location, the folio while INFLIGHT, or the repeated word of a filled
++page).  Word 1 holds COUNT (the references), PIN (the users that dropped the
++page table lock), the state, and the LOCK and MOVE bits.  INFLIGHT is the
++state of an entry reclaim is still installing.
++
++Lock order
++----------
++
++mmap or VMA lock, then the folio lock, then the PTL (or the mapping's
++``xa_lock`` for shmem), then the entry's LOCK bit, then the table chunk
++lock, then zsmalloc's ``class->lock``.  The acomp context mutex sits above
++the PTL and is never taken under it.  The disk segment table uses atomics;
++the open-segment lock nests inside the entry LOCK.
++
++The shmem store is an exception: ``cpte_shmem_store()`` takes the entry LOCK
++in ``cpte_stage_ram()`` and then the mapping's ``xa_lock_irq`` inside it
++(``shmem_cpte_detach()``), because the slot must take the value while COUNT
++and the staged object are invisible to loaders.  The inverse order has no
++cycle: the only LOCK takers that spin (``ctab_lock()`` in ``cpte_stage_ram()``
++and ``ctab_lock_for_commit()`` in the spill and garbage collection commits)
++never run under a mapping ``xa_lock``, and every path that holds ``xa_lock`` and
++touches an entry uses ``ctab_pin()`` or ``ctab_claim_move()``, which fail
++instead of spinning.  A new LOCK spinner under an ``xa_lock`` would break
++this and must not be added.  Nothing that may sleep runs under the entry
++LOCK, nor while the folio is frozen.
++
++The rules
++---------
++
++L1, the reference is the PTE (or the xarray slot)
++  Each cpte PTE or shmem value entry holds one COUNT.  COUNT changes only
++  under the PTL (or ``xa_lock``) of the reference being created or
++  destroyed, except during the INFLIGHT abort, which runs under the PTLs its
++  rmap walk takes.
++
++L2, pin under the PTL
++  A user that must drop the PTL increments PIN while it holds the PTL and
++  after ``pte_same()``.  COUNT is then at least 1, so the entry and its table
++  chunk are live: no RCU lookup and no ABA.  The device-private branch of
++  ``do_swap_page()`` takes a folio reference under the PTL the same way.
++
++L3, a single freer
++  COUNT, PIN, LOCK and MOVE share word 1.  The entry is free when COUNT and
++  PIN are 0 and neither LOCK nor MOVE is set (and the state is not
++  INFLIGHT).  The atomic operation whose result first satisfies that is the
++  unique freer.  A put or unpin that sees LOCK or MOVE set leaves the free to
++  whoever clears them; ``ctab_unlock()`` and ``ctab_release_bits()`` check
++  the condition again in the result of their own atomic operation.  Freeing
++  is ``zs_free_slot()`` in RAM and the segment's live count decrement on
++  disk, then the uncharge and the clear of the bitmap bit.
++
++L4, INFLIGHT is owned by reclaim
++  Only the reclaim that installed an INFLIGHT entry commits or aborts it.
++
++L5, COUNT overflow
++  A COUNT at 0xfe or above, and a count kept in the overflow xarray, are
++  handled under the table chunk lock.  The xarray node is preallocated
++  through the existing ``-EIO`` retry in ``copy_pte_range()``.
++
++L6, LOCK
++  LOCK guards state changes (a mover's claim and commit).  It is a bit
++  spinlock held for at most one object copy plus a zsmalloc allocation and
++  free (about a microsecond), never across IO or a sleep, and taken inside
++  the PTL or with no PTL.  ``ctab_pin()`` fails while LOCK is held, and
++  movers take LOCK only with PIN at 0 (one cmpxchg), so pinned readers and
++  movers exclude each other.
++
++L7, location stability
++  In RAM, a pinned reader reads through the handle (``&e->w0``), never
++  through a copy of it, because compaction moves the object; the object is
++  not freed while PIN is above 0, because movers commit only with PIN at 0.
++  On disk, a pinned reader may copy word 0: the location stays valid while
++  PIN is above 0, because garbage collection retargets only with PIN at 0
++  and a segment is freed only when its live count reaches 0.  A full segment
++  gains live objects only from the resubmission of a write that failed;
++  while that resubmission holds the segment, its live count stays at least 1,
++  so it is not free, and the garbage collection victim scan skips it.  MOVE
++  never makes a reader wait: a mover that finds PIN above 0 at commit
++  abandons its copy.
++
++Other locks and waits
++---------------------
++
++- The drain of cgroups over ``memory.high`` has a per-node pending-set lock.
++  It is a leaf: under it only list operations, the css online test and the
++  retry delay bookkeeping run, never an allocation, IO, another cpte lock or
++  a workqueue call, and it is never taken in IRQ context.  It may be taken
++  under ``cgroup_mutex`` (css offline) and from reclaim.
++- The verify walk before an OOM kill runs in ``out_of_memory()`` under
++  ``oom_lock``.  It takes ``lruvec->lru_lock`` and drops it for each page it
++  offers to reclaim.  The offers take reclaim's locks under
++  ``memalloc_noreclaim_save()``, ``fs_reclaim_acquire()`` and a
++  ``reclaim_state``, and store through the normal store path, so L1-L7 hold.
++  This adds no cycle because only a context that may reclaim waits for
++  ``oom_lock`` (the allocator and MGLRU's aging only trylock it), and such a
++  context cannot hold a lock the store takes.  The rule to keep: no
++  allocation or charge that may wait for ``oom_lock`` runs under a lock the
++  store takes.
++- Waits for a grow: a task waits only where it holds nothing.  The
++  return-to-user wait runs in ``resume_user_mode_work()`` with no lock held.
++  The disk state is read lock-free, apart from a leaf spinlock, and its
++  readers never take the lock the attach holds across ``->swap_activate()``
++  nor wait for the sizing tick.  The OOM path under ``oom_lock`` neither
++  sleeps nor reclaims for a grow, and a reclaim
++  throttle sleeps only after ``oom_lock`` is dropped.  Every wait is bounded
++  by the grow's window and budget.  These waits take no cpte lock, so L1-L7
++  are unchanged.
++
++Known limits
++============
++
++- 4 KiB pages only: the RAM tier keeps an object's length in 12 bits, and
++  the store path is not set up on a larger page size.
++- The disk tier is bounded by its encoding: at most 65536 chunks of 4096
++  segments of 64 KiB, 16 TiB in all.
++- The disk tier is not persistent.  Chunks are only valid for the running
++  kernel, and the key of encrypted chunks is lost at reboot.
++- A disk segment that fails a write is marked bad and never reused.  While
++  it still holds live objects, the chunk that holds it is neither shrunk
++  nor given back; once they are gone, the chunk is given back as any empty
++  chunk.  No data is lost.
++- Without a provisioner there is no disk tier: the kernel only says what it
++  wants in ``spill/want``.  Pages that compress poorly then stay in memory.
++- ``cpte.compressor=`` is read at boot only.  After a ``cpte=off`` boot cpte
++  cannot be turned on.
++- Writing 0 to ``enabled`` needs memory (or free swap space) for every stored
++  page.
++- ``mincore()`` reports a stored page as not resident.
++- ``disk_state`` in debugfs reports node 0 only.
+diff --git a/Documentation/admin-guide/mm/index.rst b/Documentation/admin-guide/mm/index.rst
+index bbb563cba..2ed6b677b 100644
+--- a/Documentation/admin-guide/mm/index.rst
++++ b/Documentation/admin-guide/mm/index.rst
+@@ -26,6 +26,7 @@ the Linux memory management.
+ 
+    concepts
+    cma_debugfs
++   cpte
+    damon/index
+    hugetlbpage
+    idle_page_tracking
+diff --git a/mm/Kconfig b/mm/Kconfig
+index ac4de9b1d..f940190e9 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -221,6 +221,20 @@ config CPTE
+ 	  See Documentation/admin-guide/mm/cpte.rst for details.  If unsure,
+ 	  say N.
+ 
++config CPTE_KUNIT_TEST
++	bool "KUnit tests for cpte" if !KUNIT_ALL_TESTS
++	depends on KUNIT=y && CPTE
++	default KUNIT_ALL_TESTS
++	help
++	  Enable this option to run the KUnit tests of cpte: the cpte_ctab
++	  suite (the cid -> entry table, its overflow counts, and the word1
++	  refcount rules: single freer, mover), which requires the kernel
++	  command line option "cpte=on", and the cpte_spill suite (the disk
++	  tier's data structures).  The tests are built in and run at boot:
++	  they call functions of cpte that are not exported to modules.
++
++	  If unsure, say N.
++
+ config CPTE_FILE
+ 	bool "cpte spill tier: file chunks"
+ 	depends on CPTE && SWAP
+diff --git a/mm/cpte.c b/mm/cpte.c
+index e7e583e59..5c6788b87 100644
+--- a/mm/cpte.c
++++ b/mm/cpte.c
+@@ -123,6 +123,102 @@ enum {
+ 
+ u32 cpte_store_mode;
+ 
++
++/* Names are the debugfs stats keys; test scripts parse them. */
++static const char * const cpte_stat_name[CPTE_ST_NR] = {
++	"store_attempt",
++	"store_zero",
++	"store_fill",
++	"store_ram",
++	"store_reject_poor",
++	"store_reject_alloc",
++	"store_reject_swap",
++	"store_skip_ref",
++	"store_abort_mapped",
++	"store_abort_refcount",
++	"store_abort_freeze",
++	"store_abort_forced",
++	"store_commit",
++	"store_nonreclaim",
++	"restore_ptes",
++	"entry_free",
++	"fault_ok",
++	"fault_dup",
++	"fault_inflight",
++	"fault_pin_retry",
++	"fault_decomp_err",
++	"fault_neighbour",
++	"fault_ok_cold",
++	"fault_ok_warm",
++	"fork_ref",
++	"fork_inflight",
++	"shrink_count_calls",
++	"fault_disk",
++	"attempted_set",
++	"attempted_used",
++	"attempted_verify",
++	"attempted_raw",
++	"attempted_clear",
++	"attempted_clr_walk",
++	"attempted_clr_ref",
++	"attempted_clr_accessed",
++	"store_reject_put",
++	"drain_poisoned",
++	"shmem_poisoned",
++	"shmem_pin_noentry",
++	"k_skip",
++	"k_verify_pass",
++	"k_verify_save",
++	"k_verify_stored",
++	"k_verify_walked",
++	"k_verify_tagged",
++	"k_verify_flip",
++	"k_verify_aged",
++	"k_verify_cut",
++	"k_walk_hold_max",
++	"k_offanon_drop",
++	"k_walk_rearm",
++	"k_walk_reanchor",
++	"k_walk_lapped",
++	"k_rearm_gen",
++	"k_rearm_part",
++	"k_rearm_ws",
++	"k_walk_unarmed",
++	"k_walk_visit_max",
++	"k_iso_tag0",
++	"k_iso_ref",
++	"k_iso_other",
++	"k_tag0_unoffered",
++	"k_rearm_splice",
++	"k_walk_genneg",
++	"k_walk_off",
++	"k_verify_frozen",
++	"k_rearm_foreign_bound",
++	"k_verify_fatal",
++	"drain_poison_again",
++	"store_noio",
++	"store_noio_ctx_busy",
++	"k_noanon",
++	"pm_io_storage_off",
++	"shrink_storage_off",
++	"ram_hdr_bad",
++	"k_verify_open_walk",
++	"k_verify_capped",
++	"k_verify_attach_cancel",
++	"rprime_pass",
++	"rprime_throttle",
++	"rprime_exempt",
++	"oom_trylock_lost",
++	"oom_verify_wait",
++	"retry_floor",
++	"retry_drop_gr",
++	"file_read_calls",
++	"file_read_bios",
++	"file_read_gaps",
++	"disk_load_pages",
++	"disk_load_freed",
++};
++
+ static atomic_long_t cpte_stat[CPTE_ST_NR];
+ 
+ /*
+@@ -170,6 +266,8 @@ static void cpte_ratio_sample(unsigned int dlen)
+ static struct zs_pool *cpte_pool[MAX_NUMNODES];
+ static struct acomp_pcpu cpte_acomp;
+ 
++static char cpte_compressor[CRYPTO_MAX_ALG_NAME] = "zstd";
++
+ /*
+  * Algorithm ids in the RAM object header.  An id is part of the format,
+  * so a compressor without one cannot be used.  There is one acomp context, so
+@@ -182,8 +280,34 @@ enum cpte_alg {
+ 
+ #define CPTE_HDR_ALG_SHIFT	12
+ 
++static const struct {
++	const char *name;
++	enum cpte_alg alg;
++} cpte_algs[] = {
++	{ "zstd", CPTE_ALG_ZSTD },
++	{ "lz4", CPTE_ALG_LZ4 },
++};
++
+ static enum cpte_alg cpte_boot_alg;
+ 
++/* The algorithm id of compressor @name, or -1 if it has none. */
++static int cpte_alg_of(const char *name)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(cpte_algs); i++)
++		if (!strcmp(name, cpte_algs[i].name))
++			return cpte_algs[i].alg;
++	return -1;
++}
++
++static int __init cpte_compressor_param(char *str)
++{
++	strscpy(cpte_compressor, str, sizeof(cpte_compressor));
++	return 1;
++}
++__setup("cpte.compressor=", cpte_compressor_param);
++
+ /*
+  * Free an entry whose last reference has just gone: the caller got CPUT_FREE
+  * from the put, unpin, unlock or release that satisfied cw1_is_free() (L3), so
+@@ -2732,6 +2856,83 @@ unsigned long cpte_avail_pages(unsigned long nr_anon_lru)
+ }
+ EXPORT_SYMBOL_GPL(cpte_avail_pages);
+ 
++
++/* One writer at a time: the sysfs enabled knob and the debugfs store mode. */
++static DEFINE_MUTEX(cpte_enable_lock);	/* a drain holds it (-EBUSY) */
++static bool cpte_store_up;		/* the store path was initialised (cpte_store_init) */
++
++/*
++ * cpte_drain_anon() finds the mms that hold cptes on init_mm.mmlist, but
++ * swapoff's drain_mmlist() empties that list once no swap device is in use, and cpte entries
++ * are not swap usage.  An mm waiting at return to user (no store, no fork) would then never be
++ * listed again and the drain would stall.  So drain_mmlist() leaves the list alone while this hold
++ * is set.  It is set by every write of a store mode other than off (cpte_store_init(), enabled,
++ * debugfs store_mode), before the mode is written, and by cpte_disable() before its walk:
++ * cpte_drain_anon() keeps a cursor on the list across a dropped mmlist_lock, and an mm unlinked
++ * under it points to itself, so the walk would never end (a second write 0, or a write 0 on a
++ * cpte=off boot, next to a swapoff of the last device).  A failed drain restores the old mode with
++ * the hold still set (cpte_disable()).  It is cleared only after a drain that left no cpte, when
++ * the gate is closed and the gate's SRCU readers are gone, so no cpte exists or can be published.
++ * (A store that reads the mode off after the clear may still install transient cpte PTEs, but its
++ * own abort restores them through rmap, cpte_abort().)  Every setter and the clear hold
++ * cpte_enable_lock or run before userspace (the init), so a clear cannot interleave with a set.
++ * The hold is written and read under mmlist_lock (which nests inside swap_lock): a
++ * drain_mmlist() that read it clear has emptied the list before a store mode turns on, so every
++ * later store lists its mm again (mm_prepare_for_swap_entries()).  The store's mode read is
++ * ordered before that function's unlocked list_empty() by the fully ordered RMWs between them
++ * (e.g. ctab_get_fast()'s try_cmpxchg).  With cpte=off no mode is ever set, so swapoff behaves
++ * as without cpte except during a write of 0.
++ */
++static bool cpte_mmlist_hold;
++
++static void cpte_set_mmlist_hold(bool hold)
++{
++	spin_lock(&mmlist_lock);
++	cpte_mmlist_hold = hold;
++	spin_unlock(&mmlist_lock);
++}
++
++bool cpte_holds_mmlist(void)
++{
++	lockdep_assert_held(&mmlist_lock);
++	return cpte_mmlist_hold;
++}
++
++/*
++ * debugfs: /sys/kernel/debug/cpte/store_mode (0 off, 1 abort, 2 commit).
++ * Values above 2 are refused.
++ */
++static int cpte_store_mode_get(void *data, u64 *val)
++{
++	*val = READ_ONCE(cpte_store_mode);
++	return 0;
++}
++
++static int cpte_store_mode_set(void *data, u64 val)
++{
++	int ret = 0;
++
++	if (val > CPTE_MODE_COMMIT)
++		return -EINVAL;
++	/*
++	 * A drain holds the lock.  A store mode written during it would reopen the store path (or
++	 * reach a store path that cpte=off never built), so the write is refused.
++	 */
++	if (!mutex_trylock(&cpte_enable_lock))
++		return -EBUSY;
++	if (val && !cpte_store_up) {
++		ret = -ENODEV;
++	} else {
++		if (val)
++			cpte_set_mmlist_hold(true);
++		WRITE_ONCE(cpte_store_mode, val);
++	}
++	mutex_unlock(&cpte_enable_lock);
++	return ret;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(cpte_store_mode_fops, cpte_store_mode_get,
++			 cpte_store_mode_set, "%llu\n");
++
+ /*
+  * /proc/meminfo: RAM-tier bytes, pages represented, ctab
+  * metadata bytes, and the disk tier.  @spill_bytes is the live object bytes of
+@@ -2767,6 +2968,28 @@ void cpte_meminfo(unsigned long *ram_bytes, unsigned long *pages,
+ 			    CPTE_STAGE_BYTES;
+ }
+ 
++static int cpte_stats_show(struct seq_file *m, void *v)
++{
++	int i, nid;
++
++	for (i = 0; i < CPTE_ST_NR; i++)
++		seq_printf(m, "%s %ld\n", cpte_stat_name[i],
++			   atomic_long_read(&cpte_stat[i]));
++	/* Kept in the ctab (it counts the chunk-level overflow transitions). */
++	seq_printf(m, "count_overflow %lu\n", cpte_ctab_count_overflow());
++	cpte_gc_stats_show(m);	/* the spill and GC counters */
++	cpte_promote_stats_show(m);
++	cpte_free_audit_stats_show(m);
++	seq_printf(m, "cpte_thp_split %ld\n", atomic_long_read(&cpte_thp_split));
++	/* Pages held by each node's object pool: 0 once every object is gone. */
++	for (nid = 0; nid < MAX_NUMNODES; nid++)
++		if (cpte_pool[nid])
++			seq_printf(m, "zs_pages_node%d %lu\n", nid,
++				   zs_get_total_pages(cpte_pool[nid]));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(cpte_stats);
++
+ /*
+  * /sys/kernel/mm/cpte/enabled and drain_left.  Writing 0 stops new stores
+  * and faults every cpte back, in the writer's context.  The footprint is every live cpte page,
+@@ -2774,11 +2997,514 @@ void cpte_meminfo(unsigned long *ram_bytes, unsigned long *pages,
+  */
+ DEFINE_SRCU(cpte_gate_srcu);		/* the store gate: see cpte_store_folio() */
+ 
++static unsigned long cpte_footprint_pages(void)
++{
++	return atomic_long_read(&cpte_pages_live);
++}
++
++struct cpte_drain_scan {
++	unsigned long addr;
++	bool found;
++};
++
++/* The first non-present cpte PTE stops the walk; cpte_drain_vma() faults it in. */
++static int cpte_drain_pte(pte_t *pte, unsigned long addr, unsigned long next,
++			  struct mm_walk *walk)
++{
++	struct cpte_drain_scan *scan = walk->private;
++	pte_t ptent = ptep_get(pte);
++
++	if (pte_present(ptent) || !softleaf_is_cpte(softleaf_from_pte(ptent)))
++		return 0;
++	scan->addr = addr;
++	scan->found = true;
++	return 1;
++}
++
++/*
++ * A trans-huge PMD holds no cpte, so the walk skips it.  Without this hook the walk
++ * splits every THP of every anon VMA on the list (pagewalk's split_huge_pmd()).
++ * As unuse_pmd_range() does, the walk leaves such a PMD alone.
++ */
++static int cpte_drain_pmd(pmd_t *pmd, unsigned long addr, unsigned long next,
++			  struct mm_walk *walk)
++{
++	pmd_t pmdval = pmdp_get_lockless(pmd);
++
++	if (pmd_present(pmdval) && pmd_trans_huge(pmdval))
++		walk->action = ACTION_CONTINUE;
++	return 0;
++}
++
++/*
++ * The walk visits VM_PFNMAP VMAs too.  A private mapping of a PFNMAP range that was
++ * written holds COW'd anon pages with an anon_vma (vma_has_anon_rmap() admits the VMA), and
++ * cpte can hold them.  Without this, pagewalk skips the VMA and its cptes are never
++ * drained.  The caller has already filtered VMAs (anon rmap, not hugetlb).
++ */
++static int cpte_drain_test(unsigned long addr, unsigned long next, struct mm_walk *walk)
++{
++	return 0;
++}
++
++static const struct mm_walk_ops cpte_drain_ops = {
++	.pte_entry	= cpte_drain_pte,
++	.pmd_entry	= cpte_drain_pmd,
++	.test_walk	= cpte_drain_test,
++	.walk_lock	= PGWALK_RDLOCK,
++};
++
++/*
++ * An entry whose data cannot be read (a DISK read error, a poisoned line) latches CW1_ERR, and
++ * a fault on it is SIGBUS: always for a RAM entry, and for a DISK entry until a later read
++ * clears the latch.  The drain replaces that PTE with the poison marker, as
++ * unuse_pte() does for a failed swap-in (mm/swapfile.c: the hwpoisoned / !uptodate branch),
++ * drops the PTE's COUNT and goes on, so one bad object does not stop the drain.
++ * A later access to the address gets SIGBUS, as after swapoff.
++ */
++enum cpte_poison_state {
++	/* the PTE is no longer a cpte (a racing zap or fault): nothing to do */
++	CPTE_POISON_GONE,
++	CPTE_POISON_DONE,	/* poisoned: the PTE's COUNT was dropped under the PTL */
++	CPTE_POISON_NOERR,	/* a cpte without CW1_ERR: the fault failed for another reason */
++	/*
++	 * A DISK entry without CW1_ERR.  A fault of another PTE on the shared entry
++	 * read it and cleared the latch between this PTE's failed fault and this walk.  Nothing
++	 * is wrong with the entry, so the PTE is faulted again (a new fault, with its own reads).
++	 */
++	CPTE_POISON_AGAIN,
++};
++
++struct cpte_poison_scan {
++	enum cpte_poison_state state;
++	u32 cid;
++};
++
++static int cpte_poison_pte(pte_t *pte, unsigned long addr, unsigned long next,
++			   struct mm_walk *walk)
++{
++	struct cpte_poison_scan *scan = walk->private;
++	pte_t ptent = ptep_get(pte);
++	softleaf_t leaf = softleaf_from_pte(ptent);
++	struct ctab_entry *e;
++	unsigned long w1;
++
++	if (pte_present(ptent) || !softleaf_is_cpte(leaf))
++		return 0;
++	scan->cid = cpte_to_cid(leaf);
++	e = ctab_lookup(scan->cid);	/* live: the PTE under the PTL holds a COUNT (L1) */
++	if (!e) {
++		scan->state = CPTE_POISON_NOERR;
++		return 0;
++	}
++	w1 = atomic_long_read(&e->w1);
++	if (!(w1 & CW1_ERR)) {
++		scan->state = cw1_state(w1) == CST_DISK ? CPTE_POISON_AGAIN : CPTE_POISON_NOERR;
++		return 0;
++	}
++	/*
++	 * The PTE's reference is destroyed under the PTL, as zap_nonpresent_ptes() does for
++	 * a cpte PTE: cpte_zap_entry() drops its COUNT (L1) and frees the entry on the last
++	 * reference (L3).  The MM_SWAPENTS count goes with the PTE, as unuse_pte() does.
++	 */
++	cpte_zap_entry(leaf);
++	set_pte_at(walk->mm, addr, pte, swp_entry_to_pte(make_poisoned_swp_entry()));
++	dec_mm_counter(walk->mm, MM_SWAPENTS);
++	scan->state = CPTE_POISON_DONE;
++	return 0;
++}
++
++static const struct mm_walk_ops cpte_poison_ops = {
++	.pte_entry	= cpte_poison_pte,
++	.pmd_entry	= cpte_drain_pmd,	/* a THP holds no cpte; do not split it */
++	.test_walk	= cpte_drain_test,	/* the same VMAs as the drain walk */
++	.walk_lock	= PGWALK_RDLOCK,
++};
++
++/*
++ * Called after a fault on @addr failed: the PTE is poisoned if its entry is unreadable, and its
++ * COUNT is dropped in the same PTL section (L1; cpte_poison_pte()).  A failure on a cpte whose
++ * entry has no CW1_ERR is not a bad object and stops loudly (-EIO), with one exception:
++ * a DISK entry without a latched error (for instance, a racing fault cleared it) is not
++ * poisoned, and the PTE is faulted again (CPTE_POISON_AGAIN, counted in drain_poison_again).
++ */
++static int cpte_drain_poison(struct vm_area_struct *vma, unsigned long addr)
++{
++	struct cpte_poison_scan scan = { .state = CPTE_POISON_GONE };
++	int ret;
++
++	ret = walk_page_range(vma->vm_mm, addr, addr + PAGE_SIZE, &cpte_poison_ops, &scan);
++	if (ret < 0)
++		return ret;
++	switch (scan.state) {
++	case CPTE_POISON_GONE:
++		return 0;
++	case CPTE_POISON_DONE:
++		cpte_count(CPTE_ST_DRAIN_POISONED, 1);
++		pr_warn_ratelimited("cpte: drain poisoned cid %u at %lx: its data cannot be read\n",
++				    scan.cid, addr);
++		return 0;
++	case CPTE_POISON_AGAIN:
++		/* 0 lets the drain walk fault the PTE again; the PTE is still a cpte */
++		cpte_count(CPTE_ST_DRAIN_POISON_AGAIN, 1);
++		return 0;
++	default:
++		pr_err("cpte: drain fault at %lx failed on cid %u without a latched error\n",
++		       addr, scan.cid);
++		return -EIO;
++	}
++}
++
++/*
++ * Fault one cpte PTE in through the ordinary fault path (do_swap_page() dispatches a cpte to
++ * do_cpte_page()).  Nothing here is a second copy of the load.  FAULT_FLAG_REMOTE: the mm may
++ * not be the writer's.  The mmap lock is held for read by the caller and is not dropped (no
++ * FAULT_FLAG_ALLOW_RETRY), so a PTE is never loaded from a page the walk does not hold.
++ */
++static int cpte_drain_fault(struct vm_area_struct *vma, unsigned long addr)
++{
++	vm_fault_t ret = handle_mm_fault(vma, addr, FAULT_FLAG_REMOTE, NULL);
++
++	if (ret & VM_FAULT_OOM)
++		return -ENOMEM;
++	if (ret & VM_FAULT_ERROR)
++		return cpte_drain_poison(vma, addr);
++	return 0;
++}
++
++/*
++ * One cpte PTE at a time: the walk stops at the first one (PTL held only inside the walk), the
++ * fault runs with no PTL, and the walk re-checks from the same address.  A PTE that the fault
++ * loaded is no longer a cpte, so the walk moves on.
++ *
++ * A fault returns 0 without loading the entry when the entry is busy (a mover or
++ * GC holds its LOCK, cpte_fault_again()).  The PTE is then still a cpte, and the walk finds the
++ * same address again.  Such an address is retried a bounded number of times, with a short sleep,
++ * and then left for the next pass.
++ */
++#define CPTE_DRAIN_BUSY_TRIES	64
++
++static int cpte_drain_vma(struct vm_area_struct *vma)
++{
++	unsigned long addr = vma->vm_start, prev = ULONG_MAX;
++	unsigned int busy = 0;
++
++	while (addr < vma->vm_end) {
++		struct cpte_drain_scan scan = { .addr = 0, .found = false };
++		int ret;
++
++		ret = walk_page_range(vma->vm_mm, addr, vma->vm_end, &cpte_drain_ops, &scan);
++		if (ret < 0)
++			return ret;
++		if (!scan.found)
++			break;
++		if (fatal_signal_pending(current))
++			return -EINTR;
++		if (scan.addr == prev) {
++			if (++busy > CPTE_DRAIN_BUSY_TRIES) {
++				/* still busy after the retries: the next pass finds it again */
++				addr = scan.addr + PAGE_SIZE;
++				busy = 0;
++				continue;
++			}
++			usleep_range(100, 200);
++		} else {
++			busy = 0;
++		}
++		prev = scan.addr;
++		ret = cpte_drain_fault(vma, scan.addr);
++		if (ret)
++			return ret;
++		addr = scan.addr;
++	}
++	return 0;
++}
++
++/*
++ * The mm's anon VMAs, as unuse_mm() walks them in swapoff (mm/swapfile.c).  mmap_lock is held for
++ * read across every DISK read of the mm, so a writer of the mm (mmap, munmap) waits for the mm's
++ * drain, as it waits for swapoff's.
++ */
++static int cpte_drain_mm(struct mm_struct *mm)
++{
++	struct vm_area_struct *vma;
++	int ret = 0;
++	VMA_ITERATOR(vmi, mm, 0);
++
++	mmap_read_lock(mm);
++	/* An OOM victim whose memory is being reaped has no pages the drain can load. */
++	if (check_stable_address_space(mm))
++		goto unlock;
++	for_each_vma(vmi, vma) {
++		if (!vma_has_anon_rmap(vma) || vma_is_hugetlb(vma))
++			continue;
++		ret = cpte_drain_vma(vma);
++		if (ret)
++			break;
++		cond_resched();
++	}
++unlock:
++	mmap_read_unlock(mm);
++	return ret;
++}
++
++/*
++ * Every mm on init_mm.mmlist, as try_to_unuse() walks them: mmget_not_zero() keeps the mm
++ * alive while mmlist_lock is dropped for the walk.  Fork and the first anon store add an mm
++ * to this list (mm_prepare_for_swap_entries()), and only exit or swapoff's drain_mmlist()
++ * removes it.  drain_mmlist() does not while cpte_mmlist_hold is set, which it is whenever a
++ * cpte can exist and during this walk, so every mm that can hold a cpte is on it and the cursor
++ * p stays on the list.
++ */
++static int cpte_drain_anon(void)
++{
++	struct mm_struct *prev_mm = &init_mm, *mm;
++	struct list_head *p;
++	int ret = 0;
++
++	mmget(prev_mm);
++	spin_lock(&mmlist_lock);
++	p = &init_mm.mmlist;
++	while (!fatal_signal_pending(current) && (p = p->next) != &init_mm.mmlist) {
++		mm = list_entry(p, struct mm_struct, mmlist);
++		if (!mmget_not_zero(mm))
++			continue;
++		spin_unlock(&mmlist_lock);
++		mmput(prev_mm);
++		prev_mm = mm;
++		ret = cpte_drain_mm(mm);
++		if (ret)
++			goto out;
++		cond_resched();
++		spin_lock(&mmlist_lock);
++	}
++	spin_unlock(&mmlist_lock);
++	if (!ret && fatal_signal_pending(current))
++		ret = -EINTR;
++out:
++	mmput(prev_mm);
++	return ret;
++}
++
++/*
++ * The drain: a pass walks every mm and every shmem inode with cpte entries.  With the store gate
++ * closed no pass creates a cpte (a fork adds a reference to an existing one), so the footprint
++ * only falls.  A pass that leaves it unchanged is not yet a failure: an entry can be busy (a mover
++ * or GC LOCK), or in an mm the pass has not reached (a fork behind the walker, an exiting mm).
++ * Only CPTE_DRAIN_STUCK_PASSES such passes in a row fail the drain with -EIO, and drain_left keeps
++ * the count.
++ */
++#define CPTE_DRAIN_STUCK_PASSES	3
++
++static int cpte_drain(void)
++{
++	unsigned long left, prev = ULONG_MAX;
++	unsigned int stuck = 0;
++	int ret;
++
++	for (;;) {
++		ret = cpte_drain_anon();
++		if (!ret)
++			ret = shmem_cpte_unuse();
++		if (ret)
++			return ret;
++		left = cpte_footprint_pages();
++		if (!left)
++			return 0;
++		if (fatal_signal_pending(current))
++			return -EINTR;
++		if (left < prev) {
++			prev = left;
++			stuck = 0;
++			continue;
++		}
++		if (++stuck >= CPTE_DRAIN_STUCK_PASSES) {
++			pr_err("cpte: drain stalled: %lu pages left, %u passes with no progress\n",
++			       left, stuck);
++			return -EIO;
++		}
++		usleep_range(10000, 20000);
++	}
++}
++
++/*
++ * Write 0.  The refusal comes first, before stores stop: the drain loads one free page per cpte
++ * page, and with no legacy swap room reclaim cannot make it.  Then stores are off, and the wait
++ * for every store that read the old mode (cpte_store_folio's read section) ends before the walk
++ * starts.  The check is a snapshot; a drain that still runs out of memory fails with -ENOMEM.
++ *
++ * A drain that fails (-ENOMEM, -EINTR from a fatal signal, -EIO) puts the store mode back to the
++ * one in force before the write, as swapoff's failed try_to_unuse() re-inserts the device
++ * (reinsert_swap_info()).  The pages already drained stay ordinary pages; the rest stay stored,
++ * the mmlist hold stays set, and stores resume.  Stores must not stay off: with no swap device,
++ * mode OFF leaves no anon backing (anon_backing_present()), so reclaim could no longer take anon
++ * pages at all (the reject path: no next tier, activate) and the system that just
++ * failed to find memory for the drain would OOM.  A write of 0 always runs cpte_drain(), off or on.
++ */
++static int cpte_disable(void)
++{
++	unsigned long left = cpte_footprint_pages();
++	long poisoned0, poisoned;
++	u32 old_mode;
++	int ret;
++
++	if (left && si_mem_available() < (long)left && get_nr_swap_pages() < (long)left)
++		return -ENOMEM;
++
++	/* The walk below must not see an mm unlinked under its cursor (cpte_mmlist_hold). */
++	cpte_set_mmlist_hold(true);
++	/* cpte_enable_lock is held: no other writer changes the mode between the read and here. */
++	old_mode = READ_ONCE(cpte_store_mode);
++	WRITE_ONCE(cpte_store_mode, CPTE_MODE_OFF);
++	synchronize_srcu(&cpte_gate_srcu);
++
++	poisoned0 = atomic_long_read(&cpte_stat[CPTE_ST_DRAIN_POISONED]);
++	/*
++	 * As swapoff around try_to_unuse(): the drain faults in pages the system may not have
++	 * room for.  An OOM during it picks the drainer first, and the drain then ends with
++	 * -EINTR, which restores the mode below, rather than killing a bystander.
++	 */
++	set_current_oom_origin();
++	ret = cpte_drain();
++	clear_current_oom_origin();
++	poisoned = atomic_long_read(&cpte_stat[CPTE_ST_DRAIN_POISONED]) - poisoned0;
++	if (poisoned)
++		pr_warn("cpte: drain poisoned %ld unreadable entries (drain_poisoned); "
++			"their pages now SIGBUS\n", poisoned);
++	/*
++	 * The kernel does not detach file chunks: the provisioner does.  A
++	 * change of enabled or drain_left is the signal (sysfs_notify), and the chunks are
++	 * empty by now, so the provisioner's shrink can take them.
++	 */
++	if (!ret) {
++		/* No cpte is left and none can be stored: swapoff may empty mmlist again. */
++		cpte_set_mmlist_hold(false);
++		pr_info("cpte: stores off, footprint drained\n");
++	} else {
++		/*
++		 * swapoff parity (reinsert_swap_info()): stores resume in the old mode.  The hold
++		 * stays set, since cptes remain and new ones will be stored.
++		 */
++		WRITE_ONCE(cpte_store_mode, old_mode);
++		if (old_mode != CPTE_MODE_OFF)
++			pr_warn("cpte: drain failed (%d); stores restored, %lu pages still stored\n",
++				ret, cpte_footprint_pages());
++	}
++	sysfs_notify(cpte_kobj, NULL, "enabled");
++	sysfs_notify(cpte_kobj, NULL, "drain_left");
++	return ret;
++}
++
++static ssize_t enabled_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", READ_ONCE(cpte_store_mode) == CPTE_MODE_COMMIT);
++}
++
++static ssize_t enabled_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	bool on;
++	int ret;
++
++	ret = kstrtobool(buf, &on);
++	if (ret)
++		return ret;
++	if (!mutex_trylock(&cpte_enable_lock))
++		return -EBUSY;
++	if (on) {
++		/* Enabling cannot create a store path that the boot did not (cpte=off). */
++		if (cpte_store_up) {
++			cpte_set_mmlist_hold(true);
++			WRITE_ONCE(cpte_store_mode, CPTE_MODE_COMMIT);
++			/* A provisioner waiting to re-attach chunks reads enabled again. */
++			sysfs_notify(cpte_kobj, NULL, "enabled");
++		} else {
++			ret = -ENODEV;
++		}
++	} else {
++		ret = cpte_disable();
++	}
++	mutex_unlock(&cpte_enable_lock);
++	return ret ? ret : count;
++}
++
++static ssize_t drain_left_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%lu\n", cpte_footprint_pages());
++}
++
++static struct kobj_attribute enabled_attr = __ATTR(enabled, 0644, enabled_show, enabled_store);
++static struct kobj_attribute drain_left_attr = __ATTR_RO(drain_left);
++
++/*
++ * /sys/kernel/mm/cpte/swp_type: the swap type that names cpte entries in
++ * /proc/PID/pagemap and in the PTEs themselves, so tools can tell a cpte from
++ * a swap entry.  The value is SWP_CPTE, outside the range of real swap devices.
++ */
++static ssize_t swp_type_show(struct kobject *kobj,
++			     struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", SWP_CPTE);
++}
++
++static struct kobj_attribute swp_type_attr = __ATTR_RO(swp_type);
++
+ struct kobject *cpte_kobj;	/* /sys/kernel/mm/cpte: cpte_file.c adds spill/ */
+ 
++static int __init cpte_sysfs_init(void)
++{
++	struct kobject *kobj = kobject_create_and_add("cpte", mm_kobj);
++	int ret;
++
++	if (!kobj)
++		return -ENOMEM;
++	ret = sysfs_create_file(kobj, &swp_type_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(kobj, &enabled_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(kobj, &drain_left_attr.attr);
++	if (ret)
++		kobject_put(kobj);
++	else
++		cpte_kobj = kobj;
++	return ret;
++}
++late_initcall(cpte_sysfs_init);
++
++/*
++ * The over-high drain: the shrinker refused sc->memcg on sc->nid for
++ * want of staging room, so a memcg above its memory.high may need the drain.  cpte_drain_arm()
++ * checks the memcg itself.  Without memcg there is no memory.high to drain.
++ */
++static void cpte_shrink_arm(struct shrink_control *sc)
++{
++#ifdef CONFIG_MEMCG
++	cpte_drain_arm(sc->nid, sc->memcg);
++#endif
++}
++
+ /* The most one scan() call is asked to take (SHRINK_BATCH, mm/shrinker.c; ->batch is 0). */
+ #define CPTE_SHRINK_BATCH	128UL
+ 
++/*
++ * count() answers a BUSY tier with 0, so shrink_slab() calls no
++ * scan() and the mover's refusal would go uncounted.  It is counted here as one refused
++ * batch, the most one scan() call would have been asked to take, and only when the RAM
++ * tier holds objects the mover could take on this node.  It goes to the pass's mover count,
++ * of which the throttle takes at most SWAP_CLUSTER_MAX, as count() runs once per
++ * memcg the pass visits.
++ */
++static void cpte_shrink_note_busy(struct shrink_control *sc)
++{
++	unsigned long nr;
++
++	if (!cpte_tier_busy_now(sc->nid))
++		return;
++	nr = min(cpte_spill_ram_count(sc->nid, sc->memcg), CPTE_SHRINK_BATCH);
++	if (nr)
++		cpte_spill_note_mover_noroom(cpte_spill_room_cause(sc->nid), nr);
++}
++
+ /*
+  * No cpte write or discard is submitted while storage is suspended.
+  * The spill workqueue is frozen over that window, which covers its work.  It does not cover a
+@@ -2793,3 +3519,273 @@ bool cpte_storage_off(void)
+ 		return true;
+ 	return false;
+ }
++
++/*
++ * The spill shrinker: the one shrinker of the RAM
++ * tier, modelled on zswap's (zswap.c:1170-1181 setup, :1075-1094 scan, :1096-1155
++ * count).  count() reports the RAM-tier pages in scope less the protection of
++ * the disk refaults, and nothing while the disk tier cannot take more.  scan() queues
++ * the copies (cpte_spill_scan); their RAM is freed at IO completion.
++ *
++ * The disk-refault protection in cpte_shrink_count() is adapted from
++ * zswap_shrinker_count() in mm/zswap.c (GPL-2.0-or-later):
++ * Copyright (C) 2012  Seth Jennings <sjenning@linux.vnet.ibm.com>
++ */
++static unsigned long cpte_shrink_count(struct shrinker *shrink,
++				       struct shrink_control *sc)
++{
++	struct lruvec *lruvec;
++	atomic_long_t *nr_disk_refaults;
++	unsigned long nr_freeable, nr_remain, cur;
++
++	cpte_count(CPTE_ST_SHRINK_COUNT, 1);
++	/* zswap.c:1111-1117: spilling does IO, so a reclaim that may not do IO gets nothing. */
++	if (!gfp_has_io_fs(sc->gfp_mask))
++		return 0;
++	/*
++	 * Memcg reclaim does not apply gfp_allowed_mask, so the gfp
++	 * test above passes while storage is suspended.  Nothing is offered; after the resume
++	 * the next reclaim spills as before.
++	 */
++	if (cpte_storage_off()) {
++		cpte_count(CPTE_ST_SHRINK_STORAGE_OFF, 1);
++		return 0;
++	}
++	if (!cpte_spill_room(sc->nid)) {
++		cpte_shrink_note_busy(sc);
++		cpte_shrink_arm(sc);
++		return 0;
++	}
++	nr_freeable = cpte_spill_ram_count(sc->nid, sc->memcg);
++	if (!nr_freeable)
++		return 0;
++
++	/*
++	 * zswap.c:1141-1155: the refaults that happened in this memcg protect the
++	 * RAM tier by as many pages as they would have been worth; the protection
++	 * is spent by the counts that follow.
++	 */
++	lruvec = mem_cgroup_lruvec(sc->memcg, NODE_DATA(sc->nid));
++	nr_disk_refaults = &lruvec->cpte_lruvec_state.nr_disk_refaults;
++	cur = atomic_long_read(nr_disk_refaults);
++	do {
++		if (nr_freeable >= cur)
++			nr_remain = 0;
++		else
++			nr_remain = cur - nr_freeable;
++	} while (!atomic_long_try_cmpxchg(nr_disk_refaults, &cur, nr_remain));
++
++	nr_freeable -= cur - nr_remain;
++	if (!nr_freeable)
++		return 0;
++	cpte_spill_note_shrink_count();
++	return nr_freeable;
++}
++
++static unsigned long cpte_shrink_scan(struct shrinker *shrink,
++				      struct shrink_control *sc)
++{
++	long moved;
++
++	/*
++	 * zswap.c:1081-1085: spilling does IO, so a reclaim that may not do IO or enter
++	 * the filesystem stops here.  An attach that holds cpte_file_lock does not stop
++	 * the scan, even when it is the reclaimer: the spill takes no registry lock
++	 * (cpte_file_get() is lockless), so it cannot wait on that holder.
++	 */
++	if (!gfp_has_io_fs(sc->gfp_mask))
++		return SHRINK_STOP;
++	/* The mask or the suspend may have changed since count(). */
++	if (cpte_storage_off()) {
++		cpte_count(CPTE_ST_SHRINK_STORAGE_OFF, 1);
++		return SHRINK_STOP;
++	}
++	moved = cpte_spill_scan(sc->nid, sc->memcg, sc->nr_to_scan);
++	cpte_spill_note_shrink_scan(moved);
++	if (moved <= 0) {
++		enum cpte_room room = cpte_spill_room_cause(sc->nid);
++
++		/*
++		 * A BUSY refusal counts the whole scan in the reclaim pass's
++		 * mover count (the tier went BUSY after count(); count() counts its own refusal).
++		 */
++		cpte_spill_note_mover_noroom(room, sc->nr_to_scan);
++		/* No buffer could be opened: the same refusal as count()'s. */
++		if (room != CPTE_ROOM_OK)
++			cpte_shrink_arm(sc);
++	}
++	return moved > 0 ? moved : SHRINK_STOP;
++}
++
++static int __init cpte_shrinker_init(void)
++{
++	struct shrinker *shrinker;
++	int ret;
++
++	shrinker = shrinker_alloc(SHRINKER_NUMA_AWARE | SHRINKER_MEMCG_AWARE,
++				  "mm-cpte");
++	if (!shrinker)
++		return -ENOMEM;
++
++	shrinker->count_objects = cpte_shrink_count;
++	shrinker->scan_objects = cpte_shrink_scan;
++	shrinker->batch = 0;
++	shrinker->seeks = DEFAULT_SEEKS;
++
++	/* As zswap: the lists are set up against the shrinker, then it registers. */
++	ret = ctab_lru_init(shrinker);
++	if (ret) {
++		shrinker_free(shrinker);
++		return ret;
++	}
++	shrinker_register(shrinker);
++	return 0;
++}
++
++/*
++ * One compress on each online CPU at init, so that the compressor's per-CPU stream exists
++ * before the first store.  The acomp layer gives a stream only to the first possible CPU at the
++ * transform's init (crypto_acomp_alloc_streams); a request on another CPU uses that one, marks
++ * its CPU wanted and queues acomp_stream_workfn, which allocates the CPU's stream with
++ * GFP_KERNEL (zstd: kvmalloc of 1568768 bytes).  cpte stores only under reclaim, so without this
++ * each CPU's first store queues that allocation under pressure by construction, and the
++ * worker's GFP_KERNEL allocation (acomp_stream_workfn -> zstd_alloc_stream) may then reach the
++ * OOM killer and kill the workload.  Here the worker runs at boot with memory free.  The cost is a
++ * stream (about 1.5 MiB for zstd) on every online CPU, which the lazy path also reaches once
++ * every CPU has stored.  A stream is freed only with the algorithm, so a CPU that goes offline
++ * and back keeps its stream.  The residual: a CPU first onlined after init keeps the lazy path
++ * (no hotplug callback here).  A failure only prints: the lazy path stays.
++ */
++static long cpte_acomp_warm_one(void *page)
++{
++	struct acomp_pcpu_ctx *ctx;
++	struct scatterlist input, output;
++	int ret;
++
++	/* A bound worker runs this on the CPU being warmed: its ctx and its stream. */
++	ctx = acomp_pcpu_lock(&cpte_acomp);
++	sg_init_table(&input, 1);
++	sg_set_page(&input, page, PAGE_SIZE, 0);
++	/* As cpte_compress_folio() does: the payload after the 2-byte length prefix. */
++	sg_init_one(&output, ctx->buffer + 2, PAGE_SIZE);
++	acomp_request_set_params(ctx->req, &input, &output, PAGE_SIZE, PAGE_SIZE);
++	ret = crypto_wait_req(crypto_acomp_compress(ctx->req), &ctx->wait);
++	acomp_pcpu_unlock(ctx);
++	return ret;
++}
++
++static void __init cpte_acomp_warm(void)
++{
++	unsigned int ok = 0, i;
++	struct page *page;
++	u8 *p;
++	int cpu;
++
++	page = alloc_page(GFP_KERNEL);
++	if (!page) {
++		pr_info("cpte: acomp warm cpus 0 of %u (no page)\n", num_online_cpus());
++		return;
++	}
++	/* Not one byte repeated: the compressor runs its stream, and the output fits a page. */
++	p = page_address(page);
++	for (i = 0; i < PAGE_SIZE; i++)
++		p[i] = i % 251;
++	/* As work_on_cpu_safe() did (!SMP-only here): each CPU stays online for its work. */
++	cpus_read_lock();
++	for_each_online_cpu(cpu)
++		if (!work_on_cpu(cpu, cpte_acomp_warm_one, page))
++			ok++;
++	cpus_read_unlock();
++	__free_page(page);
++	pr_info("cpte: acomp warm cpus %u of %u\n", ok, num_online_cpus());
++}
++
++static int __init cpte_store_init(void)
++{
++	const char *name = cpte_compressor;
++	struct dentry *dir;
++	char pool_name[16];
++	int nid, ret;
++
++	if (!cpte_ctab_enabled())
++		return 0;
++
++	/* The RAM header keeps dlen in 12 bits; a larger page needs another format. */
++	if (CPTE_RAM_DLEN_MAX > CPTE_HDR_DLEN_MASK) {
++		pr_err("cpte: page size %lu too large for the RAM header\n", PAGE_SIZE);
++		return -EINVAL;
++	}
++
++	if (cpte_alg_of(name) < 0) {
++		pr_err("cpte: compressor %s has no algorithm id, using lz4\n", name);
++		name = "lz4";
++	}
++	if (!crypto_has_acomp(name, 0, 0)) {
++		pr_warn("cpte: compressor %s unavailable, using lz4\n", name);
++		name = "lz4";
++	}
++	cpte_boot_alg = cpte_alg_of(name);
++	/*
++	 * The largest object is a RAW one on disk: its header and the page,
++	 * which cpte_disk_read() copies whole into this buffer before it strips the
++	 * header.  A compressed object needs only PAGE_SIZE + 2.
++	 */
++	ret = acomp_pcpu_init(&cpte_acomp, name, PAGE_SIZE + CPTE_OBJ_HDR_BYTES + 2);
++	if (ret)
++		return ret;
++	cpte_acomp_warm();
++
++	for_each_online_node(nid) {
++		snprintf(pool_name, sizeof(pool_name), "cpte-%d", nid);
++		cpte_pool[nid] = zs_create_pool(pool_name);
++		if (!cpte_pool[nid]) {
++			ret = -ENOMEM;
++			goto err;
++		}
++	}
++
++	/*
++	 * Before commit is on: the chunk lists and the shrinker must exist before
++	 * the first RAM entry can be added to a list.
++	 */
++	ret = cpte_shrinker_init();
++	if (ret)
++		goto err;
++
++	/* The staging buffers, four per node, before commit is on. */
++	ret = cpte_spill_init();
++	if (ret)
++		goto err;
++
++	dir = debugfs_lookup("cpte", NULL);
++	if (dir) {
++		debugfs_create_file("store_mode", 0644, dir, NULL,
++				    &cpte_store_mode_fops);
++		debugfs_create_file("stats", 0444, dir, NULL,
++				    &cpte_stats_fops);
++		dput(dir);
++	}
++
++	/*
++	 * cpte=on means the store path is wanted: commit by default.  Set only
++	 * now, after every pool exists, so a failed init never leaves commit on.
++	 * The debugfs knob still overrides it (the tests set modes explicitly).
++	 */
++	cpte_set_mmlist_hold(true);
++	WRITE_ONCE(cpte_store_mode, CPTE_MODE_COMMIT);
++	cpte_store_up = true;
++
++	pr_info("cpte: store path ready, compressor %s\n", name);
++	return 0;
++
++err:
++	for (nid = 0; nid < MAX_NUMNODES; nid++) {
++		if (cpte_pool[nid]) {
++			zs_destroy_pool(cpte_pool[nid]);
++			cpte_pool[nid] = NULL;
++		}
++	}
++	acomp_pcpu_destroy(&cpte_acomp);
++	return ret;
++}
++late_initcall(cpte_store_init);
+diff --git a/mm/cpte_ctab.c b/mm/cpte_ctab.c
+index 82b345b65..a1c56de59 100644
+--- a/mm/cpte_ctab.c
++++ b/mm/cpte_ctab.c
+@@ -71,6 +71,18 @@ static DEFINE_SPINLOCK(ctab_l2_lock);
+ 
+ static bool cpte_enabled;
+ 
++static int __init cpte_param(char *str)
++{
++	if (!strcmp(str, "on"))
++		cpte_enabled = true;
++	else if (!strcmp(str, "off"))
++		cpte_enabled = false;
++	else
++		pr_warn("cpte: unknown value '%s' (use on/off)\n", str);
++	return 1;
++}
++__setup("cpte=", cpte_param);
++
+ bool cpte_ctab_enabled(void)
+ {
+ 	return cpte_enabled;
+diff --git a/mm/internal.h b/mm/internal.h
+index a5bcfa23f..2cabd52a0 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -520,6 +520,20 @@ static inline bool cpte_oom_lost_wait(gfp_t gfp)
+ }
+ #endif
+ 
++/*
++ * While this is true, drain_mmlist() (swapoff) leaves init_mm.mmlist alone,
++ * because cpte entries are not swap usage and the cpte drain walks that list.  Called with
++ * mmlist_lock held.
++ */
++#ifdef CONFIG_CPTE
++bool cpte_holds_mmlist(void);
++#else
++static inline bool cpte_holds_mmlist(void)
++{
++	return false;
++}
++#endif
++
+ /*
+  * cpte_dup_ref() returns this when the entry's PIN is saturated or LOCK is held, and it
+  * holds neither a pin nor a COUNT: the fork drops the PTLs, copies the PTE again, and
+diff --git a/mm/swapfile.c b/mm/swapfile.c
+index f0300cc86..0ccde4067 100644
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -2975,8 +2975,10 @@ static void drain_mmlist(void)
+ 		if (swap_usage_in_pages(swap_info[type]))
+ 			return;
+ 	spin_lock(&mmlist_lock);
+-	list_for_each_safe(p, next, &init_mm.mmlist)
+-		list_del_init(p);
++	/* An mm holding a cpte must stay listed for the cpte drain. */
++	if (!cpte_holds_mmlist())
++		list_for_each_safe(p, next, &init_mm.mmlist)
++			list_del_init(p);
+ 	spin_unlock(&mmlist_lock);
+ }
+ 
+-- 
+2.98.0
+

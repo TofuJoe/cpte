@@ -1,0 +1,1535 @@
+From 58eeab44985fad8c27ae8afb6f6a702cabf5fd1d Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:43:58 +0000
+Subject: [PATCH 09/29] mm/cpte: add the ctab, the cid to entry table
+
+Every stored page is named by a 32-bit compressed object id (cid).
+Add the table that maps a cid to its 16-byte entry, the ctab.
+
+Word 0 of an entry is the object's location.  Word 1 packs the
+references:
+
+- COUNT, 8 bits, one per PTE or shmem slot that holds the entry;
+- PIN, 4 bits, the users that dropped the page table lock while they
+  use it;
+- the state (INFLIGHT, RAM, FILL, DISK or CACHED), plus the LOCK and
+  MOVE bits that movers take.
+
+An entry is free once COUNT and PIN are 0, neither bit is set and the
+state is not INFLIGHT.  The atomic operation whose result first
+satisfies that is the only freer.  A COUNT that does not fit in its 8
+bits moves to an overflow xarray, owned by the chunk and updated under
+the chunk lock.
+
+The table is two-level: an L1 array of L2 pages of chunk pointers.  A
+chunk is one page of entries (256 with 4 KiB pages) and a separately
+allocated header, and chunk numbers come from an IDA, starting at 1 so
+that cid 0 is never handed out.  Each memory cgroup and node (struct
+lruvec) owns a current chunk per class (cold and warm) and one spare
+chunk, which a GFP_KERNEL | __GFP_NORETRY work item refills, so reclaim
+takes cids without allocating.  A chunk that is no longer current is
+freed after an RCU grace period once its last entry goes.
+
+Chunks that hold RAM objects sit on per-memcg list_lrus, one per class,
+that the spill shrinker added later in this series walks.  The table
+itself is allocated by a subsys initcall, and only when cpte is
+enabled; the switch that enables it comes later in the series.
+
+The same lruvec state carries counters that later patches use: the disk
+entries of the memcg on the node, its disk refaults and the number of
+its folios on which a store was refused.
+
+debugfs gets ctab and lru, which report the table's counters and the
+chunk lists.  mm/Makefile gets the line that builds mm/cpte_ctab.o
+under CONFIG_CPTE.
+
+The rules are documented in Documentation/admin-guide/mm/cpte.rst
+("Locking and lifetime rules": L1 to L7, and "Debugfs interface
+(unstable)"), added later in this series.  struct lruvec gains the
+per-(memcg, node) allocation state, initialised in lruvec_init() and
+torn down when a memcg's per-node info is freed.  Without CONFIG_CPTE
+struct lruvec has no such field and the two calls are empty inline
+functions.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ include/linux/mmzone.h |   65 +++
+ mm/Makefile            |    1 +
+ mm/cpte_ctab.c         | 1150 ++++++++++++++++++++++++++++++++++++++++
+ mm/cpte_internal.h     |  175 ++++++
+ mm/memcontrol.c        |    5 +
+ mm/mmzone.c            |    1 +
+ 6 files changed, 1397 insertions(+)
+ create mode 100644 mm/cpte_ctab.c
+ create mode 100644 mm/cpte_internal.h
+
+diff --git a/include/linux/mmzone.h b/include/linux/mmzone.h
+index 72ffb2959..d0cfd70cc 100644
+--- a/include/linux/mmzone.h
++++ b/include/linux/mmzone.h
+@@ -23,6 +23,7 @@
+ #include <linux/page-flags.h>
+ #include <linux/local_lock.h>
+ #include <linux/zswap.h>
++#include <linux/workqueue_types.h>
+ #include <linux/sizes.h>
+ #include <asm/page.h>
+ 
+@@ -739,6 +740,67 @@ struct lru_cost {
+ 	unsigned long		last_io;
+ };
+ 
++#ifdef CONFIG_CPTE
++struct ctab_chunk_hdr;
++
++/*
++ * A spare ctab chunk held per lruvec: one order-0 entries page plus a
++ * separately kmalloc'd header.  The chunk number is assigned here (when it is
++ * allocated by the refill worker) so the reclaim path can consume the spare
++ * without sleeping.
++ */
++struct cpte_chunk {
++	struct ctab_chunk_hdr	*hdr;
++	struct page		*entries_page;
++	u32			chunk_no;
++};
++
++/*
++ * Per-(memcg, node) ctab allocation state.  cur[2] is the chunk being
++ * filled for each class (CTAB_COLD, CTAB_WARM); spare is refilled by a
++ * GFP_KERNEL work item whenever it is consumed, so reclaim never has to
++ * allocate the page/header itself.
++ */
++struct cpte_lruvec_state {
++	spinlock_t		lock;	/* protects cur[] and spare */
++	struct ctab_chunk_hdr	*cur[2];	/* CTAB_COLD, CTAB_WARM */
++	struct cpte_chunk	spare;
++	struct work_struct	refill_work;
++	/*
++	 * DISK entries of this memcg on this node; the disk refaults, counted
++	 * (cpte_disk_refault); and the protection the shrinker's count()
++	 * subtracts, which grows with refaults and decays as count() spends it
++	 * (zswap's nr_disk_swapins).
++	 */
++	atomic_long_t		nr_disk;
++	atomic_long_t		disk_refaults;
++	atomic_long_t		nr_disk_refaults;
++	/*
++	 * The marked (PG_cpte_attempted) folios charged to this memcg on this node, the
++	 * lruvec share of mm/cpte.c's per-zone gauge, moved at the same sites.  Read by
++	 * reclaim's closed-lruvec rule (mm/vmscan.c cpte_lruvec_noanon).  A folio's lruvec
++	 * changes only at an uncharge or a migration, which drop the mark first
++	 * (cpte_attempted_uncharged), and at a reparent, which moves the count with the folios
++	 * (cpte_marked_reparent).
++	 */
++	atomic_long_t		nr_marked;
++};
++
++void cpte_lruvec_state_init(struct lruvec *lruvec);
++void cpte_lruvec_state_destroy(struct lruvec *lruvec);
++#else
++struct cpte_lruvec_state {
++};
++
++static inline void cpte_lruvec_state_init(struct lruvec *lruvec)
++{
++}
++
++static inline void cpte_lruvec_state_destroy(struct lruvec *lruvec)
++{
++}
++#endif
++
+ struct lruvec {
+ 	struct list_head		lists[NR_LRU_LISTS];
+ 	/* per lruvec lru_lock for memcg */
+@@ -771,6 +833,9 @@ struct lruvec {
+ 	struct pglist_data *pgdat;
+ #endif
+ 	struct zswap_lruvec_state zswap_lruvec_state;
++#ifdef CONFIG_CPTE
++	struct cpte_lruvec_state cpte_lruvec_state;
++#endif
+ };
+ 
+ /* Isolate for asynchronous migration */
+diff --git a/mm/Makefile b/mm/Makefile
+index 919a3aff0..f9ba65eda 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -120,6 +120,7 @@ obj-$(CONFIG_PAGE_OWNER) += page_owner.o
+ obj-$(CONFIG_MEMORY_ISOLATION) += page_isolation.o
+ obj-$(CONFIG_ZSMALLOC)	+= zsmalloc.o
+ obj-$(CONFIG_ZSMALLOC_KUNIT_TEST) += zsmalloc_kunit.o
++obj-$(CONFIG_CPTE)	+= cpte_ctab.o
+ obj-$(CONFIG_GENERIC_EARLY_IOREMAP) += early_ioremap.o
+ obj-$(CONFIG_CMA)	+= cma.o
+ obj-$(CONFIG_NUMA) += numa.o
+diff --git a/mm/cpte_ctab.c b/mm/cpte_ctab.c
+new file mode 100644
+index 000000000..7a74517d7
+--- /dev/null
++++ b/mm/cpte_ctab.c
+@@ -0,0 +1,1150 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * cpte ctab: the cid -> 16-byte entry table and its refcount rules
++ * (L1-L7, as Documentation/admin-guide/mm/cpte.rst defines them in "The rules").
++ *
++ * Geometry (4 KiB pages): L1[2^15] -> L2 page[512] -> chunk[256 entries].
++ * A chunk is one order-0 page of entries plus a separately kmalloc'd header.
++ * Chunk numbers (cid >> 8) come from an IDA; chunk 0 is reserved so cid 0 is
++ * never handed out.  L2 pages are allocated on demand and never freed.
++ *
++ * Ownership: each (lruvec, class) has a "current" chunk and one spare
++ * chunk refilled by a GFP_KERNEL work item; reclaim only ever needs a
++ * non-sleeping gfp here because the page/header allocation is done by the
++ * worker.  The current/non-current state of a chunk and whether it is being
++ * freed (is_current/dead) live in the header and are protected by hdr->lock.
++ *
++ * Lock order: st->lock (cpte_lruvec_state.lock) before hdr->lock.  The header
++ * lock never nests inside anything but st->lock, except the list_lru node
++ * lock, which nests inside hdr->lock (the RAM chunk lists below):
++ * nothing takes hdr->lock while it holds a list_lru lock.
++ */
++#include <linux/cgroup.h>
++#include <linux/cpte.h>
++#include <linux/debugfs.h>
++#include <linux/gfp.h>
++#include <linux/idr.h>
++#include <linux/init.h>
++#include <linux/list_lru.h>
++#include <linux/memcontrol.h>
++#include <linux/mm.h>
++#include <linux/mmzone.h>
++#include <linux/module.h>
++#include <linux/seq_file.h>
++#include <linux/shrinker.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/workqueue.h>
++
++#include <kunit/visibility.h>
++
++#include "cpte_internal.h"
++
++/*
++ * Seams for the deterministic overflow race test in cpte_ctab_kunit.c: a KUnit
++ * static stub redirects the call only in the test's own task.  Compiled out
++ * unless the cpte KUnit tests are built.
++ */
++#if IS_ENABLED(CONFIG_CPTE_KUNIT_TEST)
++#include <kunit/static_stub.h>
++#define CTAB_KUNIT_SEAM(fn, args...)	KUNIT_STATIC_STUB_REDIRECT(fn, args)
++#else
++#define CTAB_KUNIT_SEAM(fn, args...)	((void)(fn))
++#endif
++
++/*
++ * L1 -> L2 page -> chunk header -> entries.  ctab_l1[l1] is the L2 page
++ * (an array of CTAB_L2_SIZE pointers to chunk headers), or NULL until the
++ * first chunk in that 2^9 range is allocated.
++ */
++static struct ctab_chunk_hdr ***ctab_l1;
++static DEFINE_IDA(ctab_ida);
++
++static atomic_long_t ctab_chunks_allocated;
++static atomic_long_t ctab_entries_used;
++static atomic_long_t ctab_l2_pages;
++/* The spare refill's outcomes (cpte_refill_spare_work), shown in cpte/ctab. */
++static atomic_long_t ctab_spare_refill_ok;
++static atomic_long_t ctab_spare_refill_fail;
++
++static DEFINE_SPINLOCK(ctab_l2_lock);
++
++static bool cpte_enabled;
++
++bool cpte_ctab_enabled(void)
++{
++	return cpte_enabled;
++}
++EXPORT_SYMBOL_GPL(cpte_ctab_enabled);
++
++unsigned long cpte_ctab_chunks_allocated(void)
++{
++	return atomic_long_read(&ctab_chunks_allocated);
++}
++EXPORT_SYMBOL_IF_KUNIT(cpte_ctab_chunks_allocated);
++
++unsigned long cpte_ctab_entries_used(void)
++{
++	return atomic_long_read(&ctab_entries_used);
++}
++EXPORT_SYMBOL_IF_KUNIT(cpte_ctab_entries_used);
++
++/*
++ * Bytes the ctab itself holds: one page plus header per chunk, the L2 pages and
++ * the L1 array.  Reported as CpteMeta in /proc/meminfo.
++ */
++unsigned long cpte_ctab_meta_bytes(void)
++{
++	unsigned long l1 = ctab_l1 ? CTAB_L1_SIZE * sizeof(ctab_l1[0]) : 0;
++
++	return cpte_ctab_chunks_allocated() *
++		       (PAGE_SIZE + sizeof(struct ctab_chunk_hdr)) +
++	       atomic_long_read(&ctab_l2_pages) * PAGE_SIZE + l1;
++}
++
++/*
++ * The objcg for (memcg, nid), taken from the per-node objcg of the lruvec's
++ * memcg.  Returns NULL without CONFIG_MEMCG, with the memory controller disabled, and for a
++ * memcg past css offline (memcg_reparent_objcgs() has cleared its per-node objcg).  The root
++ * memcg has one (its is_root objcg).  Caller gets a reference.
++ */
++static struct obj_cgroup *cpte_lruvec_objcg(struct lruvec *lruvec)
++{
++#ifdef CONFIG_MEMCG
++	struct mem_cgroup_per_node *mz;
++	struct obj_cgroup *objcg = NULL;
++
++	if (mem_cgroup_disabled())
++		return NULL;
++
++	mz = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
++	rcu_read_lock();
++	objcg = rcu_dereference(mz->objcg);
++	if (objcg)
++		obj_cgroup_get(objcg);
++	rcu_read_unlock();
++
++	return objcg;
++#else
++	return NULL;
++#endif
++}
++
++static u32 ctab_chunk_cid(const struct ctab_chunk_hdr *hdr, unsigned int index)
++{
++	return ((u32)hdr->chunk_no << CTAB_CHUNK_SHIFT) | index;
++}
++
++struct ctab_chunk_hdr *ctab_lookup_hdr(u32 cid)
++{
++	struct ctab_chunk_hdr **page2;
++	struct ctab_chunk_hdr *hdr = NULL;
++	unsigned int l1, l2;
++
++	if (cid == 0)
++		return NULL;
++
++	if (!ctab_l1)
++		return NULL;
++
++	l1 = cid >> (CTAB_CHUNK_SHIFT + CTAB_L2_SHIFT);
++	l2 = (cid >> CTAB_CHUNK_SHIFT) & (CTAB_L2_SIZE - 1);
++
++	rcu_read_lock();
++	page2 = rcu_dereference(ctab_l1[l1]);
++	if (page2)
++		hdr = rcu_dereference(page2[l2]);
++	rcu_read_unlock();
++
++	return hdr;
++}
++EXPORT_SYMBOL_IF_KUNIT(ctab_lookup_hdr);
++
++struct ctab_entry *ctab_lookup(u32 cid)
++{
++	struct ctab_chunk_hdr *hdr = ctab_lookup_hdr(cid);
++
++	if (!hdr)
++		return NULL;
++	return &hdr->entries[cid & (CTAB_PER_CHUNK - 1)];
++}
++EXPORT_SYMBOL_IF_KUNIT(ctab_lookup);
++
++/* First-fit run of @nr free bits in the used bitmap; caller holds hdr->lock. */
++static int ctab_find_run_locked(struct ctab_chunk_hdr *hdr, unsigned int nr)
++{
++	unsigned int i, j;
++
++	for (i = 0; i + nr <= CTAB_PER_CHUNK; i++) {
++		for (j = 0; j < nr; j++)
++			if (test_bit(i + j, hdr->used))
++				break;
++		if (j == nr)
++			return i;
++	}
++	return -1;
++}
++
++/*
++ * Mark @nr entries used starting at @index and initialise them to w0 = 0,
++ * w1 = 0 (STATE = INFLIGHT, COUNT = 0).  Caller holds hdr->lock.
++ */
++static void ctab_mark_used_locked(struct ctab_chunk_hdr *hdr,
++				  unsigned int index, unsigned int nr)
++{
++	unsigned int i;
++
++	for (i = 0; i < nr; i++) {
++		__set_bit(index + i, hdr->used);
++		hdr->entries[index + i].w0 = 0;
++		atomic_long_set(&hdr->entries[index + i].w1, 0);
++	}
++	hdr->nr_used += nr;
++	atomic_long_add(nr, &ctab_entries_used);
++}
++
++/* Try to allocate a run in @hdr; returns the index or -1. */
++static int ctab_try_alloc_run(struct ctab_chunk_hdr *hdr, unsigned int nr)
++{
++	int index;
++
++	spin_lock(&hdr->lock);
++	index = ctab_find_run_locked(hdr, nr);
++	if (index >= 0)
++		ctab_mark_used_locked(hdr, index, nr);
++	spin_unlock(&hdr->lock);
++
++	return index;
++}
++
++/* Allocate a chunk (page + header + IDA number).  Header owns the objcg ref. */
++static int ctab_chunk_alloc(struct lruvec *lruvec, gfp_t gfp,
++			    struct cpte_chunk *chunk)
++{
++	struct ctab_chunk_hdr *hdr;
++	struct ctab_entry *entries;
++	struct page *page;
++	struct obj_cgroup *objcg;
++	unsigned int max_chunk;
++	int ret;
++
++	/*
++	 * chunk_no = cid >> CTAB_CHUNK_SHIFT, so the usable chunk numbers are
++	 * [1, cpte_cid_max() >> CTAB_CHUNK_SHIFT].  Use an inclusive ceiling so
++	 * the last chunk cannot contain cids beyond cpte_cid_max() when
++	 * cpte_cid_max() + 1 is not a multiple of CTAB_PER_CHUNK.
++	 */
++	max_chunk = ((u64)cpte_cid_max() + 1) / CTAB_PER_CHUNK - 1;
++	if (!max_chunk)
++		return -ENOSPC;
++
++	objcg = cpte_lruvec_objcg(lruvec);
++
++	page = alloc_page(gfp);
++	if (!page) {
++		ret = -ENOMEM;
++		goto err_objcg;
++	}
++	entries = page_address(page);
++	if (!entries) {
++		ret = -ENOMEM;
++		goto err_page;
++	}
++	hdr = kzalloc(sizeof(*hdr), gfp);
++	if (!hdr) {
++		ret = -ENOMEM;
++		goto err_page;
++	}
++
++	ret = ida_alloc_range(&ctab_ida, 1, max_chunk, gfp);
++	if (ret < 0)
++		goto err_hdr;
++
++	spin_lock_init(&hdr->lock);
++	hdr->nid = lruvec_pgdat(lruvec)->node_id;
++	hdr->class = CTAB_NR_CLASSES;	/* set when it becomes current */
++	hdr->objcg = objcg;		/* header owns the reference */
++	hdr->birth = jiffies;
++	hdr->entries = entries;
++	hdr->chunk_no = ret;
++	INIT_LIST_HEAD(&hdr->lru);
++	page->private = (unsigned long)hdr;	/* entry -> header back pointer */
++
++	chunk->hdr = hdr;
++	chunk->entries_page = page;
++	chunk->chunk_no = ret;
++
++	atomic_long_inc(&ctab_chunks_allocated);
++	return 0;
++
++err_hdr:
++	kfree(hdr);
++err_page:
++	__free_page(page);
++err_objcg:
++	obj_cgroup_put(objcg);
++	return ret;
++}
++
++/*
++ * Destroy the per-chunk overflow xarray.  xa_destroy() takes xa_lock with
++ * softirqs enabled, so it must run in process context: never from the RCU
++ * callback.  The chunk is empty and unpublished here, so nothing else uses it.
++ */
++static void ctab_chunk_free_ext(struct ctab_chunk_hdr *hdr)
++{
++	if (!hdr->ext)
++		return;
++	WARN_ON_ONCE(!xa_empty(hdr->ext));
++	xa_destroy(hdr->ext);
++	kfree(hdr->ext);
++	hdr->ext = NULL;
++}
++
++/*
++ * Free a chunk that was never published to L2 (a fresh allocation that lost
++ * the race, or a spare being discarded).  No RCU grace period is needed.
++ */
++static void ctab_chunk_free_now(struct cpte_chunk *chunk)
++{
++	struct ctab_chunk_hdr *hdr = chunk->hdr;
++
++	ctab_chunk_free_ext(hdr);
++	ida_free(&ctab_ida, chunk->chunk_no);
++	obj_cgroup_put(hdr->objcg);
++	__free_page(chunk->entries_page);
++	kfree(hdr);
++	atomic_long_dec(&ctab_chunks_allocated);
++}
++
++/* Ensure the L2 page for L1 slot @l1 exists; L2 pages are never freed. */
++static int ctab_l2_ensure(unsigned int l1, gfp_t gfp)
++{
++	struct ctab_chunk_hdr **base;
++	struct page *page;
++
++	if (READ_ONCE(ctab_l1[l1]))
++		return 0;
++
++	page = alloc_page(gfp);
++	if (!page)
++		return -ENOMEM;
++	base = page_address(page);
++	if (!base) {
++		__free_page(page);
++		return -ENOMEM;
++	}
++	memset(base, 0, PAGE_SIZE);
++
++	spin_lock(&ctab_l2_lock);
++	if (!ctab_l1[l1]) {
++		rcu_assign_pointer(ctab_l1[l1], base);
++		atomic_long_inc(&ctab_l2_pages);
++	} else {
++		__free_page(page);
++	}
++	spin_unlock(&ctab_l2_lock);
++
++	return 0;
++}
++
++static void ctab_chunk_free_rcu(struct rcu_head *rh)
++{
++	struct ctab_chunk_hdr *hdr = container_of(rh, struct ctab_chunk_hdr, rcu);
++
++	obj_cgroup_put(hdr->objcg);
++	__free_page(virt_to_page(hdr->entries));
++	kfree(hdr);
++	atomic_long_dec(&ctab_chunks_allocated);
++}
++
++static void cpte_refill_spare_work(struct work_struct *work)
++{
++	struct cpte_lruvec_state *st =
++		container_of(work, struct cpte_lruvec_state, refill_work);
++	struct lruvec *lruvec = container_of(st, struct lruvec, cpte_lruvec_state);
++	struct cpte_chunk chunk;
++	int ret;
++
++	if (!ctab_l1)
++		return;
++
++	/*
++	 * The refill fails fast.  Plain GFP_KERNEL may reach the OOM killer, and at the floor
++	 * this worker's allocation would then kill the task that is filling memory.
++	 * The spare is optional: without it the
++	 * store's own GFP_NOWAIT allocation is tried, and a failure there costs at most one
++	 * store's ctab reject (cpte_reject_ctab, counted as store_reject_alloc).  A kill for the
++	 * spare would be cpte's speculative allocation killing a user task.  So: reclaim may run,
++	 * but no retry loop and no OOM kill (__GFP_NORETRY), and no warning for a refusal.
++	 */
++	ret = ctab_chunk_alloc(lruvec, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN, &chunk);
++	if (ret) {
++		atomic_long_inc(&ctab_spare_refill_fail);
++		return;
++	}
++	atomic_long_inc(&ctab_spare_refill_ok);
++
++	spin_lock(&st->lock);
++	if (!st->spare.hdr) {
++		st->spare = chunk;
++		chunk.hdr = NULL;
++	}
++	spin_unlock(&st->lock);
++	if (chunk.hdr)
++		ctab_chunk_free_now(&chunk);
++}
++
++void cpte_lruvec_state_init(struct lruvec *lruvec)
++{
++	struct cpte_lruvec_state *st = &lruvec->cpte_lruvec_state;
++
++	spin_lock_init(&st->lock);
++	INIT_WORK(&st->refill_work, cpte_refill_spare_work);
++	atomic_long_set(&st->nr_disk, 0);
++	atomic_long_set(&st->disk_refaults, 0);
++	atomic_long_set(&st->nr_disk_refaults, 0);
++	atomic_long_set(&st->nr_marked, 0);
++}
++
++/*
++ * Tear down the ctab state of a lruvec that is going away (memcg offline; the
++ * root/pgdat lruvec is never destroyed).  Cancel the refill work, discard the
++ * spare, and retire each current chunk: an empty one is unpublished and freed
++ * after an RCU grace period, a non-empty one stays published (its objcg ref
++ * keeps the parent alive) and is freed by its last ctab_free().  Callers must
++ * guarantee no ctab_alloc_run() for this lruvec is in flight.
++ */
++void cpte_lruvec_state_destroy(struct lruvec *lruvec)
++{
++	struct cpte_lruvec_state *st = &lruvec->cpte_lruvec_state;
++	int class;
++
++	cancel_work_sync(&st->refill_work);
++
++	if (st->spare.hdr) {
++		ctab_chunk_free_now(&st->spare);
++		st->spare.hdr = NULL;
++	}
++
++	for (class = 0; class < CTAB_NR_CLASSES; class++) {
++		struct ctab_chunk_hdr *hdr;
++		bool do_free = false;
++		unsigned int l1, l2;
++
++		spin_lock(&st->lock);
++		hdr = st->cur[class];
++		if (!hdr) {
++			spin_unlock(&st->lock);
++			continue;
++		}
++		spin_lock(&hdr->lock);
++		hdr->is_current = false;
++		if (hdr->nr_used == 0) {
++			hdr->dead = true;
++			WARN_ON_ONCE(!list_empty(&hdr->lru));
++			do_free = true;
++		}
++		spin_unlock(&hdr->lock);
++		st->cur[class] = NULL;
++		spin_unlock(&st->lock);
++
++		if (do_free) {
++			l1 = hdr->chunk_no >> CTAB_L2_SHIFT;
++			l2 = hdr->chunk_no & (CTAB_L2_SIZE - 1);
++			rcu_assign_pointer(ctab_l1[l1][l2], NULL);
++			ida_free(&ctab_ida, hdr->chunk_no);
++			ctab_chunk_free_ext(hdr);
++			call_rcu(&hdr->rcu, ctab_chunk_free_rcu);
++		}
++	}
++}
++
++/*
++ * Allocate a contiguous run of @nr (1..CTAB_PER_CHUNK) free cids in the
++ * current chunk of (lruvec, class); first fit in the bitmap.  If the current
++ * chunk has no such run it is retired and a new chunk becomes current (the
++ * spare first, else a fresh allocation with @gfp).  Entries start INFLIGHT
++ * with COUNT 0.  Returns -ENOMEM / -ENOSPC, and never sleeps if @gfp does not.
++ */
++int ctab_alloc_run(struct lruvec *lruvec, int class, unsigned int nr,
++		   gfp_t gfp, u32 *cid0)
++{
++	struct cpte_lruvec_state *st = &lruvec->cpte_lruvec_state;
++	struct ctab_chunk_hdr *hdr;
++	struct cpte_chunk chunk = { };
++	unsigned int l1, l2;
++	int index, ret;
++
++	if (WARN_ON_ONCE(!ctab_l1))
++		return -ENODEV;
++
++	if (nr == 0 || nr > CTAB_PER_CHUNK ||
++	    class < 0 || class >= CTAB_NR_CLASSES)
++		return -EINVAL;
++
++	for (;;) {
++		struct ctab_chunk_hdr *retired = NULL;
++		bool retire_free = false;
++
++		spin_lock(&st->lock);
++		hdr = st->cur[class];
++		if (hdr) {
++			index = ctab_try_alloc_run(hdr, nr);
++			if (index >= 0) {
++				spin_unlock(&st->lock);
++				if (chunk.hdr)
++					ctab_chunk_free_now(&chunk);
++				*cid0 = ctab_chunk_cid(hdr, index);
++				return 0;
++			}
++
++			/*
++			 * Retire: this chunk can no longer hold @nr.  Under the
++			 * lock order st->lock -> hdr->lock mark it non-current;
++			 * if it is already empty it is freed after the locks are
++			 * dropped, otherwise it stays published and the last
++			 * ctab_free() frees it.
++			 */
++			spin_lock(&hdr->lock);
++			hdr->is_current = false;
++			if (hdr->nr_used == 0) {
++				hdr->dead = true;
++				WARN_ON_ONCE(!list_empty(&hdr->lru));
++				retire_free = true;
++			}
++			spin_unlock(&hdr->lock);
++			st->cur[class] = NULL;
++			retired = hdr;
++		}
++
++		/* Obtain a chunk: spare first, else allocate. */
++		if (!chunk.hdr) {
++			if (st->spare.hdr) {
++				chunk = st->spare;
++				st->spare.hdr = NULL;
++			} else {
++				spin_unlock(&st->lock);
++				ret = ctab_chunk_alloc(lruvec, gfp, &chunk);
++				if (ret)
++					return ret;
++				continue;
++			}
++		}
++
++		/* Keep the spare filled for the next allocation. */
++		if (!st->spare.hdr)
++			schedule_work(&st->refill_work);
++		spin_unlock(&st->lock);
++
++		/*
++		 * An empty retired chunk is now safe to free: unpublish it and
++		 * let RCU reclaim the page + header + objcg ref + IDA number
++		 * after the grace period.  Do this before consuming the
++		 * new chunk so a fresh allocation never races our free.
++		 */
++		if (retire_free) {
++			l1 = retired->chunk_no >> CTAB_L2_SHIFT;
++			l2 = retired->chunk_no & (CTAB_L2_SIZE - 1);
++			rcu_assign_pointer(ctab_l1[l1][l2], NULL);
++			ida_free(&ctab_ida, retired->chunk_no);
++			ctab_chunk_free_ext(retired);
++			call_rcu(&retired->rcu, ctab_chunk_free_rcu);
++		}
++
++		/* Make sure the L2 page exists (may allocate with @gfp). */
++		l1 = chunk.chunk_no >> CTAB_L2_SHIFT;
++		ret = ctab_l2_ensure(l1, gfp);
++		if (ret) {
++			ctab_chunk_free_now(&chunk);
++			return ret;
++		}
++
++		chunk.hdr->class = class;
++		chunk.hdr->birth = jiffies;
++
++		spin_lock(&st->lock);
++		if (st->cur[class]) {
++			/* Lost a race: keep ours as spare, or free it. */
++			if (!st->spare.hdr) {
++				st->spare = chunk;
++				chunk.hdr = NULL;
++			}
++			spin_unlock(&st->lock);
++			if (chunk.hdr) {
++				ctab_chunk_free_now(&chunk);
++				/* Do not let the next pass free it again. */
++				chunk.hdr = NULL;
++			}
++			continue;
++		}
++
++		/*
++		 * Publish: become current and mark the initial run used under
++		 * hdr->lock (lock order st->lock -> hdr->lock), so publication
++		 * and the initial bitmap/state update are atomic.
++		 */
++		st->cur[class] = chunk.hdr;
++		spin_lock(&chunk.hdr->lock);
++		chunk.hdr->is_current = true;
++		ctab_mark_used_locked(chunk.hdr, 0, nr);
++		spin_unlock(&chunk.hdr->lock);
++		l2 = chunk.chunk_no & (CTAB_L2_SIZE - 1);
++		rcu_assign_pointer(ctab_l1[l1][l2], chunk.hdr);
++		spin_unlock(&st->lock);
++
++		*cid0 = ctab_chunk_cid(chunk.hdr, 0);
++		return 0;
++	}
++}
++EXPORT_SYMBOL_IF_KUNIT(ctab_alloc_run);
++
++/*
++ * Release the table slot of @cid: clear the bitmap bit and decrement nr_used.
++ * If the chunk is empty and not current, unpublish it from L2 and free the
++ * page + header + objcg ref + IDA number after an RCU grace period.  This
++ * needs no st->lock: the current/non-current decision is the is_current flag
++ * under hdr->lock, so an allocation that reuses an emptied-but-still-current
++ * chunk is safe (it cannot free the chunk while we hold references to it).
++ * Freeing the object itself (zsmalloc/disk) is the caller's job and happens
++ * first.
++ */
++void ctab_free(u32 cid)
++{
++	struct ctab_chunk_hdr *hdr;
++	unsigned int l1, l2, index;
++	u32 chunk_no;
++	bool do_free = false;
++
++	if (WARN_ON_ONCE(cid == 0 || !ctab_l1))
++		return;
++
++	chunk_no = cid >> CTAB_CHUNK_SHIFT;
++	l1 = chunk_no >> CTAB_L2_SHIFT;
++	l2 = chunk_no & (CTAB_L2_SIZE - 1);
++	index = cid & (CTAB_PER_CHUNK - 1);
++
++	/*
++	 * The freer is unique and L2 pages are never freed, so this read is
++	 * safe without a grace period.
++	 */
++	hdr = ctab_l1[l1][l2];
++	if (WARN_ON_ONCE(!hdr))
++		return;
++
++	spin_lock(&hdr->lock);
++	if (WARN_ON_ONCE(hdr->dead)) {
++		spin_unlock(&hdr->lock);
++		return;
++	}
++	if (WARN_ON_ONCE(!test_bit(index, hdr->used))) {
++		spin_unlock(&hdr->lock);
++		return;
++	}
++	__clear_bit(index, hdr->used);
++	hdr->nr_used--;
++	/*
++	 * An overflow slot reserved by ctab_ext_prepare() but never used (the
++	 * fork retry found the PTE gone) would make the chunk's xarray non-empty
++	 * at teardown.  A used slot is already erased (COUNT 0), so this only
++	 * ever drops a reservation.
++	 */
++	if (hdr->ext)
++		xa_release(hdr->ext, index);
++	if (hdr->nr_used == 0 && !hdr->is_current) {
++		hdr->dead = true;
++		WARN_ON_ONCE(!list_empty(&hdr->lru));
++		do_free = true;
++	}
++	spin_unlock(&hdr->lock);
++	atomic_long_dec(&ctab_entries_used);
++
++	if (do_free) {
++		rcu_assign_pointer(ctab_l1[l1][l2], NULL);
++		ida_free(&ctab_ida, chunk_no);
++		ctab_chunk_free_ext(hdr);
++		call_rcu(&hdr->rcu, ctab_chunk_free_rcu);
++	}
++}
++EXPORT_SYMBOL_IF_KUNIT(ctab_free);
++
++static struct ctab_chunk_hdr *ctab_entry_hdr(struct ctab_entry *e)
++{
++	return (struct ctab_chunk_hdr *)virt_to_page(e)->private;
++}
++
++static unsigned int ctab_entry_index(struct ctab_chunk_hdr *hdr,
++				     struct ctab_entry *e)
++{
++	return e - hdr->entries;
++}
++
++/* 0xfe -> 0xff transitions since boot (debugfs count_overflow). */
++static atomic_long_t ctab_count_overflow = ATOMIC_LONG_INIT(0);
++
++unsigned long cpte_ctab_count_overflow(void)
++{
++	return atomic_long_read(&ctab_count_overflow);
++}
++
++/*
++ * Make the overflow slot at @index of @hdr allocatable: the per-chunk xarray
++ * head, then a reservation for the slot.  xa_reserve() does nothing if the slot
++ * is already reserved, so this is safe to call twice.  The slot is released by
++ * ctab_free() if the entry dies without ever overflowing.
++ */
++VISIBLE_IF_KUNIT int ctab_ext_reserve_slot(struct ctab_chunk_hdr *hdr,
++					   unsigned int index, gfp_t gfp)
++{
++	CTAB_KUNIT_SEAM(ctab_ext_reserve_slot, hdr, index, gfp);
++
++	if (!hdr->ext) {
++		struct xarray *xa = kzalloc(sizeof(*xa), gfp);
++
++		if (!xa)
++			return -ENOMEM;
++		xa_init(xa);
++		if (cmpxchg(&hdr->ext, NULL, xa))
++			kfree(xa);
++	}
++	return xa_reserve(hdr->ext, index, gfp);
++}
++EXPORT_SYMBOL_IF_KUNIT(ctab_ext_reserve_slot);
++
++/*
++ * The first overflow commit's store of ext = 1, under hdr->lock.  It needs no
++ * allocation while the slot is still reserved; if it has to allocate, the
++ * GFP_NOWAIT allocation can fail (returns an xa_err() entry).
++ */
++VISIBLE_IF_KUNIT void *ctab_ext_store_first(struct ctab_chunk_hdr *hdr,
++					    unsigned int index)
++{
++	CTAB_KUNIT_SEAM(ctab_ext_store_first, hdr, index);
++
++	return xa_store(hdr->ext, index, xa_mk_value(1), GFP_NOWAIT);
++}
++EXPORT_SYMBOL_IF_KUNIT(ctab_ext_store_first);
++
++/*
++ * Overflow get (L5): COUNT == 0xff means "0xfe + ext", with ext in the per-
++ * chunk xarray keyed by entry index.  Every transition into/out of/within
++ * overflow runs under hdr->lock.  May allocate the xarray node with @gfp;
++ * a non-sleeping gfp can fail with -ENOMEM (the fork caller retries with
++ * GFP_KERNEL, see copy_pte_range()).
++ */
++int ctab_get_slow(struct ctab_entry *e, gfp_t gfp)
++{
++	struct ctab_chunk_hdr *hdr = ctab_entry_hdr(e);
++	unsigned int index = ctab_entry_index(hdr, e);
++	long old, new;
++	int ret = 0;
++
++	for (;;) {
++		spin_lock(&hdr->lock);
++		old = atomic_long_read(&e->w1);
++
++		if (cw1_count(old) == CW1_COUNT_OVF) {
++			/* steady overflow: bump ext, no allocation needed */
++			unsigned long ext = xa_to_value(xa_load(hdr->ext, index));
++
++			xa_store(hdr->ext, index, xa_mk_value(ext + 1),
++				 GFP_NOWAIT);
++			spin_unlock(&hdr->lock);
++			break;
++		}
++
++		if (cw1_count(old) != CW1_COUNT_OVF - 1) {
++			/* a fast put raced below 0xfe: plain get */
++			new = old + (1UL << CW1_COUNT_SHIFT);
++			if (atomic_long_try_cmpxchg(&e->w1, &old, new)) {
++				spin_unlock(&hdr->lock);
++				break;
++			}
++			spin_unlock(&hdr->lock);
++			continue;
++		}
++		spin_unlock(&hdr->lock);
++
++		/*
++		 * First overflow transition (0xfe -> 0xff).  The xarray node
++		 * may have to be allocated, which can sleep, so do it outside
++		 * the chunk lock and reserve the slot; commit under the lock.
++		 */
++		ret = ctab_ext_reserve_slot(hdr, index, gfp);
++		if (ret)
++			return ret;
++
++		spin_lock(&hdr->lock);
++		old = atomic_long_read(&e->w1);
++		if (cw1_count(old) == CW1_COUNT_OVF - 1) {
++			new = (old & ~CW1_COUNT_MASK) |
++			      (CW1_COUNT_OVF << CW1_COUNT_SHIFT);
++			if (atomic_long_try_cmpxchg(&e->w1, &old, new)) {
++				if (!xa_is_err(ctab_ext_store_first(hdr, index))) {
++					spin_unlock(&hdr->lock);
++					atomic_long_inc(&ctab_count_overflow);
++					break;
++				}
++				/*
++				 * While we allocated, another get used our
++				 * reserved slot and a put left overflow and
++				 * erased it, so this store had to allocate and
++				 * failed.  COUNT 0xff with no ext would lose a
++				 * reference (L5: 0xff is 0xfe + ext): go back to
++				 * 0xfe and reserve again.  At 0xff COUNT moves
++				 * only under hdr->lock (the fast paths refuse),
++				 * so this restores exactly 0xfe.
++				 */
++				atomic_long_sub(1UL << CW1_COUNT_SHIFT, &e->w1);
++			}
++		}
++		/* count changed while we allocated: drop the reservation, retry */
++		xa_release(hdr->ext, index);
++		spin_unlock(&hdr->lock);
++	}
++	return ret;
++}
++EXPORT_SYMBOL_IF_KUNIT(ctab_get_slow);
++
++/*
++ * Exact COUNT of @cid: the number of cpte PTEs naming it.  smaps uses it for
++ * SwapPss.  The caller holds a PTL whose PTE names @cid, so the entry is live
++ * (L1).  At overflow COUNT reads 0xff and the ext xarray holds the rest: the
++ * count is 0xfe + ext (see ctab_get_slow()).  Read under hdr->lock, so it is
++ * exact at the moment of the read.
++ */
++unsigned long ctab_count(u32 cid)
++{
++	struct ctab_entry *e = ctab_lookup(cid);
++	struct ctab_chunk_hdr *hdr = ctab_entry_hdr(e);
++	unsigned long count;
++
++	spin_lock(&hdr->lock);
++	count = cw1_count(atomic_long_read(&e->w1));
++	if (count == CW1_COUNT_OVF)
++		count = CW1_COUNT_OVF - 1 +
++			xa_to_value(xa_load(hdr->ext, ctab_entry_index(hdr, e)));
++	spin_unlock(&hdr->lock);
++	return count;
++}
++
++/*
++ * Fork's -EIO retry: reserve the overflow slot for @e
++ * with @gfp, which may sleep, so the caller runs it outside the PTL.  No COUNT
++ * is taken.  The retry then calls ctab_get_slow(e, GFP_NOWAIT) under the PTL,
++ * and that finds the slot reserved and needs no allocation.  The caller holds
++ * a PTE that names @e, so the entry and its chunk are live (L1).
++ */
++int ctab_ext_prepare(struct ctab_entry *e, gfp_t gfp)
++{
++	struct ctab_chunk_hdr *hdr = ctab_entry_hdr(e);
++
++	return ctab_ext_reserve_slot(hdr, ctab_entry_index(hdr, e), gfp);
++}
++
++/*
++ * Overflow put (L5).  All overflow transitions run under hdr->lock: if COUNT
++ * is OVF and ext > 1, just drop one ext count; if ext == 1, leave overflow
++ * (0xff -> 0xfe) and erase the xarray entry.  If a fast put raced us and COUNT
++ * is already below OVF, do the ordinary decrement here and return CPUT_FREE
++ * when that result first satisfies cw1_is_free() (L3); only COUNT == 0 is a
++ * double put.  Unlike put_fast this cannot miss the freer, because the two
++ * overflow puts are serialised by hdr->lock and the second one still decrements.
++ */
++enum cput_result ctab_put_slow(struct ctab_entry *e)
++{
++	struct ctab_chunk_hdr *hdr = ctab_entry_hdr(e);
++	unsigned int index = ctab_entry_index(hdr, e);
++	enum cput_result res = CPUT_LIVE;
++	long old, new;
++
++	spin_lock(&hdr->lock);
++	for (;;) {
++		old = atomic_long_read(&e->w1);
++		if (cw1_count(old) == 0) {
++			WARN_ON_ONCE(1);	/* double put */
++			break;
++		}
++
++		if (cw1_count(old) != CW1_COUNT_OVF) {
++			/* a fast put raced below 0xfe: ordinary decrement */
++			new = old - (1UL << CW1_COUNT_SHIFT);
++			if (atomic_long_try_cmpxchg(&e->w1, &old, new)) {
++				if (cw1_is_free(new))
++					res = CPUT_FREE;
++				break;
++			}
++			continue;
++		}
++
++		{
++			unsigned long ext = xa_to_value(xa_load(hdr->ext, index));
++
++			if (ext > 1) {
++				xa_store(hdr->ext, index, xa_mk_value(ext - 1),
++					 GFP_NOWAIT);
++				break;
++			}
++		}
++
++		/* ext == 1: leave overflow, 0xff -> 0xfe, drop the xarray entry */
++		new = (old & ~CW1_COUNT_MASK) |
++		      ((CW1_COUNT_OVF - 1) << CW1_COUNT_SHIFT);
++		if (atomic_long_try_cmpxchg(&e->w1, &old, new)) {
++			xa_erase(hdr->ext, index);
++			break;
++		}
++	}
++	spin_unlock(&hdr->lock);
++
++	return res;
++}
++EXPORT_SYMBOL_IF_KUNIT(ctab_put_slow);
++
++/*
++ * The chunks that hold RAM entries, one list_lru per
++ * class, keyed by (memcg, node).  A chunk is on its class list exactly while
++ * hdr->nr_ram > 0 (its 0 -> 1 and 1 -> 0 transitions, both under hdr->lock), so
++ * a listed chunk always has a RAM entry.  Adds append, so each list runs from
++ * the chunk that first held RAM (oldest) to the newest.  Reparenting may
++ * splice a child's chunks to the head of the parent's list (list_lru.c), so
++ * that order is approximate after a memcg dies.  Root (no objcg, or the root
++ * memcg) uses the node list, list id -1 (memcg_kmem_id()).
++ */
++static struct list_lru ctab_lru[CTAB_NR_CLASSES];
++static atomic_long_t ctab_chunks_listed;
++static atomic_long_t ctab_ram_entries;
++
++/*
++ * Caller holds hdr->lock.  The memcg must stay alive for the add: the header
++ * holds its objcg, and an objcg keeps its memcg until the reparent, which
++ * list_lru handles (zswap_lru_add(), zswap.c:610).
++ */
++static void ctab_lru_add_locked(struct ctab_chunk_hdr *hdr)
++{
++	struct mem_cgroup *memcg;
++	bool added;
++
++	rcu_read_lock();
++	memcg = obj_cgroup_memcg(hdr->objcg);
++	added = list_lru_add(&ctab_lru[hdr->class], &hdr->lru, hdr->nid, memcg);
++	rcu_read_unlock();
++
++	WARN_ON_ONCE(!added);
++	atomic_long_inc(&ctab_chunks_listed);
++}
++
++/*
++ * Caller holds hdr->lock.  The same memcg lookup as the add
++ * (zswap_lru_del()).
++ */
++static void ctab_lru_del_locked(struct ctab_chunk_hdr *hdr)
++{
++	struct mem_cgroup *memcg;
++	bool removed;
++
++	rcu_read_lock();
++	memcg = obj_cgroup_memcg(hdr->objcg);
++	removed = list_lru_del(&ctab_lru[hdr->class], &hdr->lru, hdr->nid, memcg);
++	rcu_read_unlock();
++
++	WARN_ON_ONCE(!removed);
++	atomic_long_dec(&ctab_chunks_listed);
++}
++
++/*
++ * A RAM entry of @hdr is committing (cpte_commit()).  Called with the entry's
++ * LOCK held and before its STATE becomes RAM: no free can run before the
++ * commit publishes the state, so the count is never ahead of or behind a free.
++ */
++void ctab_ram_add(struct ctab_chunk_hdr *hdr)
++{
++	spin_lock(&hdr->lock);
++	if (hdr->nr_ram++ == 0)
++		ctab_lru_add_locked(hdr);
++	atomic_long_inc(&ctab_ram_entries);
++	spin_unlock(&hdr->lock);
++}
++
++/* A RAM entry of @hdr is freed (cpte_entry_free()), before its ctab_free(). */
++void ctab_ram_del(struct ctab_chunk_hdr *hdr)
++{
++	spin_lock(&hdr->lock);
++	if (WARN_ON_ONCE(!hdr->nr_ram)) {
++		spin_unlock(&hdr->lock);
++		return;
++	}
++	if (--hdr->nr_ram == 0)
++		ctab_lru_del_locked(hdr);
++	atomic_long_dec(&ctab_ram_entries);
++	spin_unlock(&hdr->lock);
++}
++
++/*
++ * The memcg's slot in the class list, before the first add for that memcg
++ * (memcg_list_lru_alloc() without it sends the add to the parent).  This may
++ * sleep, so the store calls it from cpte_store_folio() before the folio is
++ * unmapped, where reclaim may sleep: the folio is isolated and locked, and no
++ * PTL, spinlock or RCU section is held.  Root has no slot.  Failure is a
++ * reject, as in zswap's store (zswap.c:1433).
++ */
++int ctab_lru_prepare(struct folio *folio, int class)
++{
++	struct obj_cgroup *objcg;
++	struct mem_cgroup *memcg;
++	int ret;
++
++	rcu_read_lock();
++	objcg = cpte_lruvec_objcg(folio_lruvec(folio));
++	rcu_read_unlock();
++	if (!objcg)
++		return 0;
++
++	/* A css reference, not the RCU lookup: the allocation may sleep. */
++	memcg = get_mem_cgroup_from_objcg(objcg);
++	obj_cgroup_put(objcg);
++	if (!memcg)
++		return 0;
++	ret = memcg_list_lru_alloc(memcg, &ctab_lru[class], GFP_KERNEL);
++	mem_cgroup_put(memcg);
++	return ret;
++}
++
++int ctab_lru_init(struct shrinker *shrinker)
++{
++	int class, ret;
++
++	for (class = 0; class < CTAB_NR_CLASSES; class++) {
++		ret = list_lru_init_memcg(&ctab_lru[class], shrinker);
++		if (ret) {
++			while (--class >= 0)
++				list_lru_destroy(&ctab_lru[class]);
++			return ret;
++		}
++	}
++	return 0;
++}
++
++/*
++ * A DISK entry of @hdr is committed or freed.  nr_disk is counted under
++ * hdr->lock, like nr_ram; a DISK entry is on no list.
++ */
++static atomic_long_t ctab_disk_entries;
++
++/*
++ * The lruvec of a chunk's memcg on its node: where its per-lruvec counters live
++ * The root has no objcg.  Caller holds RCU, or the chunk is held.
++ */
++static struct lruvec *ctab_hdr_lruvec(struct ctab_chunk_hdr *hdr)
++{
++	struct mem_cgroup *memcg = hdr->objcg ? obj_cgroup_memcg(hdr->objcg) : NULL;
++
++	return mem_cgroup_lruvec(memcg, NODE_DATA(hdr->nid));
++}
++
++/*
++ * Walks one class of one node (the mover's walk, the count and the scan) over one
++ * memcg's list: @memcg NULL is the root's list, as list_lru defines it, so a count
++ * and its protection come from the same memcg (the root's protection is not the
++ * memcg's).  The callback runs under the list lock, so it may only trylock a chunk
++ * (hdr->lock is never taken before a list lock).  Oldest first.
++ */
++unsigned long ctab_lru_walk(int class, int nid, struct mem_cgroup *memcg,
++			    list_lru_walk_cb cb, void *arg,
++			    unsigned long nr_to_walk)
++{
++	return list_lru_walk_one(&ctab_lru[class], nid, memcg, cb, arg,
++				 &nr_to_walk);
++}
++
++/* Every memcg's list of one class on one node (the spill_scan test hook only). */
++unsigned long ctab_lru_walk_node(int class, int nid, list_lru_walk_cb cb,
++				 void *arg, unsigned long nr_to_walk)
++{
++	return list_lru_walk_node(&ctab_lru[class], nid, cb, arg, &nr_to_walk);
++}
++
++static int cpte_ctab_debug_show(struct seq_file *m, void *v)
++{
++	unsigned long chunks = atomic_long_read(&ctab_chunks_allocated);
++	unsigned long entries = atomic_long_read(&ctab_entries_used);
++	unsigned long l2 = atomic_long_read(&ctab_l2_pages);
++	unsigned long meta;
++
++	meta = CTAB_L1_SIZE * sizeof(ctab_l1[0]);
++	meta += l2 * PAGE_SIZE;
++	meta += chunks * (PAGE_SIZE + sizeof(struct ctab_chunk_hdr));
++
++	seq_printf(m, "chunks_allocated: %lu\n", chunks);
++	seq_printf(m, "entries_used: %lu\n", entries);
++	seq_printf(m, "meta_bytes: %lu\n", meta);
++	seq_printf(m, "chunks_listed: %ld\n",
++		   atomic_long_read(&ctab_chunks_listed));
++	seq_printf(m, "disk_entries: %ld\n", atomic_long_read(&ctab_disk_entries));
++	seq_printf(m, "chunk_ram_entries: %ld\n",
++		   atomic_long_read(&ctab_ram_entries));
++	seq_printf(m, "spare_refill_ok: %ld\n", atomic_long_read(&ctab_spare_refill_ok));
++	seq_printf(m, "spare_refill_fail: %ld\n", atomic_long_read(&ctab_spare_refill_fail));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(cpte_ctab_debug);
++
++/*
++ * One line per (memcg, node, class) with a count:
++ * "<cgroup ino> <nid> <cold|warm> <count>".
++ */
++static void ctab_lru_show_memcg(struct seq_file *m, struct mem_cgroup *memcg,
++				u64 ino)
++{
++	int nid, class;
++
++	for_each_node_state(nid, N_NORMAL_MEMORY) {
++		for (class = 0; class < CTAB_NR_CLASSES; class++) {
++			unsigned long n = list_lru_count_one(&ctab_lru[class], nid,
++							     memcg);
++
++			if (n)
++				seq_printf(m, "%llu %d %s %lu\n", ino, nid,
++					   class == CTAB_COLD ? "cold" : "warm", n);
++		}
++	}
++}
++
++static int cpte_lru_debug_show(struct seq_file *m, void *v)
++{
++#ifdef CONFIG_MEMCG
++	struct mem_cgroup *memcg = NULL;
++
++	/* mem_cgroup_iter() takes a css reference per step; walk to the end. */
++	while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)))
++		ctab_lru_show_memcg(m, memcg, cgroup_ino(memcg->css.cgroup));
++#else
++	ctab_lru_show_memcg(m, NULL, 0);
++#endif
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(cpte_lru_debug);
++
++static void __init cpte_ctab_debugfs_init(void)
++{
++	struct dentry *dir;
++
++	dir = debugfs_create_dir("cpte", NULL);
++	debugfs_create_file("ctab", 0444, dir, NULL, &cpte_ctab_debug_fops);
++	debugfs_create_file("lru", 0444, dir, NULL, &cpte_lru_debug_fops);
++}
++
++static int __init cpte_ctab_init(void)
++{
++	if (!cpte_enabled)
++		return 0;
++
++	ctab_l1 = vzalloc(CTAB_L1_SIZE * sizeof(ctab_l1[0]));
++	if (!ctab_l1)
++		return -ENOMEM;
++
++	cpte_ctab_debugfs_init();
++	pr_info("cpte: ctab enabled (L1 %lu slots)\n", CTAB_L1_SIZE);
++	return 0;
++}
++subsys_initcall(cpte_ctab_init);
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+new file mode 100644
+index 000000000..7f87d6d34
+--- /dev/null
++++ b/mm/cpte_internal.h
+@@ -0,0 +1,175 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * cpte private API: the ctab (cid -> 16-byte entry table) and its word1
++ * refcount protocol.  Not included outside mm/.
++ *
++ * Word1's transitions follow L1-L7 (Documentation/admin-guide/mm/cpte.rst, The rules);
++ * the exact bits are defined below.  Every put/unpin/unlock/
++ * clear-move result is checked against cw1_is_free(); the op whose result
++ * first satisfies it is the unique freer (L3).
++ */
++#ifndef _MM_CPTE_INTERNAL_H
++#define _MM_CPTE_INTERNAL_H
++
++#include <linux/atomic.h>
++#include <linux/cpte.h>
++#include <linux/delayacct.h>
++#include <linux/jiffies.h>
++#include <linux/list.h>
++#include <linux/log2.h>
++#include <linux/math64.h>
++#include <linux/minmax.h>
++#include <linux/mm_types.h>
++#include <linux/srcu.h>
++#include <linux/mmzone.h>
++#include <linux/oom.h>
++#include <linux/processor.h>
++#include <linux/psi.h>
++#include <linux/rcupdate.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++#include <linux/xarray.h>
++
++struct folio;
++struct lruvec;
++struct mem_cgroup;
++struct obj_cgroup;
++struct shrinker;
++
++#define CPTE_CID_BITS		32
++/* 16-byte entries, 8-byte L2 pointers */
++#define CTAB_CHUNK_SHIFT	(PAGE_SHIFT - 4)
++#define CTAB_L2_SHIFT		(PAGE_SHIFT - 3)
++#define CTAB_L1_SHIFT		(CPTE_CID_BITS - CTAB_CHUNK_SHIFT - CTAB_L2_SHIFT)
++#define CTAB_PER_CHUNK		(1U << CTAB_CHUNK_SHIFT)
++#define CTAB_L2_SIZE		(1UL << CTAB_L2_SHIFT)
++#define CTAB_L1_SIZE		(1UL << CTAB_L1_SHIFT)
++
++/*
++ * Word1:
++ *  63      56 55  52 51  49 48   47   46  45                       0
++ * +----------+------+------+----+----+---+--------------------------+
++ * |  COUNT   | PIN  |STATE |LOCK|MOVE|ERR|  SHADOW46                |
++ * |  (8)     | (4)  | (3)  | (1)| (1)|(1)|                          |
++ * +----------+------+------+----+----+---+--------------------------+
++ */
++#define CW1_COUNT_SHIFT		56
++#define CW1_COUNT_MASK		(0xffUL << CW1_COUNT_SHIFT)
++#define CW1_COUNT_OVF		0xffUL
++#define CW1_PIN_SHIFT		52
++#define CW1_PIN_MASK		(0xfUL << CW1_PIN_SHIFT)
++#define CW1_STATE_SHIFT		49
++#define CW1_STATE_MASK		(0x7UL << CW1_STATE_SHIFT)
++#define  CST_INFLIGHT		0UL
++#define CW1_LOCK		BIT(48)
++#define CW1_MOVE		BIT(47)
++
++static inline unsigned long cw1_count(unsigned long w)
++{
++	return (w & CW1_COUNT_MASK) >> CW1_COUNT_SHIFT;
++}
++
++static inline unsigned long cw1_pin(unsigned long w)
++{
++	return (w & CW1_PIN_MASK) >> CW1_PIN_SHIFT;
++}
++
++static inline unsigned long cw1_state(unsigned long w)
++{
++	return (w & CW1_STATE_MASK) >> CW1_STATE_SHIFT;
++}
++
++/*
++ * Free rule (L3): free when COUNT == 0 && PIN == 0 && !LOCK && !MOVE and
++ * STATE != INFLIGHT.  INFLIGHT entries are owned by reclaim (L4).
++ */
++static inline bool cw1_is_free(unsigned long w)
++{
++	return cw1_count(w) == 0 && cw1_pin(w) == 0 &&
++	       !(w & (CW1_LOCK | CW1_MOVE)) && cw1_state(w) != CST_INFLIGHT;
++}
++
++enum ctab_class { CTAB_COLD, CTAB_WARM };
++#define CTAB_NR_CLASSES		2
++
++enum cput_result { CPUT_LIVE, CPUT_FREE, CPUT_SLOW };
++
++/*
++ * A 16-byte entry.  word0 is owned by the object (zsmalloc handle word, the
++ * DISK location, or a folio pointer while INFLIGHT/CACHED); for FILL it is the
++ * repeated word of the page (0 for a zero page).  word1 holds the
++ * refcount/state word above.
++ */
++struct ctab_entry {
++	unsigned long w0;
++	atomic_long_t w1;
++} __aligned(16);
++
++/*
++ * A ctab chunk: one order-0 page of CTAB_PER_CHUNK entries plus this separate
++ * (kmalloc'd) header.  The header owns the objcg reference.
++ */
++struct ctab_chunk_hdr {
++	/*
++	 * Bitmap, ext xarray, counters and the chunk's list membership (L5).
++	 * Lock nesting: hdr->lock may be held while taking a list_lru node
++	 * lock (ctab_ram_add()/ctab_ram_del()), never the reverse.  The entry
++	 * LOCK bit is taken before hdr->lock.
++	 */
++	spinlock_t lock;
++	u16 nr_used;
++	u16 nr_ram;		/* STATE == RAM entries; under lock; 0 -> 1 lists */
++	u16 nr_disk;		/* STATE == DISK entries */
++	u8 nid;
++	u8 class;		/* enum ctab_class */
++	bool is_current;	/* chunk is st->cur[class] (hdr->lock) */
++	bool dead;		/* freeing or freed (hdr->lock) */
++	unsigned long used[BITS_TO_LONGS(CTAB_PER_CHUNK)];
++	struct obj_cgroup *objcg;
++	unsigned long birth;	/* jiffies when the chunk became current */
++	struct xarray *ext;	/* overflow counts, lazily allocated (L5) */
++	u32 chunk_no;		/* cid >> CTAB_CHUNK_SHIFT (IDA number) */
++	struct ctab_entry *entries;	/* the order-0 page of entries */
++	struct list_head lru;	/* list_lru per (memcg, node, class) */
++	struct rcu_head rcu;
++};
++
++bool cpte_ctab_enabled(void);
++struct ctab_entry;
++unsigned long cpte_ctab_chunks_allocated(void);
++unsigned long cpte_ctab_entries_used(void);
++unsigned long cpte_ctab_meta_bytes(void);
++
++struct ctab_entry *ctab_lookup(u32 cid);
++struct ctab_chunk_hdr *ctab_lookup_hdr(u32 cid);
++
++int ctab_get_slow(struct ctab_entry *e, gfp_t gfp);
++enum cput_result ctab_put_slow(struct ctab_entry *e);
++int ctab_ext_prepare(struct ctab_entry *e, gfp_t gfp);
++#if IS_ENABLED(CONFIG_KUNIT)
++/* KUnit seams of the first overflow commit (static without KUnit). */
++int ctab_ext_reserve_slot(struct ctab_chunk_hdr *hdr, unsigned int index,
++			  gfp_t gfp);
++void *ctab_ext_store_first(struct ctab_chunk_hdr *hdr, unsigned int index);
++#endif
++unsigned long cpte_ctab_count_overflow(void);
++unsigned long ctab_count(u32 cid);
++
++int ctab_alloc_run(struct lruvec *lruvec, int class, unsigned int nr,
++		   gfp_t gfp, u32 *cid0);
++void ctab_free(u32 cid);
++
++void ctab_ram_add(struct ctab_chunk_hdr *hdr);
++void ctab_ram_del(struct ctab_chunk_hdr *hdr);
++unsigned long ctab_lru_walk(int class, int nid, struct mem_cgroup *memcg,
++			    list_lru_walk_cb cb, void *arg,
++			    unsigned long nr_to_walk);
++unsigned long ctab_lru_walk_node(int class, int nid, list_lru_walk_cb cb,
++				 void *arg, unsigned long nr_to_walk);
++int ctab_lru_prepare(struct folio *folio, int class);
++int ctab_lru_init(struct shrinker *shrinker);
++struct ctab_entry;
++struct ctab_entry;
++
++
++#endif /* _MM_CPTE_INTERNAL_H */
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index 84f4a8fd4..9762959b2 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -4241,6 +4241,11 @@ static void __mem_cgroup_free(struct mem_cgroup *memcg)
+ 			continue;
+ 
+ 		obj_cgroup_put(pn->orig_objcg);
++		/*
++		 * Only nodes that reached alloc_mem_cgroup_per_node_info()'s
++		 * success path are here, so lruvec_init() has run.
++		 */
++		cpte_lruvec_state_destroy(&pn->lruvec);
+ 		free_mem_cgroup_per_node_info(pn);
+ 	}
+ 	memcg1_free_events(memcg);
+diff --git a/mm/mmzone.c b/mm/mmzone.c
+index 65880396f..8cabc8035 100644
+--- a/mm/mmzone.c
++++ b/mm/mmzone.c
+@@ -82,6 +82,7 @@ void lruvec_init(struct lruvec *lruvec)
+ 	spin_lock_init(&lruvec->lru_lock);
+ 	spin_lock_init(&lruvec->cost_lock);
+ 	zswap_lruvec_state_init(lruvec);
++	cpte_lruvec_state_init(lruvec);
+ 
+ 	for_each_lru(lru)
+ 		INIT_LIST_HEAD(&lruvec->lists[lru]);
+-- 
+2.98.0
+

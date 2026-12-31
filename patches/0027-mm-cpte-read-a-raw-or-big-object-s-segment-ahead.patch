@@ -1,0 +1,1054 @@
+From 94020e7ab0346c54c66e30f6f814922ddac23976 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:59:27 +0000
+Subject: [PATCH 27/29] mm/cpte: read a raw or big object's segment ahead
+
+A raw or big object (compressed to more than 3/4 of a page) is never
+promoted back to RAM, so every refault of one reads the disk.  When a
+DISK fault of such an object is the second on its full segment within
+the promotion window, read the whole 64 KiB segment into one of 16
+buffers of the faulting node; the segment's later faults copy their
+objects out of the buffer.  spill/readahead (default 1) turns it off.
+
+Why: a run of such refaults, for example a raw region read back in
+address order, reads up to 15 objects of one segment one at a time.  One
+segment read serves them all.
+
+How it is bounded:
+
+- The pair test has its own stamp per segment (ra_stamp), next to the
+  promotion's in the same allocation, so a raw fault and a small one of a
+  mixed segment do not make a pair across the two mechanisms.
+- A segment is read ahead at most once per allocation (ra_done), and a
+  failed read marks it (ra_bad, ra_ioerr) so that it is not read again;
+  seg_alloc_in() clears both when it hands the segment out again.  A
+  fault tests both bits before it takes a lock.
+- A buffer is FREE, FILLING, PUBLISHED (the pool's reference plus one per
+  copier) or retired.  The least recently copied buffer is recycled only
+  when the pool alone holds it and it was not copied in the last 10 ms;
+  otherwise the pair is refused (ra_full) and the fault reads its own
+  object.  A buffer retires when its copies reach the segment's live
+  units.
+- A copier takes a reference, checks the key and the segment's identity
+  (generation and sequence) under it (ra_stale), and checks the copied
+  header as cpte_disk_read() does.  A mismatch retires the buffer and
+  fails the load with -EIO (ra_hdr_bad); the load does not read the
+  object again.
+- The fill checks the segment's identity before and after its read, as
+  the GC's victim read does, and drops a read whose segment changed.
+- cpte_disk_load() asks for a buffer before it allocates its bounce
+  pages, which a copy out of a buffer does not use.
+
+Memory: 16 x 64 KiB = 1 MiB per node for the buffers, allocated with the
+node's staging buffers and not charged (they hold copies of charged
+objects), and 4 bytes plus two bits per segment, so a chunk's segment
+tables grow from about 50 KiB to about 70 KiB.  The documentation says
+so, and adds spill/readahead to the sysfs ABI.
+
+Locking: cpte_ra_lock is a new leaf spinlock for the choice of a buffer,
+its key and its filling flag.  Under it nothing allocates, does IO,
+sleeps or takes another cpte lock.  fc->lock (cpte_seg_full_id,
+ra_mark_bad) is taken before it, never under it.  Copiers take no lock:
+the reference keeps the buffer's bytes, and the faulter's pin keeps the
+segment's allocation (L2, L7).  No rule of L1-L7 changes.
+
+Measured in a QEMU/KVM guest, non-debug kernel, on the development tree
+this patch was taken from, on an earlier development kernel.  Workload:
+8192 incompressible pages stored raw to the disk tier, then read back in
+address order.  Counter: file_read_calls in debugfs cpte/stats.
+
+  readahead=0:  8192 disk reads for 8192 faults.
+  readahead=1:  1094 disk reads: 547 segment reads (ra_read) and 547
+                object reads; 7098 faults copied their object from a
+                buffer (ra_hit).  No header mismatch (ra_hdr_bad 0).
+
+The read-ahead does not always pay.  The cost below counts a 64 KiB
+segment read as 2.5 object reads (a weight for the comparison, not a
+measured time) and compares each run with the same workload at
+readahead=0; KASAN and lockdep kernel, an earlier development kernel:
+
+- 8192 raw and big objects faulted back in random order: 497 segments
+  read ahead, 286 faults served from them, 433 buffers never copied from
+  but by their filler (ra_unused).  1.41 times the bytes read, 1.056
+  times the cost.
+- A thaw, two apps of 20 threads each faulting back 15360 big objects:
+  954 segments read ahead, 11376 faults served.  0.71 times the bytes,
+  0.353 times the cost.
+
+And 16384 big objects stored so that address neighbours lie in
+different segments (a stride of 512 pages), then read back: 928
+segments read ahead, 191 faults served, ra_unused 898 (KASAN and
+lockdep, an earlier development kernel).  Under that weight a
+segment read pays off only when it serves more than about 1.5 faults
+besides its filler's; the documentation says when to turn it off.
+
+The 16 buffers per node are a choice, not a measured optimum.  The 10 ms
+admission has a measured reason: with it off, four read-ahead workloads
+(the random and thaw ones above among them) together cost 11.1 % more
+under the same weight (KASAN and lockdep, an earlier development kernel).
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ .../ABI/testing/sysfs-kernel-mm-cpte          |  11 +
+ Documentation/admin-guide/mm/cpte.rst         |  63 +-
+ mm/cpte.c                                     |  45 +-
+ mm/cpte_file.c                                |  26 +
+ mm/cpte_internal.h                            |  36 ++
+ mm/cpte_spill.c                               | 551 +++++++++++++++++-
+ 6 files changed, 708 insertions(+), 24 deletions(-)
+
+diff --git a/Documentation/ABI/testing/sysfs-kernel-mm-cpte b/Documentation/ABI/testing/sysfs-kernel-mm-cpte
+index 129e80c0b..9f6d849ff 100644
+--- a/Documentation/ABI/testing/sysfs-kernel-mm-cpte
++++ b/Documentation/ABI/testing/sysfs-kernel-mm-cpte
+@@ -217,3 +217,14 @@ Description:	(RW) 1 while the consolidator is off, 0 (the default) while it
+ 		fails with -EINVAL and changes nothing.  Writing 1 stops a
+ 		running drain and starts no new one; writing 0 lets it start
+ 		again.  A write makes the sizing tick run at once.
++
++What:		/sys/kernel/mm/cpte/spill/readahead
++Date:		2026-12
++Contact:	https://github.com/TofuJoe/cpte/issues
++Description:	(RW) 1 (the default) while the read-ahead of the segments of
++		raw and big objects is on, 0 while it is off.  On, the second
++		DISK fault of such an object on a full segment within a second
++		reads the whole 64 KiB segment into a buffer, and the segment's
++		later faults copy their objects from it.  Off, each fault reads
++		its own object.  A write takes a boolean (kstrtobool());
++		anything else fails with -EINVAL and changes nothing.
+diff --git a/Documentation/admin-guide/mm/cpte.rst b/Documentation/admin-guide/mm/cpte.rst
+index 2f7f0972e..dce0f1d48 100644
+--- a/Documentation/admin-guide/mm/cpte.rst
++++ b/Documentation/admin-guide/mm/cpte.rst
+@@ -108,8 +108,8 @@ file is described in Documentation/ABI/testing/sysfs-kernel-mm-cpte.
+ 
+ The ``spill/`` files report the disk tier: the provisioner's request
+ (``want``), the attached chunks (``chunks``, ``chunk_table``), the sizing
+-values the kernel last used and the consolidator.  Two of them are writable:
+-``max_bytes`` and ``consolidator_off``.
++values the kernel last used and the consolidator.  Three of them are
++writable: ``max_bytes``, ``consolidator_off`` and ``readahead``.
+ 
+ /proc/meminfo
+ =============
+@@ -210,10 +210,10 @@ provisioner's last room report while that report is fresh.
+ The disk tier costs RAM too.  Every object in it keeps its 16-byte table
+ entry in RAM, plus under one byte of the header of the entry's table page and
+ 8/256 of a byte of the table's directory: about 16.5 bytes per object.  Each
+-attached 256 MiB chunk adds about 50 KiB of segment tables.  Per GiB of disk
++attached 256 MiB chunk adds about 70 KiB of segment tables.  Per GiB of disk
+ tier that is 2^30 x 16.5 / (compressed size + 8) bytes, the 8 being each
+-object's header on disk, plus about 0.2 MiB: about 12 MiB per GiB at a
+-typical 1.4 KiB object, about 4.3 MiB for 4 KiB objects stored raw, and about
++object's header on disk, plus about 0.3 MiB: about 12 MiB per GiB at a
++typical 1.4 KiB object, about 4.4 MiB for 4 KiB objects stored raw, and about
+ 64 MiB for 256-byte objects.  A freed entry keeps its 4 KiB table page while
+ other entries on that page live, so a fragmented table costs more.  Nothing
+ else caps this memory: ``spill/max_bytes`` bounds it, at ``max_bytes`` times
+@@ -278,6 +278,53 @@ is passed over for 1800 seconds.
+ Writing 1 to ``spill/consolidator_off`` turns it off and stops a running
+ drain.
+ 
++Read-ahead
++----------
++
++A raw object, or a big one (compressed to more than 3/4 of a page), is never
++moved back to RAM by promotion, so each refault of such an object reads the
++disk.  The read-ahead reads their segment whole instead: when a DISK fault of
++such an object is the second on its full segment within one second, the
++64 KiB segment is read into one of its node's 16 read-ahead buffers, and the
++segment's later faults copy their objects out of it.  Each copy is checked
++against its object's header, as a read from the disk is; a copy that does not
++match fails the fault and retires the buffer.  A segment is read ahead at
++most once while it holds the same data.  A buffer copied from in the last
++10 ms is not reused for another segment: the fault that would need it reads
++its own object.  The buffers take 1 MiB per node, allocated with the node's
++staging buffers and charged to no cgroup, since they hold copies of objects
++that are charged already.
++
++Writing 0 to ``spill/readahead`` turns the read-ahead off: each fault then
++reads its own object.  The ``ra_*`` lines of debugfs ``stats`` count the
++segments read ahead (``ra_read``), the faults served from a buffer
++(``ra_hit``) and the reasons a fault read its own object.  ``ra_unused``
++counts the buffers that were retired or reused with no copy but the one of
++the fault that filled them: each of those is a 64 KiB read that served one
++fault.
++
++A segment read moves 64 KiB where an object's read moves at most 8 KiB, so
++the read-ahead pays only when its buffers serve enough faults.  Counting a
++segment read as 2.5 object reads (a weight for the comparison, not a measured
++time), a buffer pays when it serves more than about 1.5 faults besides its
++filler's.  Measured with a KASAN and lockdep kernel on the development tree
++this code was taken from, against the same workload with
++``spill/readahead`` 0:
++
++- 8192 raw and big objects faulted back in random order: 497 segments read
++  ahead, 286 faults served, ``ra_unused`` 433; 1.41 times the bytes read and
++  1.056 times the cost.
++- A thaw, two apps of 20 threads faulting back 15360 big objects: 954
++  segments read ahead, 11376 faults served; 0.71 times the bytes and 0.353
++  times the cost.
++
++Write 0 when the disk tier's refaults of raw and big objects come in an order
++that keeps the objects of a segment apart: ``ra_hit`` then stays below about
++1.5 times ``ra_read`` and ``ra_unused`` grows nearly as fast as ``ra_read``.
++16384 big objects stored with address neighbours in different segments and
++read back gave 928 segments read ahead, 191 faults served and ``ra_unused``
++898 (same kind of kernel).
++
+ Debugfs interface (unstable)
+ ============================
+ 
+@@ -444,6 +491,12 @@ Other locks and waits
+   retry delay bookkeeping run, never an allocation, IO, another cpte lock or
+   a workqueue call, and it is never taken in IRQ context.  It may be taken
+   under ``cgroup_mutex`` (css offline) and from reclaim.
++- The read-ahead has one leaf spinlock for the choice of a buffer, its key
++  and its filling flag.  Under it only those fields and the segment's stamp
++  change, never an allocation, IO, a sleep or another cpte lock; a chunk's
++  segment lock is taken before it, never under it.  A copier takes no lock:
++  its reference keeps the buffer's bytes, and its pin keeps the faulted
++  object's segment allocated (L2, L7), so L1-L7 are unchanged.
+ - The verify walk before an OOM kill runs in ``out_of_memory()`` under
+   ``oom_lock``.  It takes ``lruvec->lru_lock`` and drops it for each page it
+   offers to reclaim.  The offers take reclaim's locks under
+diff --git a/mm/cpte.c b/mm/cpte.c
+index 5c6788b87..97b519348 100644
+--- a/mm/cpte.c
++++ b/mm/cpte.c
+@@ -2414,7 +2414,9 @@ static void cpte_disk_err_clear(u32 cid, struct ctab_entry *e)
+  * decoded into @folio.  The IO and the bounce pages may sleep,
+  * so the caller holds no lock; the header is checked by cpte_disk_read().  One
+  * re-read of word 0 under the same pin covers a transient read error: at most two
+- * reads per call, so a fault never spins on a failing device.  Returns 0 (and a
++ * reads of the object per call, and before them at most one read ahead of its
++ * segment (three reads when that one fails), so a fault never spins on a
++ * failing device.  Returns 0 (and a
+  * latched ERR is cleared), -ENOMEM (no bounce page or bio; nothing latched), or the
+  * error of the last try.  The caller latches ERR: it alone knows what the folio is
+  * for (a fault or a shmem load).
+@@ -2423,10 +2425,12 @@ int cpte_disk_load(struct folio *folio, u32 cid, struct ctab_entry *e, unsigned
+ {
+ 	/* A raw object (8 + PAGE bytes) can span three pages of its segment. */
+ 	struct page *pg[3] = { NULL, NULL, NULL };
++	struct cpte_ra_buf *rb = NULL;
+ 	struct acomp_pcpu_ctx *ctx;
+ 	struct cpte_disk_loc loc;
+ 	unsigned int nr = 0, want;
+ 	int attempt, len, err = -EIO;
++	bool filler = false;
+ 	int i;
+ 
+ 	for (attempt = 0; attempt < 2; attempt++) {
+@@ -2434,6 +2438,14 @@ int cpte_disk_load(struct folio *folio, u32 cid, struct ctab_entry *e, unsigned
+ 			w0 = READ_ONCE(e->w0);
+ 			cpte_spill_note_reread();
+ 		}
++		/*
++		 * A raw or big object's segment, read ahead or found in a read-ahead buffer.
++		 * Before the context, as the bounce pages: the segment's read sleeps and allocates.
++		 * And before the bounce pages, which a copy out of a buffer does not use.  The
++		 * first try only: a re-read of the word reads its own object.
++		 */
++		if (!attempt)
++			rb = cpte_ra_get(cid, w0, folio_nid(folio), &filler);
+ 		/*
+ 		 * The bounce pages are allocated here, before the acomp context is taken.  A
+ 		 * GFP_KERNEL allocation that reclaims may store through that context, but the
+@@ -2446,18 +2458,23 @@ int cpte_disk_load(struct folio *folio, u32 cid, struct ctab_entry *e, unsigned
+ 		 * objects, not three for each).  The re-read's word is decoded again and the pages
+ 		 * it spans past the first try's are allocated here too, still before the context.
+ 		 */
+-		loc = cpte_disk_decode(w0);
+-		want = cpte_disk_pages(loc);
+-		for (; nr < want; nr++) {
+-			pg[nr] = alloc_page(GFP_KERNEL);
+-			if (!pg[nr]) {
+-				err = -ENOMEM;
+-				goto out_free;
++		if (!rb) {
++			loc = cpte_disk_decode(w0);
++			want = cpte_disk_pages(loc);
++			for (; nr < want; nr++) {
++				pg[nr] = alloc_page(GFP_KERNEL);
++				if (!pg[nr]) {
++					err = -ENOMEM;
++					goto out_free;
++				}
++				cpte_count(CPTE_ST_DISK_LOAD_PAGES, 1);
+ 			}
+-			cpte_count(CPTE_ST_DISK_LOAD_PAGES, 1);
+ 		}
+ 		ctx = acomp_pcpu_lock(&cpte_acomp);
+-		len = cpte_disk_read(cid, w0, ctx->buffer, pg, nr);
++		if (rb)
++			len = cpte_ra_copy(rb, filler, cid, w0, ctx->buffer);
++		else
++			len = cpte_disk_read(cid, w0, ctx->buffer, pg, nr);
+ 		if (len < 0)
+ 			err = len;
+ 		else if (cpte_disk_decode(w0).raw)
+@@ -2465,8 +2482,12 @@ int cpte_disk_load(struct folio *folio, u32 cid, struct ctab_entry *e, unsigned
+ 		else
+ 			err = cpte_obj_decode(folio, ctx, ctx->buffer, len);
+ 		acomp_pcpu_unlock(ctx);
+-		if (len >= 0)
+-			break;		/* read and checked: decoded or failed above */
++		/*
++		 * Read and checked: decoded or failed above.  A copy whose header did not match is
++		 * reported by cpte_ra_copy() and not read again: a retry would hide the bad bytes.
++		 */
++		if (len >= 0 || rb)
++			break;
+ 	}
+ 	if (!err)
+ 		cpte_disk_err_clear(cid, e);
+diff --git a/mm/cpte_file.c b/mm/cpte_file.c
+index 8f9dbbc17..0288d7006 100644
+--- a/mm/cpte_file.c
++++ b/mm/cpte_file.c
+@@ -2601,6 +2601,30 @@ static ssize_t consolidator_off_store(struct kobject *kobj, struct kobj_attribut
+ static struct kobj_attribute consolidator_off_attr =
+ 	__ATTR(consolidator_off, 0644, consolidator_off_show, consolidator_off_store);
+ 
++/*
++ * spill/readahead, writable: 1 (the default) reads a raw or big object's segment ahead, 0 reads
++ * each object alone.  kstrtobool; anything else is -EINVAL and no change.
++ */
++static ssize_t readahead_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", cpte_ra_on_get());
++}
++
++static ssize_t readahead_store(struct kobject *kobj, struct kobj_attribute *attr,
++			       const char *buf, size_t count)
++{
++	bool on;
++	int ret = kstrtobool(buf, &on);
++
++	if (ret)
++		return ret;
++	cpte_ra_on_set(on);
++	return count;
++}
++
++static struct kobj_attribute readahead_attr =
++	__ATTR(readahead, 0644, readahead_show, readahead_store);
++
+ /* The sizing state, read-only.  The free and attached values are the
+  * last tick's (a second old at most).
+  */
+@@ -3273,6 +3297,8 @@ static int __init cpte_file_init(void)
+ 		ret = sysfs_create_file(spill, &max_bytes_attr.attr);
+ 	if (!ret)
+ 		ret = sysfs_create_file(spill, &consolidator_off_attr.attr);
++	if (!ret)
++		ret = sysfs_create_file(spill, &readahead_attr.attr);
+ 	return ret;
+ }
+ late_initcall_sync(cpte_file_init);
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+index 425d22706..04e0514fb 100644
+--- a/mm/cpte_internal.h
++++ b/mm/cpte_internal.h
+@@ -607,6 +607,14 @@ struct cpte_fchunk {
+ 	 * (a segment is 64 KiB).  Read and written with READ_ONCE / cmpxchg, no lock.
+ 	 */
+ 	u32 *promote_stamp;
++	/*
++	 * The read ahead's pair stamp (ra_stamp_pair), as promote_stamp but its own: a
++	 * raw fault (read ahead, never promoted) and a small one (promoted, never read ahead) must
++	 * not make a pair.  In promote_stamp's allocation, after its CPTE_SEG_NR stamps, so it
++	 * lives and dies with it; zeroed with promote_stamp by seg_alloc_in.  4 bytes per
++	 * segment: 16 KiB more per chunk.
++	 */
++	u32 *ra_stamp;
+ 	atomic_t nr_free;	/* segments in FREE: a count, exact at quiescence */
+ 	spinlock_t lock;	/* serializes seg_alloc, and detaching */
+ 	/*
+@@ -653,6 +661,17 @@ struct cpte_fchunk {
+ 	unsigned long *disc_busy;
+ 	/* A segment whose object failed its crc: never a GC victim (reported) */
+ 	unsigned long *gc_bad;
++	/*
++	 * A segment whose read ahead failed: not read ahead again in this allocation.
++	 * Set under lock for the allocation the read was of, cleared under it by seg_alloc_in.
++	 */
++	unsigned long *ra_bad;
++	/*
++	 * A segment read ahead once in this allocation: not read ahead again (one 64 KiB
++	 * read per allocation).  Set by the filler with no lock (ra_fill, L7), cleared under lock
++	 * by seg_alloc_in, as ra_bad.
++	 */
++	unsigned long *ra_done;
+ 	/*
+ 	 * A segment under a resubmit's hold.  Its live is the
+ 	 * hold's unit and the objects switched so far.  A GC victim walk would claim the
+@@ -1035,6 +1054,7 @@ struct cpte_stage_node {
+ 	 */
+ 	struct page *promote_pages[CPTE_FILE_SEG_PAGES];
+ 	u8 *promote_buf;
++	struct cpte_ra_node *ra;	/* the read-ahead buffers; NULL: none */
+ #ifdef CONFIG_MEMCG
+ 	struct cpte_drain drain;	/* the pending memcgs of this node */
+ #endif
+@@ -1042,6 +1062,22 @@ struct cpte_stage_node {
+ 
+ void cpte_promote_note(unsigned long w0, int nid, u64 memcg_id);
+ void cpte_promote_stats_show(struct seq_file *m);
++/*
++ * The read-ahead of a raw or big object's segment (cpte_spill.c).
++ * cpte_ra_get() returns a buffer that holds the segment of the object @w0 names, with a reader
++ * reference, or NULL: the caller reads its own object.  *@filler: this call read the segment.
++ * cpte_ra_copy() copies the object out of the buffer into @buf, checks the copy, and drops the
++ * reference (a copy that does not match retires the buffer first); it returns the payload length,
++ * or -EIO, which the caller must not retry: a header that does not match is a symptom, never
++ * something to read around.  The caller holds the entry's pin, which keeps @w0 and the segment's
++ * allocation (L7): a fault pins under the PTL after pte_same (L2), a shmem load under xa_lock
++ * (cpte_shmem_pin, L1's xarray form).
++ */
++struct cpte_ra_buf;
++struct cpte_ra_buf *cpte_ra_get(u32 cid, unsigned long w0, int nid, bool *filler);
++int cpte_ra_copy(struct cpte_ra_buf *b, bool filler, u32 cid, unsigned long w0, u8 *buf);
++void cpte_ra_on_set(bool on);
++bool cpte_ra_on_get(void);
+ /*
+  * The GC's identity helpers, shared with the promotion (cpte_spill.c).  cpte_seg_id_same():
+  * the generation and sequence of a segment at a check.  cpte_disk_loc_same(): a DISK word's
+diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
+index fb642735c..87118f20c 100644
+--- a/mm/cpte_spill.c
++++ b/mm/cpte_spill.c
+@@ -79,7 +79,8 @@ int cpte_obj_hdr_check(const void *src, u32 cid, u32 clen, bool raw, const void
+ /*
+  * Reads a whole disk segment (CPTE_STAGE_BYTES) of chunk @fchunk into @dst, through @pages (the
+  * caller's CPTE_FILE_SEG_PAGES pages).  The file reference is held for the read only.  -ENODEV:
+- * the chunk is not attached.  Shared by the GC's victim read and promotion.
++ * the chunk is not attached.  Shared by the GC's victim read and promotion.  A NULL @dst leaves
++ * the segment in @pages (the read-ahead's buffer is those pages).
+  */
+ int cpte_seg_read(u32 fchunk, u32 seg, struct page **pages, u8 *dst)
+ {
+@@ -89,7 +90,7 @@ int cpte_seg_read(u32 fchunk, u32 seg, struct page **pages, u8 *dst)
+ 	if (!f)
+ 		return -ENODEV;
+ 	ret = cpte_file_read(f, seg, 0, CPTE_STAGE_BYTES, pages, CPTE_FILE_SEG_PAGES);
+-	if (!ret)
++	if (!ret && dst)
+ 		for (i = 0; i < CPTE_FILE_SEG_PAGES; i++)
+ 			memcpy(dst + i * PAGE_SIZE, page_address(pages[i]), PAGE_SIZE);
+ 	cpte_file_put(f);
+@@ -234,11 +235,17 @@ struct cpte_fchunk *cpte_fchunk_new(u32 id, u32 nr_segs)
+ 	fc->disc_pending = bitmap_zalloc(CPTE_SEG_NR, GFP_KERNEL);
+ 	fc->disc_busy = bitmap_zalloc(CPTE_SEG_NR, GFP_KERNEL);
+ 	fc->gc_bad = bitmap_zalloc(CPTE_SEG_NR, GFP_KERNEL);
++	/* The read-ahead's marks, bitmaps as gc_bad. */
++	fc->ra_bad = bitmap_zalloc(CPTE_SEG_NR, GFP_KERNEL);
++	fc->ra_done = bitmap_zalloc(CPTE_SEG_NR, GFP_KERNEL);
+ 	fc->resub_held = bitmap_zalloc(CPTE_SEG_NR, GFP_KERNEL);
+-	fc->promote_stamp = kvcalloc(CPTE_SEG_NR, sizeof(*fc->promote_stamp), GFP_KERNEL);
++	/* The read ahead's stamps follow the promotion's, in one allocation: 8 bytes a segment. */
++	fc->promote_stamp = kvcalloc(CPTE_SEG_NR, 2 * sizeof(u32), GFP_KERNEL);
++	if (fc->promote_stamp)
++		fc->ra_stamp = fc->promote_stamp + CPTE_SEG_NR;
+ 	fc->seg_seq = kvcalloc(CPTE_SEG_NR, sizeof(*fc->seg_seq), GFP_KERNEL);
+-	if (!fc->segtab || !fc->disc_pending || !fc->disc_busy || !fc->gc_bad ||
+-	    !fc->resub_held || !fc->promote_stamp || !fc->seg_seq)
++	if (!fc->segtab || !fc->disc_pending || !fc->disc_busy || !fc->gc_bad || !fc->ra_bad ||
++	    !fc->ra_done || !fc->resub_held || !fc->promote_stamp || !fc->seg_seq)
+ 		goto err;
+ 	for (seg = nr_segs; seg < CPTE_SEG_NR; seg++)
+ 		fc->segtab[seg] = seg_word(CPTE_SEG_BAD, 0, 0);
+@@ -263,6 +270,8 @@ struct cpte_fchunk *cpte_fchunk_new(u32 id, u32 nr_segs)
+ 	kvfree(fc->seg_seq);
+ 	kvfree(fc->promote_stamp);
+ 	bitmap_free(fc->resub_held);
++	bitmap_free(fc->ra_done);
++	bitmap_free(fc->ra_bad);
+ 	bitmap_free(fc->gc_bad);
+ 	bitmap_free(fc->disc_busy);
+ 	bitmap_free(fc->disc_pending);
+@@ -349,6 +358,8 @@ void cpte_fchunk_free(struct cpte_fchunk *fc)
+ 	bitmap_free(fc->disc_pending);
+ 	bitmap_free(fc->disc_busy);
+ 	bitmap_free(fc->gc_bad);
++	bitmap_free(fc->ra_bad);
++	bitmap_free(fc->ra_done);
+ 	bitmap_free(fc->resub_held);
+ 	kvfree(fc->segtab);
+ 	kvfree(fc->promote_stamp);
+@@ -548,14 +559,18 @@ static int seg_alloc_in(struct cpte_fchunk *fc, enum cpte_seg_alloc_kind kind, b
+ 			 * segment into its reuse.
+ 			 */
+ 			clear_bit(seg, fc->gc_bad);
++			/* So are a failed read ahead's mark (ra_mark_bad) and a done one's. */
++			clear_bit(seg, fc->ra_bad);
++			clear_bit(seg, fc->ra_done);
+ 			clear_bit(seg, fc->resub_held);
+ 			atomic_dec(&fc->nr_free);
+ 			/*
+ 			 * The stamp of the old generation must not trigger the new
+ 			 * one: its last refault was when the segment went FREE, not in this
+-			 * generation.
++			 * generation.  Nor does the read ahead's.
+ 			 */
+ 			WRITE_ONCE(fc->promote_stamp[seg], 0);
++			WRITE_ONCE(fc->ra_stamp[seg], 0);
+ 			goto taken;
+ 		}
+ 	}
+@@ -1317,6 +1332,72 @@ static bool promote_can_move(bool raw, u32 clen)
+ 	return !raw && clen <= CPTE_RAM_DLEN_MAX + 2;
+ }
+ 
++/*
++ * The read-ahead of a raw or big object's segment.  Such an object is no promotion candidate,
++ * so the second fault of a pair on its FULL segment (the read ahead's own stamp, claimed with a
++ * cmpxchg to 0) reads the whole segment, once, into one of its node's buffers; the segment's
++ * later faults copy their objects out of it.  A buffer's key is (fchunk, seg, seq, gen):
++ * the sequence names the allocation (seg_seq_take), so a segment freed and reused is another key,
++ * and the word's generation is compared too, because the sequence is a u32 that wraps.
++ *
++ * A buffer's life: FREE (readers 0, not filling), FILLING (readers 0, filling: invisible to
++ * copiers, and a second faulter does its own read), PUBLISHED (the pool's reference, own 1, plus
++ * one per copier), retired (own 0: the last copier's put frees it).  cpte_ra_lock, a leaf spinlock,
++ * serializes the choice of a buffer, its key and the filling flag; under it only those fields and
++ * the stamp's cmpxchg, never an allocation, IO, a sleep, a print or another cpte lock (fc->lock,
++ * in cpte_seg_full_id and ra_mark_bad, is taken before it, never under it).  Copiers take no lock:
++ * a reference (atomic_inc_not_zero) keeps the buffer's bytes and key, and the identity check under
++ * it (ra_stale) ties the key to the faulter's object, whose pin keeps its segment's allocation (L2,
++ * L7).
++ */
++#define CPTE_RA_NR		16	/* buffers per node */
++#define CPTE_RA_IDLE_MS		10	/* a buffer copied within it is not recycled */
++
++struct cpte_ra_buf {
++	u8 *mem;			/* CPTE_STAGE_BYTES: the segment as read */
++	struct page *pages[CPTE_FILE_SEG_PAGES];
++	atomic_t readers;		/* the pool's reference (own) and the copiers' */
++	atomic_t own;			/* 1 while the pool holds its reference */
++	bool filling;			/* under cpte_ra_lock */
++	u32 fchunk, seg, seq, gen;	/* the key: set under cpte_ra_lock, at readers 0 */
++	u32 live;			/* the segment's live units at the fill */
++	u32 fill_units;			/* the filler's object's units (ra_unused) */
++	atomic_t served;		/* the units copied out: at live, the buffer retires */
++	unsigned long used;		/* jiffies of the last copy: the LRU */
++};
++
++struct cpte_ra_node {
++	struct cpte_ra_buf buf[CPTE_RA_NR];
++};
++
++static DEFINE_SPINLOCK(cpte_ra_lock);
++/* spill/readahead (sysfs): 0 reads each object alone, with no lookup and no stamp. */
++static bool cpte_ra_on = true;
++static atomic_long_t cpte_ra_read = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_ra_hit = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_ra_stale = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_ra_busy = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_ra_hdr_bad = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_ra_ioerr = ATOMIC_LONG_INIT(0);
++/*
++ * ra_full: pairs refused because the node's pool was full: every buffer was filling, held by a
++ * copier, or copied within the last CPTE_RA_IDLE_MS (about half the faults that went without read
++ * ahead for that reason: a refused stream pairs again two faults later).
++ */
++static atomic_long_t cpte_ra_full = ATOMIC_LONG_INIT(0);
++/* ra_unused: published buffers retired or recycled with no copy but the filler's (ra_retire). */
++static atomic_long_t cpte_ra_unused = ATOMIC_LONG_INIT(0);
++
++void cpte_ra_on_set(bool on)
++{
++	WRITE_ONCE(cpte_ra_on, on);
++}
++
++bool cpte_ra_on_get(void)
++{
++	return READ_ONCE(cpte_ra_on);
++}
++
+ /*
+  * The stamp of now: jiffies + 1, so that 0 stays "no stamp".  The one value that would
+  * be 0 (jiffies at 0xffffffff) is 1 instead; a stamp one tick off is harmless.
+@@ -1731,6 +1812,45 @@ void cpte_promote_stats_show(struct seq_file *m)
+ 	seq_printf(m, "promote_walk_sum %ld = moved %ld + skip %ld + abandon_zs %ld + commit_dead %ld\n",
+ 		   moved + skip + abandon + dead, moved, skip, abandon, dead);
+ 	seq_printf(m, "promote_walk_ok %d\n", walked == moved + skip + abandon + dead);
++	seq_printf(m, "ra_read %ld\nra_hit %ld\nra_stale %ld\nra_busy %ld\nra_hdr_bad %ld\n",
++		   atomic_long_read(&cpte_ra_read), atomic_long_read(&cpte_ra_hit),
++		   atomic_long_read(&cpte_ra_stale), atomic_long_read(&cpte_ra_busy),
++		   atomic_long_read(&cpte_ra_hdr_bad));
++	seq_printf(m, "ra_ioerr %ld\nra_full %ld\n", atomic_long_read(&cpte_ra_ioerr),
++		   atomic_long_read(&cpte_ra_full));
++	seq_printf(m, "ra_unused %ld\n", atomic_long_read(&cpte_ra_unused));
++}
++
++/*
++ * A node's read-ahead buffers, CPTE_RA_NR segments of contiguous pages, allocated once
++ * with the staging buffers and never charged: they hold copies of objects their owners are
++ * charged for already.  NULL when the memory is not there: that node reads no segment ahead.
++ */
++static struct cpte_ra_node *ra_node_alloc(int nid)
++{
++	struct cpte_ra_node *rn = kzalloc_node(sizeof(*rn), GFP_KERNEL, nid);
++	int i, j;
++
++	if (!rn)
++		return NULL;
++	for (i = 0; i < CPTE_RA_NR; i++) {
++		struct cpte_ra_buf *b = &rn->buf[i];
++		struct page *pg = alloc_pages_node(nid, GFP_KERNEL, get_order(CPTE_STAGE_BYTES));
++
++		if (!pg) {
++			while (i-- > 0)
++				__free_pages(virt_to_page(rn->buf[i].mem),
++					     get_order(CPTE_STAGE_BYTES));
++			kfree(rn);
++			return NULL;
++		}
++		b->mem = page_address(pg);
++		for (j = 0; j < CPTE_FILE_SEG_PAGES; j++)
++			b->pages[j] = pg + j;
++		/* No chunk has this id, so a free buffer's key matches no fault. */
++		b->fchunk = U32_MAX;
++	}
++	return rn;
+ }
+ 
+ /*
+@@ -1821,7 +1941,16 @@ int cpte_spill_node_init(int nid)
+ 			goto fail;
+ 		}
+ 	}
+-	WRITE_ONCE(cpte_stage_tab[nid], n);
++	n->ra = ra_node_alloc(nid);
++	if (!n->ra)
++		pr_warn("cpte: node %d: no read-ahead buffers, its faults read their own objects\n",
++			nid);
++	/*
++	 * Published with the node: a reader that finds n in the table finds its buffers.  The
++	 * release pairs with ra_node()'s acquire: the read-ahead's readers see the pool's fields
++	 * (the pages, the keys) initialised.
++	 */
++	smp_store_release(&cpte_stage_tab[nid], n);
+ 	return 0;
+ fail:
+ 	for (i = 0; i < CPTE_STAGE_NR; i++)
+@@ -5267,6 +5396,414 @@ int cpte_disk_read(u32 cid, unsigned long w0, u8 *buf, struct page **pg,
+ 	return ret;
+ }
+ 
++/*
++ * A reference is dropped.  At 0 the buffer is FREE; nothing is freed.  The barrier orders
++ * this copier's reads of the bytes before the drop: the next fill may overwrite them at once.
++ */
++static void ra_put(struct cpte_ra_buf *b)
++{
++	/* The copy's reads, then the drop: pairs with ra_pick()'s acquire of readers 0. */
++	smp_mb__before_atomic();
++	atomic_dec(&b->readers);
++}
++
++/* The pool's reference is dropped once, by whoever retires the buffer first. */
++static void ra_retire(struct cpte_ra_buf *b)
++{
++	if (atomic_cmpxchg(&b->own, 1, 0) == 1) {
++		if ((u32)atomic_read(&b->served) <= b->fill_units)
++			atomic_long_inc(&cpte_ra_unused);
++		ra_put(b);
++	}
++}
++
++/*
++ * Under a reference to @b, whose key names segment @seg of @fc: whether the segment is no longer
++ * the allocation the buffer read (stage_seq_stale's model).  The word, then the sequence, as
++ * seg_seq_take writes them in the other order.  The generation is compared too, as the fill's
++ * own check does (cpte_seg_id_same): a buffer has no age limit, and the sequence alone is a u32
++ * that wraps.  The caller's pinned entry lives in the segment it faults (L7), so the allocation
++ * it checks cannot change while it copies.
++ */
++static bool ra_stale(struct cpte_fchunk *fc, u32 seg, const struct cpte_ra_buf *b)
++{
++	u32 w = READ_ONCE(fc->segtab[seg]);
++
++	/* The word, then the sequence: pairs with seg_seq_take's store, made before the word. */
++	smp_rmb();
++	return seg_flags(w) != CPTE_SEG_FULL || seg_gen(w) != READ_ONCE(b->gen) ||
++	       READ_ONCE(fc->seg_seq[seg]) != READ_ONCE(b->seq);
++}
++
++/* The read-ahead pool of node @nid, or NULL. */
++static struct cpte_ra_node *ra_node(int nid)
++{
++	/* Pairs with cpte_spill_node_init()'s release: the pool is seen initialised. */
++	struct cpte_stage_node *n = smp_load_acquire(&cpte_stage_tab[nid]);
++
++	return n ? n->ra : NULL;
++}
++
++static bool ra_key_is(const struct cpte_ra_buf *b, const struct cpte_disk_loc *loc)
++{
++	return READ_ONCE(b->fchunk) == loc->fchunk && READ_ONCE(b->seg) == loc->segment;
++}
++
++/*
++ * The published buffer that holds @loc's segment, with a reference, or NULL.  *@busy: a buffer
++ * is being filled with it.  No lock: the key is re-read under the reference, because the buffer
++ * may have been refilled between the match and the reference (the fill sets the key at readers 0
++ * and publishes with a release).  A stale buffer is retired, so its key matches no later fault.
++ * A retired buffer (own 0) is not found: a header that did not match in it, or the identity
++ * check, gave it up, and only its last copiers still hold it, so readers is not 0 and the
++ * reference alone would take it.  ra_in_buf() does not count it either: the fault goes on to a
++ * read of its own.  A retire after the test is one during the copy: the copy's check stands.
++ */
++static struct cpte_ra_buf *ra_lookup(struct cpte_fchunk *fc, const struct cpte_disk_loc *loc,
++				     bool *busy)
++{
++	int nid, i;
++
++	for (nid = 0; nid < nr_node_ids; nid++) {
++		struct cpte_ra_node *rn = ra_node(nid);
++
++		if (!rn)
++			continue;
++		for (i = 0; i < CPTE_RA_NR; i++) {
++			struct cpte_ra_buf *b = &rn->buf[i];
++
++			if (!ra_key_is(b, loc))
++				continue;
++			if (!atomic_inc_not_zero(&b->readers)) {
++				if (READ_ONCE(b->filling))
++					*busy = true;
++				continue;
++			}
++			if (!atomic_read(&b->own)) {
++				ra_put(b);
++				continue;
++			}
++			if (ra_key_is(b, loc)) {
++				if (!ra_stale(fc, loc->segment, b))
++					return b;
++				atomic_long_inc(&cpte_ra_stale);
++				ra_retire(b);
++			}
++			ra_put(b);
++		}
++	}
++	return NULL;
++}
++
++/*
++ * Under cpte_ra_lock: 1 when a buffer is filling with @loc's segment, 2 when one holds it at
++ * (@gen0, @seq0), 3 when a read ahead of this allocation of it failed (its mark in @fc->ra_bad,
++ * which ra_mark_bad() sets only for the allocation the caller found at (@gen0, @seq0), and
++ * seg_alloc_in() clears) or was published (@fc->ra_done), else 0.  A retired buffer (own 0) does
++ * not count: its last copiers are leaving it.  A segment read ahead once is not read again while
++ * this allocation lives, whatever became of its buffer: else a stream slower than
++ * CPTE_RA_IDLE_MS between two faults, having lost its idle buffer to another stream's pair, would
++ * read its segment again at its own next pair, up to four 64 KiB reads for one segment of 15 raw
++ * objects.  Its later faults read their own objects: at most one 64 KiB read per allocation.
++ */
++static int ra_in_buf(struct cpte_fchunk *fc, const struct cpte_disk_loc *loc, u32 gen0, u32 seq0)
++{
++	int nid, i;
++
++	for (nid = 0; nid < nr_node_ids; nid++) {
++		struct cpte_ra_node *rn = ra_node(nid);
++
++		if (!rn)
++			continue;
++		for (i = 0; i < CPTE_RA_NR; i++) {
++			struct cpte_ra_buf *b = &rn->buf[i];
++
++			if (b->fchunk != loc->fchunk || b->seg != loc->segment)
++				continue;
++			if (b->filling)
++				return 1;
++			if (atomic_read(&b->own) && b->seq == seq0 && b->gen == gen0)
++				return 2;
++		}
++	}
++	return test_bit(loc->segment, fc->ra_bad) || test_bit(loc->segment, fc->ra_done) ? 3 : 0;
++}
++
++/*
++ * The pair test of the refault trigger (cpte_promote_note), on the read ahead's own stamp
++ * (fc->ra_stamp): true when this fault claims a stamp of the window (the cmpxchg to 0: one claim
++ * per stamp, with any number of faulters); else this fault stamps the segment.  The stamp is not
++ * the promotion's: on a shared stamp, a raw fault and a small one of a mixed segment within the
++ * window would make a pair, the second claiming the first's stamp, a 64 KiB read ahead or a
++ * promotion walk for one fault of its kind.  Each kind pairs only with its own.
++ */
++static bool ra_stamp_pair(struct cpte_fchunk *fc, u32 seg)
++{
++	u32 now = promote_now(), old = READ_ONCE(fc->ra_stamp[seg]);
++
++	if (old && (u32)(now - old) <= msecs_to_jiffies(CPTE_PROMOTE_WINDOW_MS))
++		return cmpxchg(&fc->ra_stamp[seg], old, 0) == old;
++	WRITE_ONCE(fc->ra_stamp[seg], now);
++	return false;
++}
++
++/*
++ * At least 2 jiffies: at HZ=100 the 10 ms are one, and a copy made at the end of the last tick
++ * would look idle at once.
++ */
++static unsigned long ra_idle_jiffies(void)
++{
++	return max(2UL, msecs_to_jiffies(CPTE_RA_IDLE_MS));
++}
++
++/*
++ * Under cpte_ra_lock: a FREE buffer of @rn, else the least recently copied published one,
++ * retired: it is taken if that leaves it FREE (no copier holds it), else NULL.  The acquire
++ * pairs with ra_put(): the last copier's reads are done before the fill overwrites the bytes.
++ * The LRU is chosen among the buffers the pool alone holds (readers 1), and retired only when
++ * that still holds at the pick: one a copier holds would be lost to a pick that cannot take it.
++ * A copier waits for the acomp mutex holding its reference, so an LRU over every published
++ * buffer, held by a copier or not, would block the recycling of the node's other idle buffers.
++ * A copier that comes in between the test and the retire only makes the pick NULL.  readers
++ * itself is not cmpxchg'ed: a copier's own ra_retire() could then take it below zero.  Every
++ * NULL is a pair a full pool refused (ra_full): no buffer is FREE, and none is idle and held by
++ * the pool alone.
++ *
++ * Admission: the LRU buffer is not recycled while it was copied within CPTE_RA_IDLE_MS
++ * (ra_full).  Then every buffer is in use: more streams read their segments than the node has
++ * buffers.  Recycling one would leave its stream's later faults to read their own objects: the
++ * segment is read ahead once per allocation (fc->ra_done).  The refused pair reads its own
++ * object, as a fault of no read ahead does.  Its stream pairs again, and a buffer a finished
++ * segment frees, or one left idle, takes it.
++ */
++static struct cpte_ra_buf *ra_pick(struct cpte_ra_node *rn)
++{
++	struct cpte_ra_buf *lru = NULL;
++	int i;
++
++	for (i = 0; i < CPTE_RA_NR; i++) {
++		struct cpte_ra_buf *b = &rn->buf[i];
++
++		if (b->filling)
++			continue;
++		if (!atomic_read_acquire(&b->readers))
++			return b;
++		if (atomic_read(&b->own) && atomic_read(&b->readers) == 1 &&
++		    (!lru || time_before(READ_ONCE(b->used), READ_ONCE(lru->used))))
++			lru = b;
++	}
++	if (!lru || atomic_read(&lru->readers) != 1 ||
++	    time_before(jiffies, READ_ONCE(lru->used) + ra_idle_jiffies()))
++		goto full;
++	ra_retire(lru);
++	if (atomic_read_acquire(&lru->readers))
++		goto full;
++	return lru;
++full:
++	atomic_long_inc(&cpte_ra_full);
++	return NULL;
++}
++
++/*
++ * A read ahead of @seg failed: ra_in_buf() then treats the segment as present, so its faults
++ * read their own objects and it is not read ahead again while this allocation lives.  The mark
++ * is the chunk's bit (fc->ra_bad, as gc_bad), not the node's or the buffer's: the failed buffer
++ * is FREE at once, and a node's ring of recent keys would turn over on a failing disk, which
++ * would then read every segment it forgot again at its next pair.  The bit is set under
++ * fc->lock, and only while the segment is still the allocation the read was of (FULL at @gen0,
++ * @seq0): seg_alloc_in() clears it under the same lock when it hands the segment out again, so
++ * a mark neither outlives its allocation nor lands on the next one.  fc->lock is taken before
++ * cpte_ra_lock, never under it.
++ */
++static void ra_mark_bad(struct cpte_fchunk *fc, u32 seg, int gen0, u32 seq0)
++{
++	u32 w;
++
++	spin_lock(&fc->lock);
++	w = READ_ONCE(fc->segtab[seg]);
++	if (seg_flags(w) == CPTE_SEG_FULL && seg_gen(w) == gen0 &&
++	    READ_ONCE(fc->seg_seq[seg]) == seq0)
++		set_bit(seg, fc->ra_bad);
++	spin_unlock(&fc->lock);
++}
++
++/*
++ * RA(o) for a raw or big object whose segment is in no buffer: the read-ahead's conditions in
++ * order (on, the segment FULL, in no buffer and not marked or read ahead before, this fault the
++ * pair of a stamp, a buffer free), then the read.  The stamp is the read ahead's own
++ * (fc->ra_stamp).  The identity is taken before the read and checked after it, as the GC's
++ * victim read does; a change discards the read (ra_stale) and the caller reads its own object.
++ * A failed read is counted (ra_ioerr) and marks the segment, and the caller reads its own
++ * object.  The published buffer holds the pool's reference and the filler's.
++ */
++static struct cpte_ra_buf *ra_fill(struct cpte_fchunk *fc, const struct cpte_disk_loc *loc,
++				   int nid, bool *filler)
++{
++	struct cpte_ra_node *rn = ra_node(nid);
++	struct cpte_ra_buf *b = NULL;
++	int gen0, gen1, in, ret;
++	u32 seq0, seq1;
++	bool stale;
++
++	if (!rn)
++		return NULL;
++	/*
++	 * This allocation of the segment was read ahead once, or its read ahead failed (ra_in_buf:
++	 * 3).  Tested first, without fc->lock and cpte_ra_lock: the bits are set by atomic ops and
++	 * cleared only when the segment is allocated again (seg_alloc_in()), and ra_in_buf() tests
++	 * them again under the lock for a bit set since.
++	 */
++	if (test_bit(loc->segment, fc->ra_done) || test_bit(loc->segment, fc->ra_bad))
++		return NULL;
++	/* Not FULL: staging serves the object.  fc->lock is taken here, not under cpte_ra_lock. */
++	gen0 = cpte_seg_full_id(loc->fchunk, loc->segment, &seq0);
++	if (gen0 < 0)
++		return NULL;
++	spin_lock(&cpte_ra_lock);
++	in = ra_in_buf(fc, loc, gen0, seq0);
++	if (!in && ra_stamp_pair(fc, loc->segment))
++		b = ra_pick(rn);
++	if (b) {
++		WRITE_ONCE(b->fchunk, loc->fchunk);
++		WRITE_ONCE(b->seg, loc->segment);
++		WRITE_ONCE(b->seq, seq0);
++		WRITE_ONCE(b->gen, gen0);
++		WRITE_ONCE(b->filling, true);
++	}
++	spin_unlock(&cpte_ra_lock);
++	if (in == 1 || in == 2)
++		atomic_long_inc(&cpte_ra_busy);
++	if (!b)
++		return NULL;
++
++	ret = cpte_seg_read(loc->fchunk, loc->segment, b->pages, NULL);
++	if (!ret)
++		atomic_long_inc(&cpte_ra_read);
++	gen1 = cpte_seg_full_id(loc->fchunk, loc->segment, &seq1);
++	stale = !ret && !cpte_seg_id_same(gen1, seq1, gen0, seq0, false);
++	if (ret || stale) {
++		/* -ENODEV read nothing: the chunk is detached; the object's own read says so. */
++		bool ioerr = ret == -EIO;
++
++		/*
++		 * Only -EIO is the disk's: the bio set's mempool waits under GFP_NOIO, so no
++		 * -ENOMEM, and an -EINVAL is a bounds bug, not a segment to mark.
++		 */
++		WARN_ON_ONCE(ret && !ioerr && ret != -ENODEV);
++		if (stale)
++			atomic_long_inc(&cpte_ra_stale);
++		if (ioerr) {
++			atomic_long_inc(&cpte_ra_ioerr);
++			pr_err_ratelimited("cpte ra_ioerr: fchunk %u seg %u: the read ahead failed (%d); the segment is not read ahead again while this allocation lives\n",
++					   loc->fchunk, loc->segment, ret);
++			/*
++			 * Before the buffer is FREE: a pair that finds it so finds the mark too
++			 * (the bit, then cpte_ra_lock's release, then its ra_in_buf()).
++			 */
++			ra_mark_bad(fc, loc->segment, gen0, seq0);
++		}
++		spin_lock(&cpte_ra_lock);
++		WRITE_ONCE(b->filling, false);	/* FREE again: readers is still 0 */
++		spin_unlock(&cpte_ra_lock);
++		return NULL;
++	}
++	b->live = seg_live(READ_ONCE(fc->segtab[loc->segment]));
++	b->fill_units = DIV_ROUND_UP(CPTE_OBJ_HDR_BYTES + loc->clen, CPTE_SEG_UNIT);
++	atomic_set(&b->served, 0);
++	WRITE_ONCE(b->used, jiffies);
++	atomic_set(&b->own, 1);
++	/*
++	 * This allocation is read ahead once.  No fc->lock: the faulter's pin keeps its object at
++	 * its location in the segment (L2, L7), so the segment has live > 0 and cannot go FREE,
++	 * and seg_alloc_in() cannot hand it out again (and clear the bit) before the pin is
++	 * dropped: the bit lands on the allocation the identity check above found.  set_bit, not
++	 * __set_bit: other segments' bits of the word change under fc->lock or other fillers.
++	 * Before the publish: whoever finds the buffer gone after it (cpte_ra_lock) finds the bit.
++	 */
++	set_bit(loc->segment, fc->ra_done);
++	spin_lock(&cpte_ra_lock);
++	/* The bytes and the fields above, then the references: inc_not_zero's success sees them. */
++	atomic_set_release(&b->readers, 2);
++	WRITE_ONCE(b->filling, false);
++	spin_unlock(&cpte_ra_lock);
++	*filler = true;
++	return b;
++}
++
++struct cpte_ra_buf *cpte_ra_get(u32 cid, unsigned long w0, int nid, bool *filler)
++{
++	struct cpte_disk_loc loc;
++	struct cpte_fchunk *fc;
++	struct cpte_ra_buf *b;
++	bool busy = false;
++
++	*filler = false;
++	if (!READ_ONCE(cpte_ra_on) || !cpte_disk_word_ok(w0) || nid < 0 || nid >= nr_node_ids)
++		return NULL;
++	loc = cpte_disk_decode(w0);
++	/* What cpte_disk_read() refuses is left to it: it reports a bad word. */
++	if (loc.clen > PAGE_SIZE + 2 || (loc.raw && loc.clen != PAGE_SIZE) ||
++	    loc.offset + CPTE_OBJ_HDR_BYTES + loc.clen > CPTE_STAGE_BYTES)
++		return NULL;
++	/* The pinned entry's object keeps its chunk attached (L7), so fc stays valid. */
++	fc = cpte_fchunk_lookup(loc.fchunk);
++	if (!fc || !fc->promote_stamp || loc.segment >= fc->nr_segs)
++		return NULL;
++	b = ra_lookup(fc, &loc, &busy);
++	if (b)
++		return b;
++	if (busy) {
++		atomic_long_inc(&cpte_ra_busy);
++		return NULL;
++	}
++	/* An object promotion can move is a candidate: its pair is cpte_promote_note's. */
++	if (promote_can_move(loc.raw, loc.clen))
++		return NULL;
++	return ra_fill(fc, &loc, nid, filler);
++}
++
++int cpte_ra_copy(struct cpte_ra_buf *b, bool filler, u32 cid, unsigned long w0, u8 *buf)
++{
++	struct cpte_disk_loc loc = cpte_disk_decode(w0);
++	u32 total = CPTE_OBJ_HDR_BYTES + loc.clen;
++
++	/* cpte_ra_get() bounded the object within the segment; @buf takes 8 + PAGE_SIZE + 2. */
++	memcpy(buf, b->mem + loc.offset, total);
++	/*
++	 * The check runs on the copy, and before the reference is dropped: a copy that does not
++	 * match may mean the buffer's bytes are bad, not only this copy's, so the buffer is
++	 * retired while it is still the one copied from, and the segment's next fault reads its
++	 * own object.  The decode then runs on the copy alone: the shared bytes are not read
++	 * again, so a refill after the put cannot reach it.  A mismatch is -EIO, and the caller
++	 * does not read the object again (no retry around a bad header).
++	 */
++	if (cpte_obj_hdr_check(buf, cid, loc.clen, loc.raw, buf + CPTE_OBJ_HDR_BYTES)) {
++		u8 want[CPTE_OBJ_HDR_BYTES];
++
++		ra_retire(b);
++		ra_put(b);
++		atomic_long_inc(&cpte_ra_hdr_bad);
++		/* The header the word names for the copy's bytes, beside the one found. */
++		cpte_obj_hdr_write(want, cid, loc.clen, loc.raw, buf + CPTE_OBJ_HDR_BYTES);
++		pr_err_ratelimited("cpte ra_hdr_bad: cid %u fchunk %u seg %u off %u clen %u raw %d (%s): header %016llx, want %016llx; buffer retired\n",
++				   cid, loc.fchunk, loc.segment, loc.offset, loc.clen, loc.raw,
++				   filler ? "the filler's copy" : "a hit", get_unaligned_le64(buf),
++				   get_unaligned_le64(want));
++		return -EIO;
++	}
++	WRITE_ONCE(b->used, jiffies);
++	/* The copies (repeats count) reached the live units: likely of no more use. */
++	if (atomic_add_return(DIV_ROUND_UP(total, CPTE_SEG_UNIT), &b->served) >= b->live)
++		ra_retire(b);
++	ra_put(b);
++	if (!filler)
++		atomic_long_inc(&cpte_ra_hit);
++	memmove(buf, buf + CPTE_OBJ_HDR_BYTES, loc.clen);
++	/* A read of the object from the disk, as cpte_disk_read() counts it. */
++	atomic_long_inc(&cpte_spill_read_disk);
++	return loc.clen;
++}
++
+ /*
+  * Frees a DISK object: the segment's live drops by the
+  * object's bytes, and no IO is done.  The chunk is found from the word's fchunk
+-- 
+2.98.0
+

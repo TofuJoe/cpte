@@ -1,0 +1,1565 @@
+From 021853fdcf73bd088f089c55f979a75233d40fa9 Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:13 +0000
+Subject: [PATCH 15/29] mm/cpte: the disk tier's object format and segment
+ table
+
+Add the data structures of the disk tier, behind the RAM tier.  Later
+patches stage, write, read back, collect and move objects in it; this
+patch adds the layout they share, and the accounting for it.
+
+The disk tier lives in file chunks.  A chunk is split into 64 KiB
+segments of 16 pages each; page 0 of a chunk is a header page that no
+segment uses, and a chunk has at most 4096 segments (256 MiB).
+mm/cpte_file.h is the internal interface for the segment writes and
+reads; with the file tier configured out, its stubs report the error a
+caller already handles for a chunk that is not attached.
+
+Objects are appended to a segment, each behind an 8-byte in-band header:
+the cid, the compressed length, a raw bit (stored uncompressed) and a
+14-bit CRC32C over the cid and the object bytes.  The CRC covers the
+cid, so an object read through a wrong cid fails the check.  A read
+checks the header against the DISK table word that pointed to it and
+fails with -EIO on any difference; it is never retried around.  A DISK
+word with its two spare bits set was not written by the encoder and is
+refused.
+
+Each chunk has a segment table: one u32 per segment, holding the live
+bytes (in 16-byte units), the state, and a generation bumped each time
+the segment is reused.  The table is updated with atomics; the chunk's
+lock only serializes segment allocation.  A segment goes FREE -> OPEN
+(objects are appended) -> IN_FLIGHT (sealed, being written) -> FULL, and
+back to FREE when its last live object goes; a write or read error
+makes it BAD, and it is never reused.  Illegal transitions warn.  Two
+FREE segments are kept for the garbage collector's destination, and a
+rescue write of a kept buffer may use one of them.  A chunk that is
+fenced takes no new segment, and its free segments are not counted as
+room.  A segment that becomes FREE is queued for discard.
+
+The patch also adds the operations on one object that the fault and the
+free paths use: the read of a DISK object for a fault (from its staging
+buffer while the segment is still being written, otherwise from the
+device), the free of a DISK object, which only lowers its segment's live
+count and does no IO, and the undo of an append whose store aborted.
+A device read refuses an object that spans more pages than its caller
+gave it, with -EIO before any IO, and counts the refusal.  A free that
+makes a FULL segment FREE runs inside one RCU read-side
+section, which a detach waits for before it frees the chunk.  The
+segment read and the object walk used by the garbage collector and by
+promotion are shared here.
+
+Every object in the disk tier keeps its 16-byte table entry in RAM.
+Nothing caps the number of such objects except the cid space
+(cpte_cid_max(), shared with the RAM tier), the size of the spill
+file (its byte limit, the room of the filesystem and the 16 TiB the
+format can address, all added later in this series), memory.swap.max
+and memory itself.  cpte_meta_used_bytes() reports the RAM they hold,
+16 bytes for each DISK object.  A published DISK object is counted in
+its table chunk and its lruvec, and its bytes in the memory cgroup's
+cpte_spill.  The sizing is documented in
+Documentation/admin-guide/mm/cpte.rst ("Disk tier", "Sizing"), added
+later in this series.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ mm/Makefile        |    1 +
+ mm/cpte_ctab.c     |   48 ++
+ mm/cpte_file.h     |  128 ++++++
+ mm/cpte_internal.h |  129 ++++++
+ mm/cpte_spill.c    | 1066 ++++++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 1372 insertions(+)
+ create mode 100644 mm/cpte_file.h
+ create mode 100644 mm/cpte_spill.c
+
+diff --git a/mm/Makefile b/mm/Makefile
+index 6147063ef..7e1e71f73 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -122,6 +122,7 @@ obj-$(CONFIG_ZSMALLOC)	+= zsmalloc.o
+ obj-$(CONFIG_ZSMALLOC_KUNIT_TEST) += zsmalloc_kunit.o
+ obj-$(CONFIG_CPTE)	+= cpte_ctab.o
+ obj-$(CONFIG_CPTE)	+= cpte.o
++obj-$(CONFIG_CPTE)	+= cpte_spill.o
+ obj-$(CONFIG_CPTE)	+= cpte_shmem.o
+ obj-$(CONFIG_GENERIC_EARLY_IOREMAP) += early_ioremap.o
+ obj-$(CONFIG_CMA)	+= cma.o
+diff --git a/mm/cpte_ctab.c b/mm/cpte_ctab.c
+index 7a74517d7..82b345b65 100644
+--- a/mm/cpte_ctab.c
++++ b/mm/cpte_ctab.c
+@@ -1042,6 +1042,54 @@ static struct lruvec *ctab_hdr_lruvec(struct ctab_chunk_hdr *hdr)
+ 	return mem_cgroup_lruvec(memcg, NODE_DATA(hdr->nid));
+ }
+ 
++/*
++ * The disk tier's metadata: a DISK object keeps its 16-byte ctab entry for as long as it
++ * lives, and that entry is the metadata the disk tier costs (spill/meta_used_bytes; CpteMeta
++ * is the whole table, cpte_ctab_meta_bytes()).  The segment table (4 B per 64 KiB segment, per
++ * attached chunk) is not counted per object.
++ * No budget caps the entries: spill/max_bytes and the fs floor bound the spill
++ * file, and with it the DISK objects.
++ */
++unsigned long cpte_meta_used_bytes(void)
++{
++	return atomic_long_read(&ctab_disk_entries) * sizeof(struct ctab_entry);
++}
++
++/*
++ * @bytes is the published DISK object's size, CPTE_OBJ_HDR_BYTES + clen.  The memcg's
++ * cpte_spill counts it here, with the chunk's DISK count, so both move in step: a DISK
++ * listing is made only by the publish (cpte_publish_ram, the mover's commit), and a
++ * DISK unlisting only by cpte_disk_free or cpte_promote_copy.  An unpublished direct
++ * append is not listed, so it never reaches here (cpte_disk_unappend).  The cgroup
++ * update runs after hdr->lock is dropped: hdr->objcg does not change, so it is the same
++ * objcg either way.
++ */
++void ctab_disk_add(struct ctab_chunk_hdr *hdr, unsigned int bytes)
++{
++	spin_lock(&hdr->lock);
++	hdr->nr_disk++;
++	atomic_long_inc(&ctab_disk_entries);
++	rcu_read_lock();
++	atomic_long_inc(&ctab_hdr_lruvec(hdr)->cpte_lruvec_state.nr_disk);
++	rcu_read_unlock();
++	spin_unlock(&hdr->lock);
++	obj_cgroup_cpte_spill(hdr->objcg, bytes);
++}
++
++void ctab_disk_del(struct ctab_chunk_hdr *hdr, unsigned int bytes)
++{
++	spin_lock(&hdr->lock);
++	if (WARN_ON_ONCE(!hdr->nr_disk))
++		hdr->nr_disk = 1;
++	hdr->nr_disk--;
++	atomic_long_dec(&ctab_disk_entries);
++	rcu_read_lock();
++	atomic_long_dec(&ctab_hdr_lruvec(hdr)->cpte_lruvec_state.nr_disk);
++	rcu_read_unlock();
++	spin_unlock(&hdr->lock);
++	obj_cgroup_cpte_spill(hdr->objcg, -(long)bytes);
++}
++
+ /*
+  * Walks one class of one node (the mover's walk, the count and the scan) over one
+  * memcg's list: @memcg NULL is the root's list, as list_lru defines it, so a count
+diff --git a/mm/cpte_file.h b/mm/cpte_file.h
+new file mode 100644
+index 000000000..13780af07
+--- /dev/null
++++ b/mm/cpte_file.h
+@@ -0,0 +1,128 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * cpte spill tier: file chunks.  The internal API for the
++ * store and fault paths (the spill tier in cpte_spill.c uses it for the segment
++ * writes); the control side (attach, detach, /dev/cpte-ctl) is in cpte_file.c.
++ */
++#ifndef _MM_CPTE_FILE_H
++#define _MM_CPTE_FILE_H
++
++#include <linux/bio.h>
++#include <linux/errno.h>
++#include <linux/kconfig.h>
++#include <linux/types.h>
++
++struct cpte_file;
++struct page;
++
++/*
++ * A segment is 64 KiB: 16 pages of a file chunk.  The mapping is fixed here and
++ * nowhere else: segment s is file pages 1 + 16*s .. 16*s + 16, and page 0 is the
++ * header page that no segment uses.  Byte offset of segment s is 4096 + 65536*s.
++ */
++#define CPTE_FILE_SEG_PAGES	16
++
++#if !IS_ENABLED(CONFIG_CPTE_FILE)
++/*
++ * No file tier (CPTE_FILE=n): no chunk is ever attached, so no id names one.  The
++ * callers (cpte_spill.c) take a reference only from cpte_file_get(), so the IO
++ * stubs below are reached only through a NULL get; they report the error that the
++ * caller already handles for a chunk that is not there.
++ */
++/* get: NULL is "not attached" (cpte_stage_submit fails -ENODEV, the read paths -EIO). */
++static inline struct cpte_file *cpte_file_get(u32 id)
++{
++	return NULL;
++}
++
++/* put: a reference is never handed out, and callers drop NULL too: nothing to drop. */
++static inline void cpte_file_put(struct cpte_file *f)
++{
++}
++
++/*
++ * write_seg: -ENODEV, not -ENOMEM: -ENOMEM makes cpte_stage_submit retry the
++ * segment later (submit_retry), which would spin forever with no device.
++ */
++static inline int cpte_file_write_seg(struct cpte_file *f, u32 seg,
++				      struct page **pages, bio_end_io_t *done,
++				      void *priv, u16 prio)
++{
++	return -ENODEV;
++}
++
++/* read: -EIO, the documented failure of a read (the fault path turns it into a disk error). */
++static inline int cpte_file_read(struct cpte_file *f, u32 seg, u32 offset,
++				 u32 len, struct page **dst, int nr_dst)
++{
++	return -EIO;
++}
++#else
++/*
++ * Write one segment (16 pages, from @pages) to the chunk's device.  The caller
++ * holds a reference (cpte_file_get()).  One write bio per physically contiguous
++ * run: one, or more where the extents split the segment.  Returns the number of
++ * bios submitted, which is the number of times @done is called, or a negative
++ * errno.  @done runs in IRQ context: it must only queue work, and it must
++ * bio_put() the bio, which is its own to free; bio->bi_private is @priv.
++ * Never sleeps: the bios come from a mempool with GFP_NOWAIT, -ENOMEM when that
++ * is empty.  On an encrypting chunk the device gets a bounce copy, freed
++ * after the last bio completes; @pages are read, never written, and stay plaintext.
++ * Each bio carries @prio as its bi_ioprio (0: the default).
++ */
++int cpte_file_write_seg(struct cpte_file *f, u32 seg, struct page **pages,
++			bio_end_io_t *done, void *priv, u16 prio);
++
++/*
++ * Read the pages of segment @seg that cover [@offset, @offset+@len) into @dst
++ * (nr_dst is the number of those pages: 1 to 3 for one object, see cpte_disk_read(),
++ * or up to CPTE_FILE_SEG_PAGES for a segment).  One bio per run of pages that are
++ * contiguous on the device (cpte_file_run_end()).  Synchronous (the fault path may
++ * sleep).  The call fails as a whole: 0, or -EIO at the first run that fails
++ * (later runs are not read), -EINVAL or -ENOMEM.
++ */
++int cpte_file_read(struct cpte_file *f, u32 seg, u32 offset, u32 len,
++		   struct page **dst, int nr_dst);
++
++/*
++ * A reference on the chunk with id @id, or NULL if it is not attached or its
++ * detach has started.  Detach waits for the references it finds (see
++ * cpte_file_detach), so IO holding one cannot race the extents' teardown.
++ */
++struct cpte_file *cpte_file_get(u32 id);
++void cpte_file_put(struct cpte_file *f);
++#endif /* !CONFIG_CPTE_FILE */
++
++/*
++ * The sizing decisions (cpte_size.c).  One attached chunk as the tick
++ * sees it: its id, the FREE segments (nr_free), and its segment count.  drained is the
++ * chunk's drain_done (the jiffies | 1 its drain ended done, else 0).
++ */
++struct cpte_file_view {
++	u32 id;
++	int nr_free;
++	u32 nr_segs;
++	unsigned long drained;
++	int bad_live;		/* the chunk's nr_bad_live */
++	int bad_dead;		/* cpte_fchunk_bad_dead() */
++};
++
++/*
++ * The attached chunks, under the registry lock: fills @v (at most @max) and
++ * returns the number attached (which may exceed @max: the caller then sizes its
++ * array to the returned count and asks again).  *@attached is the bytes
++ * attached.  Detach removes the
++ * registry entry under the same lock before it frees the chunk's fchunk, so a
++ * chunk seen here is alive.
++ */
++int cpte_file_snapshot(struct cpte_file_view *v, int max, u64 *attached);
++
++/*
++ * The tick's decision, written as the want (under the registry lock):
++ * @shrink is the chunk id to give back, or -1; @grow is the bytes asked for
++ * (automatic: an explicit CPTE_WANT_GROW is not overwritten), or 0 to clear an
++ * automatic grow.
++ */
++void cpte_file_want(int shrink, u64 grow);
++
++#endif /* _MM_CPTE_FILE_H */
+diff --git a/mm/cpte_internal.h b/mm/cpte_internal.h
+index a87669aa6..ace50a41d 100644
+--- a/mm/cpte_internal.h
++++ b/mm/cpte_internal.h
+@@ -30,6 +30,8 @@
+ #include <linux/workqueue.h>
+ #include <linux/xarray.h>
+ 
++#include "cpte_file.h"
++
+ struct folio;
+ struct lruvec;
+ struct mem_cgroup;
+@@ -94,6 +96,8 @@ struct shrinker;
+ #define CW0_D_CLEN_BITS		17
+ #define CW0_D_RAW_SHIFT		61
+ #define CW0_D_RAW		BIT(CW0_D_RAW_SHIFT)
++#define CW0_D_SPARE_MASK	(~((BIT(CW0_D_RAW_SHIFT + 1)) - 1))	/* bits 62..63 */
++#define CW0_D_NR_FCHUNKS	(1UL << CW0_D_FCHUNK_BITS)
+ 
+ struct cpte_disk_loc {
+ 	u32 fchunk;
+@@ -103,6 +107,12 @@ struct cpte_disk_loc {
+ 	bool raw;
+ };
+ 
++/* A DISK word with bits 62..63 set was not written by the encoder: reject it. */
++static inline bool cpte_disk_word_ok(unsigned long w)
++{
++	return !(w & CW0_D_SPARE_MASK);
++}
++
+ static inline struct cpte_disk_loc cpte_disk_decode(unsigned long w)
+ {
+ 	struct cpte_disk_loc l = {
+@@ -365,6 +375,9 @@ void ctab_free(u32 cid);
+ void ctab_ram_add(struct ctab_chunk_hdr *hdr);
+ void ctab_ram_del(struct ctab_chunk_hdr *hdr);
+ void ctab_disk_add(struct ctab_chunk_hdr *hdr, unsigned int bytes);
++void ctab_disk_del(struct ctab_chunk_hdr *hdr, unsigned int bytes);
++/* The DISK objects' ctab entries in bytes (cpte_ctab.c); no budget caps them. */
++unsigned long cpte_meta_used_bytes(void);
+ unsigned long ctab_lru_walk(int class, int nid, struct mem_cgroup *memcg,
+ 			    list_lru_walk_cb cb, void *arg,
+ 			    unsigned long nr_to_walk);
+@@ -383,6 +396,10 @@ int ctab_lru_init(struct shrinker *shrinker);
+  * that located the object.
+  */
+ #define CPTE_OBJ_HDR_BYTES	8
++#define CPTE_OBJ_HDR_CLEN_SHIFT	32
++#define CPTE_OBJ_HDR_RAW_SHIFT	49
++#define CPTE_OBJ_HDR_CRC_SHIFT	50
++#define CPTE_OBJ_HDR_CRC_BITS	14
+ 
+ /*
+  * The pages of its segment that the DISK object at @loc spans: its header and clen bytes,
+@@ -442,6 +459,42 @@ bool cpte_attempted_refuses(bool marked, bool may_direct);
+  */
+ #define CPTE_HDR_DLEN_MASK	0x0fffU
+ 
++void cpte_obj_hdr_write(void *dst, u32 cid, u32 clen, bool raw, const void *obj);
++int cpte_obj_hdr_check(const void *src, u32 cid, u32 clen, bool raw, const void *obj);
++
++/*
++ * The segment read and the object walk, shared by the GC (cpte_gc.c) and promotion.
++ * The walk counts and quarantines nothing; each caller does that for its own counters.
++ */
++enum cpte_walk_end { CPTE_WALK_END, CPTE_WALK_STOP, CPTE_WALK_BAD };
++int cpte_seg_read(u32 fchunk, u32 seg, struct page **pages, u8 *dst);
++enum cpte_walk_end cpte_seg_walk(const u8 *buf, u32 *off,
++				 bool (*fn)(u32 cid, u32 off, u32 clen, bool raw,
++					    const u8 *payload, void *arg),
++				 void *arg);
++
++/*
++ * Disk segment table: one u32 per 64 KiB segment
++ * of a file chunk, 4096 per chunk.  Bits: live 0..15 (16 B units of live
++ * objects, rounded up) | flags 16..23 | gen 24..31 (bumped each time the
++ * segment is reused).  The table uses atomics, not a lock; the
++ * fchunk lock only serializes seg allocation.
++ */
++enum cpte_seg_state {
++	CPTE_SEG_FREE,
++	CPTE_SEG_OPEN,		/* allocated; objects may be appended */
++	CPTE_SEG_IN_FLIGHT,	/* sealed; its write is in flight */
++	CPTE_SEG_FULL,		/* written; live objects only */
++	CPTE_SEG_BAD,		/* a write or read error: never reused */
++};
++
++#define CPTE_SEG_LIVE_SHIFT	0
++#define CPTE_SEG_LIVE_BITS	16
++#define CPTE_SEG_FLAGS_SHIFT	16
++#define CPTE_SEG_GEN_SHIFT	24
++#define CPTE_SEG_NR		4096	/* per file chunk (CW0_D_SEG_BITS) */
++#define CPTE_SEG_UNIT		16	/* bytes per live unit */
++
+ struct cpte_file;
+ 
+ /*
+@@ -533,7 +586,29 @@ struct cpte_fchunk {
+ 	 * quiescence, as nr_free.
+ 	 */
+ 	atomic_t nr_bad_live;
++	/*
++	 * The segments below nr_segs whose word is BAD (the slots past nr_segs, BAD from
++	 * cpte_fchunk_new, are not counted).  BAD is terminal (seg_transition_legal), so the
++	 * count is raised once per IN_FLIGHT -> BAD move in cpte_seg_move and never lowered.
++	 * nr_bad - nr_bad_live is the BAD segments with no live object: they hold nothing, so they
++	 * count as empty for the shrink and for the end of a drain (cpte_fchunk_bad_dead), though
++	 * they are never FREE again.  An atomic like nr_free and nr_bad_live, under no lock;
++	 * L1-L7 are untouched (no ctab lock, no entry word).  The move raises nr_bad_live before
++	 * nr_bad, and cpte_fchunk_bad_dead reads them the other way round.
++	 */
++	atomic_t nr_bad;
+ };
++
++struct cpte_fchunk *cpte_fchunk_new(u32 id, u32 nr_segs);
++
++/*
++ * The generation of a FULL segment (-1 if not FULL or the chunk is gone), and its allocation
++ * sequence in *seq: read together.  The GC compares both.
++ */
++int cpte_seg_full_id(u32 fchunk, u32 seg, u32 *seq);
++void cpte_fchunk_free(struct cpte_fchunk *fc);
++unsigned long cpte_disk_fenced_free(void);
++unsigned long cpte_disk_fenced_segs(void);
+ long cpte_disk_room_segs(void);
+ 
+ /* The disk tier over the attached chunks, for the GC trigger and cpte/spill. */
+@@ -562,7 +637,44 @@ struct cpte_disk_totals {
+ 	unsigned long long u_live_bytes;
+ };
+ void cpte_spill_totals(struct cpte_disk_totals *t);
++void cpte_spill_queue_work(struct work_struct *w);
++void cpte_gc_note_free(void);
++int cpte_file_discard(struct cpte_file *f, u32 seg, sector_t *sect, u32 *nsect, u32 *nreq);
++void cpte_gc_note_discard(void);
++int cpte_fchunk_register(struct cpte_fchunk *fc);
++struct cpte_fchunk *cpte_fchunk_unregister(u32 id);
++struct cpte_fchunk *cpte_fchunk_lookup(u32 id);
++int cpte_seg_alloc(struct cpte_fchunk *fc);
++/*
++ * FREE segments kept for the GC.  A store may take a segment only while
++ * more than this many stay FREE; the GC's own destination may take them.  Without a reserve, a full
++ * tier (no FREE segment) leaves the pass no destination, and it never starts.
++ */
++#define CPTE_GC_RESERVE_SEGS	2
++/*
++ * Who takes a segment.  A store keeps
++ * CPTE_GC_RESERVE_SEGS free.  A rescue (the re-append of a kept buffer, its
++ * resubmit) may go below that, to CPTE_RESCUE_FLOOR_SEGS: one free segment is
++ * always left for the GC's destination.  The GC takes the reserve.
++ */
++enum cpte_seg_alloc_kind {
++	CPTE_SEG_ALLOC_STORE,
++	CPTE_SEG_ALLOC_RESCUE,
++	CPTE_SEG_ALLOC_GC,
++};
++
++#define CPTE_RESCUE_FLOOR_SEGS	1
++int cpte_seg_alloc_for(struct cpte_fchunk *fc, enum cpte_seg_alloc_kind kind);
++bool cpte_seg_move(struct cpte_fchunk *fc, u32 seg, enum cpte_seg_state from,
++		   enum cpte_seg_state to);
+ struct ctab_entry;
++void cpte_seg_live_add(struct cpte_fchunk *fc, u32 seg, unsigned int bytes);
++/*
++ * @self: the entry being freed, which still names the segment (NULL: none).  Returns true if
++ * this call made the segment FREE.
++ */
++bool cpte_seg_live_sub(struct cpte_fchunk *fc, u32 seg, unsigned int bytes,
++		       const struct ctab_entry *self);
+ 
+ /*
+  * Staging buffers.  Per NUMA node,
+@@ -712,6 +824,13 @@ struct cpte_promote_req {
+ };
+ 
+ void cpte_promote_note(unsigned long w0, int nid, u64 memcg_id);
++/*
++ * The GC's identity helpers, shared with the promotion (cpte_spill.c).  cpte_seg_id_same():
++ * the generation and sequence of a segment at a check.  cpte_disk_loc_same(): a DISK word's
++ * location equals the object the walk found.
++ */
++bool cpte_seg_id_same(int gen, u32 seq, int gen0, u32 seq0, bool claim);
++void cpte_free_audit_stats_show(struct seq_file *m);
+ long cpte_spill_direct_append(int nid, u32 cid, bool raw, const void *src, u32 clen);
+ enum cpte_direct_stat {
+ 	CPTE_DIRECT_COMPRESSED,		/* a compressed object went to disk */
+@@ -744,6 +863,7 @@ enum cpte_room {
+ enum cpte_room cpte_spill_room_cause(int nid);
+ void cpte_spill_note_noroom(int nid, enum cpte_room cause);
+ bool cpte_spill_has_stage(int nid);
++extern atomic_long_t cpte_disk_free_segs;
+ extern atomic_long_t cpte_disk_attached_segs;
+ 
+ #if IS_ENABLED(CONFIG_CPTE_FILE)
+@@ -755,6 +875,15 @@ static inline void cpte_q_hint(int nid, bool store)
+ }
+ #endif
+ 
++#if IS_ENABLED(CONFIG_CPTE_FILE)
++void cpte_size_floor_kick(void);
++#else
++
++static inline void cpte_size_floor_kick(void)
++{
++}
++#endif
++
+ /* The store counters (cpte_count()); moved here from cpte.c for cpte_shmem.c. */
+ enum cpte_stat {
+ 	CPTE_ST_STORE_ATTEMPT,
+diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
+new file mode 100644
+index 000000000..038993dbc
+--- /dev/null
++++ b/mm/cpte_spill.c
+@@ -0,0 +1,1066 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The disk tier's data structures.  The in-band
++ * object header lives here; the segment table and the staging buffers follow.
++ */
++#include <linux/stacktrace.h>
++#include <linux/bitops.h>
++#include <linux/suspend.h>
++#include <linux/timer.h>
++#include <linux/cgroup.h>
++#include <linux/cpte.h>
++#include <linux/crc32.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/errno.h>
++#include <linux/fs.h>
++#include <linux/gfp.h>
++#include <linux/ioprio.h>
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/list_lru.h>
++#include <linux/memcontrol.h>
++#include <linux/nodemask.h>
++#include <linux/percpu.h>
++#include <linux/preempt.h>
++#include <linux/seq_file.h>
++#include <linux/sched.h>
++#include <linux/slab.h>
++#include <linux/swap.h>
++#include <linux/uaccess.h>
++#include <linux/unaligned.h>
++
++#include "cpte_internal.h"
++#include "internal.h"
++
++/*
++ * The crc over the cid (little-endian, so the value does not depend on the
++ * host's byte order) and then the object bytes.  The cid is in the crc so
++ * that an object read through a wrong cid fails the check.
++ */
++static u16 cpte_obj_crc(u32 cid, const void *obj, u32 clen)
++{
++	__le32 le = cpu_to_le32(cid);
++	u32 c = crc32c(~0U, &le, sizeof(le));
++
++	c = crc32c(c, obj, clen);
++	return c & ((1U << CPTE_OBJ_HDR_CRC_BITS) - 1);
++}
++
++void cpte_obj_hdr_write(void *dst, u32 cid, u32 clen, bool raw, const void *obj)
++{
++	u64 hdr = (u64)cid |
++		  ((u64)clen << CPTE_OBJ_HDR_CLEN_SHIFT) |
++		  ((u64)raw << CPTE_OBJ_HDR_RAW_SHIFT) |
++		  ((u64)cpte_obj_crc(cid, obj, clen) << CPTE_OBJ_HDR_CRC_SHIFT);
++
++	put_unaligned_le64(hdr, dst);
++}
++
++/*
++ * Returns -EIO when the header's cid, clen or raw bit is not the one the DISK
++ * word names, or when the crc of the object bytes does not match the header.
++ */
++int cpte_obj_hdr_check(const void *src, u32 cid, u32 clen, bool raw, const void *obj)
++{
++	u64 hdr = get_unaligned_le64(src);
++	u32 hcid = hdr & 0xffffffffU;
++	u32 hclen = (hdr >> CPTE_OBJ_HDR_CLEN_SHIFT) & ((1U << 17) - 1);
++	bool hraw = (hdr >> CPTE_OBJ_HDR_RAW_SHIFT) & 1;
++	u16 hcrc = hdr >> CPTE_OBJ_HDR_CRC_SHIFT;
++
++	if (hcid != cid || hclen != clen || hraw != raw)
++		return -EIO;
++	if (hcrc != cpte_obj_crc(cid, obj, clen))
++		return -EIO;
++	return 0;
++}
++
++/*
++ * Reads a whole disk segment (CPTE_STAGE_BYTES) of chunk @fchunk into @dst, through @pages (the
++ * caller's CPTE_FILE_SEG_PAGES pages).  The file reference is held for the read only.  -ENODEV:
++ * the chunk is not attached.  Shared by the GC's victim read and promotion.
++ */
++int cpte_seg_read(u32 fchunk, u32 seg, struct page **pages, u8 *dst)
++{
++	struct cpte_file *f = cpte_file_get(fchunk);
++	int i, ret;
++
++	if (!f)
++		return -ENODEV;
++	ret = cpte_file_read(f, seg, 0, CPTE_STAGE_BYTES, pages, CPTE_FILE_SEG_PAGES);
++	if (!ret)
++		for (i = 0; i < CPTE_FILE_SEG_PAGES; i++)
++			memcpy(dst + i * PAGE_SIZE, page_address(pages[i]), PAGE_SIZE);
++	cpte_file_put(f);
++	return ret;
++}
++
++/*
++ * The header at @buf + @o is checked (cid, clen, raw against the DISK word, and the crc).
++ */
++static bool cpte_walk_hdr_bad(const u8 *buf, u32 o, u32 cid, u32 clen, bool raw)
++{
++	return cpte_obj_hdr_check(buf + o, cid, clen, raw, buf + o + CPTE_OBJ_HDR_BYTES);
++}
++
++/*
++ * The walk over one segment's objects: from *off, while a header fits, decode the
++ * header; a zero cid ends the objects; an object that passes the segment end or fails its header
++ * check is CPTE_WALK_BAD; else fn visits it, and fn returns false to stop the walk.  The walk
++ * counts and quarantines nothing: the caller does that.  *off is where the walk ended.
++ */
++enum cpte_walk_end cpte_seg_walk(const u8 *buf, u32 *off,
++				 bool (*fn)(u32 cid, u32 off, u32 clen, bool raw,
++					    const u8 *payload, void *arg),
++				 void *arg)
++{
++	u32 o = *off;
++
++	while (o + CPTE_OBJ_HDR_BYTES <= CPTE_STAGE_BYTES) {
++		u64 hdr = get_unaligned_le64(buf + o);
++		u32 cid = hdr & 0xffffffffU;
++		u32 clen = (hdr >> CPTE_OBJ_HDR_CLEN_SHIFT) & ((1U << 17) - 1);
++		bool raw = (hdr >> CPTE_OBJ_HDR_RAW_SHIFT) & 1;
++
++		if (!cid)
++			break;
++		if (o + CPTE_OBJ_HDR_BYTES + clen > CPTE_STAGE_BYTES ||
++		    cpte_walk_hdr_bad(buf, o, cid, clen, raw)) {
++			*off = o;
++			return CPTE_WALK_BAD;
++		}
++		if (!fn(cid, o, clen, raw, buf + o + CPTE_OBJ_HDR_BYTES, arg)) {
++			*off = o;
++			return CPTE_WALK_STOP;
++		}
++		o += CPTE_OBJ_HDR_BYTES + clen;
++	}
++	*off = o;
++	return CPTE_WALK_END;
++}
++
++/*
++ * Disk segment table.  Every change is a
++ * cmpxchg on the segment word, so no lock is held across them (the locking rules:
++ * "the disk segment table uses atomics").  The one rule that matters is L7's
++ * DISK half: a segment is freed only when its live count reaches 0, and never
++ * while it is OPEN or IN_FLIGHT, because a sealed segment is still being written
++ * and an open one still has objects appended to it.
++ *
++ * The legal transitions (anything else WARNs and changes nothing):
++ *   FREE      -> OPEN       seg_alloc: lowest free first, gen++, live 0
++ *   OPEN      -> FREE       abandon an open segment with no live object
++ *   OPEN      -> IN_FLIGHT  seal (stage_seal)
++ *   IN_FLIGHT -> FULL       write complete; a segment whose live is 0 goes FREE
++ *   IN_FLIGHT -> BAD        write error: never allocated again
++ *   FULL      -> FREE       seg_live_sub() takes live to 0 (the only way)
++ *
++ * A resubmit's hold is one live unit that a FULL segment keeps while
++ * its objects switch to it: a live add to a FULL segment is only the switch's (seg_live_add_at with
++ * @resub), and the hold keeps the live at 1 or more, so the segment is not FREE.  resub_held marks
++ * it, and the GC victim scan skips it.  The hold is given back after the last
++ * switch (spill_kept_step) or when the write fails (spill_resub_done).
++ *
++ * nr_free counts the FREE segments.  It changes exactly when a flag changes to
++ * or from FREE, so the count is exact when no change is in flight; the KUnit
++ * test checks it at quiescence.
++ */
++static inline u32 seg_word(enum cpte_seg_state flags, u32 gen, u32 live)
++{
++	return (live << CPTE_SEG_LIVE_SHIFT) | ((u32)flags << CPTE_SEG_FLAGS_SHIFT) |
++	       (gen << CPTE_SEG_GEN_SHIFT);
++}
++
++static inline enum cpte_seg_state seg_flags(u32 w)
++{
++	return (w >> CPTE_SEG_FLAGS_SHIFT) & 0xff;
++}
++
++static inline u32 seg_live(u32 w)
++{
++	return (w >> CPTE_SEG_LIVE_SHIFT) & ((1U << CPTE_SEG_LIVE_BITS) - 1);
++}
++
++static inline u32 seg_gen(u32 w)
++{
++	return w >> CPTE_SEG_GEN_SHIFT;
++}
++
++static bool seg_transition_legal(enum cpte_seg_state from, enum cpte_seg_state to)
++{
++	switch (from) {
++	case CPTE_SEG_OPEN:
++		return to == CPTE_SEG_FREE || to == CPTE_SEG_IN_FLIGHT;
++	case CPTE_SEG_IN_FLIGHT:
++		return to == CPTE_SEG_FULL || to == CPTE_SEG_BAD;
++	default:
++		return false;
++	}
++}
++
++/*
++ * The segments past nr_segs (the header page does not count, and a file need
++ * not be a whole number of segments) are BAD from the start, so they are never
++ * allocated.  Zero is FREE, gen 0, live 0 for the rest.
++ */
++/*
++ * The FREE segments of all attached chunks, kept beside nr_free: cpte_avail_pages()
++ * asks on every reclaim question, so it reads this count and does not walk the
++ * chunk table.  Changed at the same sites as nr_free (the disk term of
++ * nr_anon_backing_pages).
++ */
++atomic_long_t cpte_disk_free_segs = ATOMIC_LONG_INIT(0);
++/* The attached chunks' segments: the O(1) GC watermark's denominator. */
++atomic_long_t cpte_disk_attached_segs = ATOMIC_LONG_INIT(0);
++
++struct cpte_fchunk *cpte_fchunk_new(u32 id, u32 nr_segs)
++{
++	struct cpte_fchunk *fc;
++	u32 seg;
++
++	if (nr_segs > CPTE_SEG_NR)
++		return NULL;
++	fc = kzalloc_obj(*fc);
++	if (!fc)
++		return NULL;
++	INIT_LIST_HEAD(&fc->fenced_node);
++	/*
++	 * The per-segment arrays are kvcalloc, not kcalloc.  kvcalloc falls back to vmalloc, and
++	 * the attach still succeeds.
++	 * The bitmaps are 512 bytes each (below PAGE_SIZE), so bitmap_zalloc stays.
++	 */
++	fc->segtab = kvcalloc(CPTE_SEG_NR, sizeof(*fc->segtab), GFP_KERNEL);
++	fc->disc_pending = bitmap_zalloc(CPTE_SEG_NR, GFP_KERNEL);
++	fc->disc_busy = bitmap_zalloc(CPTE_SEG_NR, GFP_KERNEL);
++	fc->gc_bad = bitmap_zalloc(CPTE_SEG_NR, GFP_KERNEL);
++	fc->resub_held = bitmap_zalloc(CPTE_SEG_NR, GFP_KERNEL);
++	fc->promote_stamp = kvcalloc(CPTE_SEG_NR, sizeof(*fc->promote_stamp), GFP_KERNEL);
++	fc->seg_seq = kvcalloc(CPTE_SEG_NR, sizeof(*fc->seg_seq), GFP_KERNEL);
++	if (!fc->segtab || !fc->disc_pending || !fc->disc_busy || !fc->gc_bad ||
++	    !fc->resub_held || !fc->promote_stamp || !fc->seg_seq)
++		goto err;
++	for (seg = nr_segs; seg < CPTE_SEG_NR; seg++)
++		fc->segtab[seg] = seg_word(CPTE_SEG_BAD, 0, 0);
++	fc->id = id;
++	fc->nr_segs = nr_segs;
++	atomic_set(&fc->nr_free, nr_segs);
++	atomic_set(&fc->err_streak, 0);
++	/* The BAD slots past nr_segs have live 0, so they are not counted. */
++	atomic_set(&fc->nr_bad_live, 0);
++	/* Nor in nr_bad: they are no segments of the chunk, and no move made them BAD. */
++	atomic_set(&fc->nr_bad, 0);
++	atomic_long_add(nr_segs, &cpte_disk_free_segs);
++	atomic_long_add(nr_segs, &cpte_disk_attached_segs);
++	spin_lock_init(&fc->lock);
++	return fc;
++
++	/*
++	 * Every allocation made above is freed here, in reverse order.  kfree and
++	 * bitmap_free of NULL are no-ops, so one ladder serves every failure point.
++	 */
++err:
++	kvfree(fc->seg_seq);
++	kvfree(fc->promote_stamp);
++	bitmap_free(fc->resub_held);
++	bitmap_free(fc->gc_bad);
++	bitmap_free(fc->disc_busy);
++	bitmap_free(fc->disc_pending);
++	kvfree(fc->segtab);
++	kfree(fc);
++	return NULL;
++}
++
++/*
++ * A fenced chunk takes no segment, so its FREE segments are no
++ * room.  cpte_disk_free_segs still counts them, as it counts every FREE segment; the readout
++ * takes the fenced chunks' nr_free out of it (cpte_disk_fenced_free).  Fenced chunks are few:
++ * they are kept on a list, under their own lock.
++ */
++/*
++ * Always taken with IRQs off.  Every other caller traced (the wait, may_oom, the OOM kill's
++ * class, zone_reclaimable_pages() and the verify walk via the disk state, the stores'
++ * segment reserve, debugfs) runs with IRQs on.  The irqsave
++ * is kept: the sections are a few list steps, and it keeps the lock safe under the lruvec lock.
++ */
++static DEFINE_SPINLOCK(cpte_fenced_lock);
++static LIST_HEAD(cpte_fenced);
++
++static void cpte_fenced_add(struct cpte_fchunk *fc)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&cpte_fenced_lock, flags);
++	list_add(&fc->fenced_node, &cpte_fenced);
++	spin_unlock_irqrestore(&cpte_fenced_lock, flags);
++}
++
++unsigned long cpte_disk_fenced_free(void)
++{
++	struct cpte_fchunk *fc;
++	unsigned long segs = 0, flags;
++
++	spin_lock_irqsave(&cpte_fenced_lock, flags);
++	list_for_each_entry(fc, &cpte_fenced, fenced_node)
++		segs += atomic_read(&fc->nr_free);
++	spin_unlock_irqrestore(&cpte_fenced_lock, flags);
++	return segs;
++}
++
++/*
++ * The segments of the fenced chunks.  The watermark's pre-check takes them out of
++ * the attached count, as cpte_disk_fenced_free() takes their FREE segments out of the free count.
++ */
++unsigned long cpte_disk_fenced_segs(void)
++{
++	struct cpte_fchunk *fc;
++	unsigned long segs = 0, flags;
++
++	spin_lock_irqsave(&cpte_fenced_lock, flags);
++	list_for_each_entry(fc, &cpte_fenced, fenced_node)
++		segs += fc->nr_segs;
++	spin_unlock_irqrestore(&cpte_fenced_lock, flags);
++	return segs;
++}
++
++/*
++ * Freeing a chunk that is still registered leaves the table pointing at freed
++ * memory, which the debugfs file and stage_open would read.  So a chunk is
++ * unregistered first: cpte_spill_detach() does that, and the KUnit tests do it
++ * in their teardown.
++ */
++void cpte_fchunk_free(struct cpte_fchunk *fc)
++{
++	unsigned long flags;
++
++	if (!fc)
++		return;
++	/* Its FREE segments leave the pool with it. */
++	spin_lock_irqsave(&cpte_fenced_lock, flags);
++	list_del_init(&fc->fenced_node);
++	spin_unlock_irqrestore(&cpte_fenced_lock, flags);
++	atomic_long_sub(atomic_read(&fc->nr_free), &cpte_disk_free_segs);
++	atomic_long_sub(fc->nr_segs, &cpte_disk_attached_segs);
++	/*
++	 * The segment arrays may be vmalloc'd, so kvfree.  Both callers (the attach's
++	 * register failure and cpte_file_detach) are process context with no spinlock held, which
++	 * is what a vfree needs.
++	 */
++	bitmap_free(fc->disc_pending);
++	bitmap_free(fc->disc_busy);
++	bitmap_free(fc->gc_bad);
++	bitmap_free(fc->resub_held);
++	kvfree(fc->segtab);
++	kvfree(fc->promote_stamp);
++	kvfree(fc->seg_seq);
++	kfree(fc);
++}
++
++/*
++ * The global table of file chunks, indexed by id.  Writers take
++ * the lock; readers use smp_load_acquire(), so a registered chunk is seen with
++ * its fields set.  Registration is rare (a file attach), so the lock is
++ * not a cost.
++ */
++/*
++ * The table is an xarray keyed by the file chunk id (16 bits), so it
++ * costs what is attached.  Writers take cpte_fchunks_lock (the store may allocate,
++ * so it is a mutex); readers use xa_load() under rcu_read_lock().  The id is the
++ * registry's id (cpte_file.c allocates it), so the two tables agree by construction.
++ */
++static DEFINE_XARRAY(cpte_fchunks);
++static DEFINE_MUTEX(cpte_fchunks_lock);
++
++int cpte_fchunk_register(struct cpte_fchunk *fc)
++{
++	int ret = 0;
++
++	if (WARN_ON_ONCE(fc->id >= CW0_D_NR_FCHUNKS))
++		return -EINVAL;
++	mutex_lock(&cpte_fchunks_lock);
++	if (xa_load(&cpte_fchunks, fc->id)) {
++		ret = -EEXIST;
++	} else {
++		ret = xa_err(xa_store(&cpte_fchunks, fc->id, fc, GFP_KERNEL));
++	}
++	mutex_unlock(&cpte_fchunks_lock);
++	return ret;
++}
++
++struct cpte_fchunk *cpte_fchunk_unregister(u32 id)
++{
++	struct cpte_fchunk *fc;
++
++	if (id >= CW0_D_NR_FCHUNKS)
++		return NULL;
++	mutex_lock(&cpte_fchunks_lock);
++	/* Unpublish; a lookup that still sees the old pointer gets the old chunk. */
++	fc = xa_erase(&cpte_fchunks, id);
++	mutex_unlock(&cpte_fchunks_lock);
++	return xa_is_zero(fc) || xa_is_err(fc) ? NULL : fc;
++}
++
++struct cpte_fchunk *cpte_fchunk_lookup(u32 id)
++{
++	struct cpte_fchunk *fc;
++
++	if (id >= CW0_D_NR_FCHUNKS)
++		return NULL;
++	rcu_read_lock();
++	fc = xa_load(&cpte_fchunks, id);
++	rcu_read_unlock();
++	return fc;
++}
++
++static long gc_reserve_floor(void)
++{
++	return CPTE_GC_RESERVE_SEGS;
++}
++
++static long rescue_floor(void) { return CPTE_RESCUE_FLOOR_SEGS; }
++
++/*
++ * A segment is taken from the free count (cpte_disk_free_segs, the count the watermark
++ * reads, less the fenced chunks) in one atomic step, before any chunk is searched, so two stores
++ * cannot both take the last segment above the reserve: each is refused when the count is at the
++ * floor.  A store that finds no FREE segment in any chunk gives the count back.  The GC takes the
++ * reserve itself: its destination is the segment that frees the victims.
++ *
++ * A rescue (the re-append of a kept buffer, its resubmit) may go below the
++ * store's floor, since it rewrites live data as the GC does, but it leaves one free segment: the
++ * GC's destination stays allocatable.  A rescue that would take the last one waits for the next
++ * tick.  Lock: the count is atomic; the segment itself is under fc->lock, as before.
++ *
++ * A store's refusal kicks the sizing tick (cpte_size_floor_kick), so the grow is asked within the
++ * refusal and not up to a second later.  The kick takes no lock of the allocation: it only queues
++ * work.  A rescue's refusal does not kick: it rewrites data already on disk
++ * and waits for the next tick, as above; the grow is a store's want, and a store meets its own
++ * floor (CPTE_GC_RESERVE_SEGS, above the rescue's) first and kicks there.
++ */
++static bool cpte_seg_reserve(enum cpte_seg_alloc_kind kind)
++{
++	long f, keep;
++
++	if (kind == CPTE_SEG_ALLOC_GC) {
++		atomic_long_dec(&cpte_disk_free_segs);
++		return true;
++	}
++	keep = kind == CPTE_SEG_ALLOC_RESCUE ? rescue_floor() : gc_reserve_floor();
++	f = atomic_long_read(&cpte_disk_free_segs);
++	do {
++		if (f - (long)cpte_disk_fenced_free() <= keep) {
++			/* A store's grow is due now, not at the next tick. */
++			if (kind == CPTE_SEG_ALLOC_STORE)
++				cpte_size_floor_kick();
++			return false;
++		}
++	} while (!atomic_long_try_cmpxchg(&cpte_disk_free_segs, &f, f - 1));
++	return true;
++}
++
++/*
++ * The allocation counter of every chunk, global: a segment's sequence names one allocation of
++ * one segment of one chunk instance.  A chunk id is reused after its detach,
++ * and a reader that still holds the old chunk's segment reads the new chunk's segment at the
++ * same id.  A per-chunk counter would give that new segment the old one's (generation,
++ * sequence) pair, so the identity check would pass on the old bytes.
++ */
++static atomic_t cpte_seg_seq_last = ATOMIC_INIT(0);
++
++/*
++ * The allocation sequence of @seg, taken under fc->lock and written before the segment's
++ * word goes OPEN.  A reader that sees the new word then sees the new sequence (the reader's order
++ * is in cpte_seg_full_id and stage_seq_stale).  The sequence only increases and is never
++ * reused until the 32-bit counter wraps.  0 is skipped on wrap: 0 means "no identity", as
++ * cpte_seg_full_id returns it for a segment that is not FULL.
++ */
++static void seg_seq_take(struct cpte_fchunk *fc, u32 seg)
++{
++	u32 seq = (u32)atomic_inc_return(&cpte_seg_seq_last);
++
++	if (!seq)
++		seq = (u32)atomic_inc_return(&cpte_seg_seq_last);
++	WRITE_ONCE(fc->seg_seq[seg], seq);
++}
++
++/*
++ * A draining chunk is refused unless @any is set (the store fallback, pass 2 of
++ * stage_alloc_seg).  A segment taken with @any clears the mark in the same lock hold, and
++ * *@unmarked tells the caller so: from then on the chunk is a store's again, and the drain's
++ * next run sees the mark gone (gc_drain_end_gone).  The mark is written only under fc->lock: here
++ * and in the drain's start and abort; no second lock is taken (L3, L6, L7 untouched).
++ */
++static int seg_alloc_in(struct cpte_fchunk *fc, enum cpte_seg_alloc_kind kind, bool any,
++			bool *unmarked)
++{
++	u32 seg;
++
++	if (!cpte_seg_reserve(kind))
++		return -ENOSPC;
++	spin_lock(&fc->lock);
++	if (fc->detaching || fc->fenced || (fc->draining && !any)) {
++		spin_unlock(&fc->lock);
++		atomic_long_inc(&cpte_disk_free_segs);
++		return -ENOSPC;
++	}
++	for (seg = 0; seg < CPTE_SEG_NR; seg++) {
++		u32 old = READ_ONCE(fc->segtab[seg]);
++		u32 new;
++
++		/* A segment being discarded is not allocatable until its punch is done. */
++		if (seg_flags(old) != CPTE_SEG_FREE || test_bit(seg, fc->disc_busy))
++			continue;
++		new = seg_word(CPTE_SEG_OPEN, (seg_gen(old) + 1) & 0xff, 0);
++		seg_seq_take(fc, seg);
++		if (try_cmpxchg(&fc->segtab[seg], &old, new)) {
++			/*
++			 * A quarantine is for one generation's data.  The new
++			 * generation has new data, so the old crc mark must not follow the
++			 * segment into its reuse.
++			 */
++			clear_bit(seg, fc->gc_bad);
++			clear_bit(seg, fc->resub_held);
++			atomic_dec(&fc->nr_free);
++			/*
++			 * The stamp of the old generation must not trigger the new
++			 * one: its last refault was when the segment went FREE, not in this
++			 * generation.
++			 */
++			WRITE_ONCE(fc->promote_stamp[seg], 0);
++			goto taken;
++		}
++	}
++	spin_unlock(&fc->lock);
++	atomic_long_inc(&cpte_disk_free_segs);
++	return -ENOSPC;
++taken:
++	if (any && fc->draining) {
++		WRITE_ONCE(fc->draining, 0);	/* any drain's mark */
++		WRITE_ONCE(fc->drain_done, 0);	/* with the mark */
++		*unmarked = true;
++	}
++	spin_unlock(&fc->lock);
++	return seg;
++}
++
++int cpte_seg_alloc_for(struct cpte_fchunk *fc, enum cpte_seg_alloc_kind kind)
++{
++	return seg_alloc_in(fc, kind, false, NULL);
++}
++
++int cpte_seg_alloc(struct cpte_fchunk *fc)
++{
++	return cpte_seg_alloc_for(fc, CPTE_SEG_ALLOC_STORE);
++}
++
++void cpte_free_audit_stats_show(struct seq_file *m)
++{
++	seq_puts(m, "free_audit_hits 0\nfree_audit_named 0\n");
++}
++
++/*
++ * Moves seg from @from to @to if the word is still @from.  IN_FLIGHT -> FULL
++ * with live 0 frees the segment at once: nothing in it is kept.
++ */
++/*
++ * The discard of FREE segments, batched by the worker on
++ * cpte_spill_wq.  A segment that went FREE is marked pending; the worker punches it only while it
++ * is still FREE and not busy, with the busy mark set under fc->lock (seg_alloc skips a busy one).
++ * A failed punch (no discard support: EOPNOTSUPP) leaves the segment as it is.
++ */
++static void cpte_discard_fn(struct work_struct *w);
++
++/* A discard whose chunk was replaced at its id after the worker's lookup: skipped. */
++static atomic_long_t cpte_spill_discard_stale = ATOMIC_LONG_INIT(0);
++static DECLARE_WORK(cpte_discard_work, cpte_discard_fn);
++
++/*
++ * The generation of a FULL segment, -1 when it is not FULL or its chunk is gone,
++ * and its allocation sequence in *seq.  The pair is read under fc->lock, where the allocation
++ * writes it: a reader outside the lock could pair the generation of one allocation with the
++ * sequence of another.  The lock is the existing order (a ctab LOCK, then fc->lock in the
++ * allocation; nothing takes a ctab lock under fc->lock; the table is atomics, the
++ * lock serializes allocation).
++ */
++int cpte_seg_full_id(u32 fchunk, u32 seg, u32 *seq)
++{
++	struct cpte_fchunk *fc;
++	int g = -1;
++	u32 w;
++
++	*seq = 0;
++	rcu_read_lock();
++	fc = xa_load(&cpte_fchunks, fchunk);
++	if (fc && !xa_is_zero(fc) && seg < CPTE_SEG_NR) {
++		spin_lock(&fc->lock);
++		w = READ_ONCE(fc->segtab[seg]);
++		if (seg_flags(w) == CPTE_SEG_FULL) {
++			g = seg_gen(w);
++			*seq = READ_ONCE(fc->seg_seq[seg]);
++		}
++		spin_unlock(&fc->lock);
++	}
++	rcu_read_unlock();
++	return g;
++}
++
++/*
++ * The bit is set, then the work is queued: the worker's scan may pass the bit before or
++ * after the set (see the scan in cpte_discard_fn).  A set that the scan has passed is picked
++ * up by the re-queue here, since a running work item is queued again (PENDING is clear).
++ */
++static void cpte_discard_note(struct cpte_fchunk *fc, u32 seg)
++{
++	set_bit(seg, fc->disc_pending);
++	cpte_spill_queue_work(&cpte_discard_work);
++}
++
++static void cpte_discard_fn(struct work_struct *w)
++{
++	unsigned long id = 0;
++
++	for (;;) {
++		struct cpte_fchunk *fc;
++		struct cpte_file *f;
++		u32 seg, fid = 0;
++		sector_t dsect[CPTE_FILE_SEG_PAGES];
++		u32 dnsect[CPTE_FILE_SEG_PAGES], dnreq = 0;
++
++		rcu_read_lock();
++		fc = xa_find(&cpte_fchunks, &id, ULONG_MAX, XA_PRESENT);
++		if (fc && !xa_is_zero(fc))
++			fid = fc->id;
++		else
++			fc = NULL;
++		rcu_read_unlock();
++		if (!fc)
++			break;
++		id = fid + 1;
++		/* The reference keeps the chunk and its file through the punches (detach waits). */
++		f = cpte_file_get(fid);
++		if (!f)
++			continue;
++		/*
++		 * fc was looked up under RCU before the reference.  A detach
++		 * and an attach with the same id can replace it in between, so the reference now
++		 * keeps the file's chunk: look the chunk up again and use only that pointer.
++		 */
++		rcu_read_lock();
++		fc = xa_load(&cpte_fchunks, fid);
++		if (!fc || xa_is_zero(fc))
++			fc = NULL;
++		else if (fc->file != f) {
++			/*
++			 * The old file's detach unregistered its chunk and waits for
++			 * our reference, and an attach took the id.  That chunk is another file's:
++			 * skip it.  The test is in the RCU section, where the chunk is still valid.
++			 */
++			atomic_long_inc(&cpte_spill_discard_stale);
++			fc = NULL;
++		}
++		rcu_read_unlock();
++		if (!fc) {
++			cpte_file_put(f);
++			continue;
++		}
++		/*
++		 * The scan is a hint and reads without fc->lock.  A bit set after its word
++		 * was read is not lost: cpte_discard_note queues the work after the set_bit, and a
++		 * running item is queued again.  Each bit is decided under fc->lock below.
++		 */
++		for (seg = data_race(find_first_bit(fc->disc_pending, CPTE_SEG_NR));
++		     seg < CPTE_SEG_NR;
++		     /* The same hint read as the first one above. */
++		     seg = data_race(find_next_bit(fc->disc_pending, CPTE_SEG_NR, seg + 1))) {
++			int ret;
++
++			u32 w;
++
++			spin_lock(&fc->lock);
++			clear_bit(seg, fc->disc_pending);
++			w = READ_ONCE(fc->segtab[seg]);
++			if (seg_flags(w) != CPTE_SEG_FREE || test_bit(seg, fc->disc_busy)) {
++				spin_unlock(&fc->lock);
++				continue;
++			}
++			/* Off the free counts while punched: the counts stay exact. */
++			set_bit(seg, fc->disc_busy);
++			atomic_dec(&fc->nr_free);
++			atomic_long_dec(&cpte_disk_free_segs);
++			spin_unlock(&fc->lock);
++			ret = cpte_file_discard(f, seg, dsect, dnsect, &dnreq);
++			spin_lock(&fc->lock);
++			clear_bit(seg, fc->disc_busy);
++			atomic_inc(&fc->nr_free);
++			atomic_long_inc(&cpte_disk_free_segs);
++			spin_unlock(&fc->lock);
++			if (!ret)
++				cpte_gc_note_discard();
++		}
++		cpte_file_put(f);
++	}
++}
++
++/*
++ * The chunk's lifetime: as in cpte_seg_live_sub() (see the comment there), a move that
++ * makes the segment FREE can let a detach see the chunk all FREE (L7) and free it after a
++ * synchronize_rcu(), while this call still writes nr_free and the discard bit.  The callers
++ * that can reach FREE today hold RCU or a spinlock, but the call does not rely on them: it
++ * is one RCU read-side section, begun before the first segtab read.  Nothing in it sleeps.
++ */
++bool cpte_seg_move(struct cpte_fchunk *fc, u32 seg, enum cpte_seg_state from,
++		   enum cpte_seg_state to)
++{
++	u32 old;
++
++	guard(rcu)();
++	if (WARN_ON_ONCE(!seg_transition_legal(from, to)))
++		return false;
++	old = READ_ONCE(fc->segtab[seg]);
++	do {
++		enum cpte_seg_state next = to;
++		u32 live = seg_live(old);
++		u32 new, seq;
++
++		if (seg_flags(old) != from)
++			return false;
++		/* An open segment with live objects must not be abandoned. */
++		if (from == CPTE_SEG_OPEN && to == CPTE_SEG_FREE && live != 0) {
++			WARN_ON_ONCE(1);
++			return false;
++		}
++		if (to == CPTE_SEG_FULL && live == 0)
++			next = CPTE_SEG_FREE;
++		new = seg_word(next, seg_gen(old), live);
++		/*
++		 * The sequence of this allocation.  The word is not FREE (from is OPEN,
++		 * IN_FLIGHT or FULL), so no allocation can change it before the cmpxchg.
++		 */
++		seq = READ_ONCE(fc->seg_seq[seg]);
++		if (try_cmpxchg(&fc->segtab[seg], &old, new)) {
++			if (next == CPTE_SEG_FREE) {
++				atomic_inc(&fc->nr_free);
++				atomic_long_inc(&cpte_disk_free_segs);
++				cpte_discard_note(fc, seg);
++			}
++			if (next == CPTE_SEG_BAD) {
++				/* A failed write keeps its live objects in a BAD word. */
++				if (live > 0)
++					atomic_inc(&fc->nr_bad_live);
++				/*
++				 * nr_bad after nr_bad_live, paired with the smp_rmb() in
++				 * cpte_fchunk_bad_dead(), which reads nr_bad first: a reader that
++				 * sees this segment in nr_bad sees its live in nr_bad_live, so it
++				 * never takes a BAD segment with live for an empty one.
++				 */
++				smp_mb__after_atomic();
++				atomic_inc(&fc->nr_bad);
++			}
++			return true;
++		}
++	} while (true);
++}
++
++/* Live adds into a segment that is not OPEN or IN_FLIGHT (see cpte_seg_live_add). */
++static atomic_long_t cpte_live_add_late = ATOMIC_LONG_INIT(0);
++
++/*
++ * Adds an object's bytes (rounded up to 16 B units) to a segment's live count.  @resub: the add
++ * is a kept object's switch to a resubmitted segment, which is FULL by then: not
++ * a late add, and the segment's hold unit is already in its live.
++ */
++static void seg_live_add_at(struct cpte_fchunk *fc, u32 seg, unsigned int bytes,
++			    bool resub)
++{
++	u32 units = DIV_ROUND_UP(bytes, CPTE_SEG_UNIT);
++	u32 old = READ_ONCE(fc->segtab[seg]);
++
++	do {
++		u32 live = seg_live(old) + units;
++		u32 new;
++
++		/*
++		 * Live objects go into OPEN or IN_FLIGHT segments only.  A late add (the
++		 * segment is FULL or FREE) is counted, not warned: the counter is the evidence
++		 * a reader needs (live_add_late in the spill stats).
++		 */
++		if (!resub && seg_flags(old) != CPTE_SEG_OPEN &&
++		    seg_flags(old) != CPTE_SEG_IN_FLIGHT)
++			atomic_long_inc(&cpte_live_add_late);
++		WARN_ON_ONCE(live >= (1U << CPTE_SEG_LIVE_BITS));
++		new = seg_word(seg_flags(old), seg_gen(old), live);
++		if (try_cmpxchg(&fc->segtab[seg], &old, new)) {
++			/* A late add makes a BAD word at live 0 hold live again. */
++			if (seg_flags(old) == CPTE_SEG_BAD && seg_live(old) == 0 && units)
++				atomic_inc(&fc->nr_bad_live);
++			return;
++		}
++	} while (true);
++}
++
++void cpte_seg_live_add(struct cpte_fchunk *fc, u32 seg, unsigned int bytes)
++{
++	seg_live_add_at(fc, seg, bytes, false);
++}
++
++/*
++ * Removes an object's bytes.  The segment goes FREE only if it is FULL and the
++ * live count reaches 0: the L7 rule for DISK.  An underflow WARNs and changes
++ * nothing.  @self is the entry whose object this is, when it is being freed.
++ * Returns true if this call moved the segment to FREE: the caller
++ * counts its own frees, and a change of the chunk's nr_free by someone else does not count.
++ *
++ * The chunk's lifetime: the object's live units pin the chunk (L7: a segment
++ * is freed only when its live reaches 0, and cpte_spill_detach() refuses a chunk with a
++ * segment that is not FREE), but only up to the cmpxchg that makes the last segment FREE.
++ * From then on a detach can see the chunk all FREE, and cpte_file_detach() frees it after
++ * a synchronize_rcu(), while this call still writes nr_free and the discard bit and reads
++ * fc for the audits.  The callers hold no file reference, and some no RCU read lock (the
++ * promote worker, the GC commit); with PREEMPT_RCU a task preempted outside a reader does
++ * not hold up the grace period.  So the whole call is one RCU read-side section, begun
++ * before the cmpxchg: the detach's grace period starts after its busy check, which can only
++ * see FREE after the cmpxchg, and so waits for this section to end.  Nothing in it sleeps.
++ */
++bool cpte_seg_live_sub(struct cpte_fchunk *fc, u32 seg, unsigned int bytes,
++		       const struct ctab_entry *self)
++{
++	u32 units = DIV_ROUND_UP(bytes, CPTE_SEG_UNIT);
++	u32 old;
++
++	guard(rcu)();
++	old = READ_ONCE(fc->segtab[seg]);
++	do {
++		enum cpte_seg_state flags = seg_flags(old);
++		u32 live = seg_live(old);
++		enum cpte_seg_state next = flags;
++		u32 new, seq;
++
++		if (WARN_ON_ONCE(units > live))
++			return false;
++		live -= units;
++		if (live == 0 && flags == CPTE_SEG_FULL)
++			next = CPTE_SEG_FREE;
++		new = seg_word(next, seg_gen(old), live);
++		/* The sequence, stable while the word is not FREE (see seg_move). */
++		seq = READ_ONCE(fc->seg_seq[seg]);
++		if (try_cmpxchg(&fc->segtab[seg], &old, new)) {
++			bool freed = next == CPTE_SEG_FREE;
++
++			if (freed) {
++				atomic_inc(&fc->nr_free);
++				atomic_long_inc(&cpte_disk_free_segs);
++				cpte_discard_note(fc, seg);
++			}
++			/*
++			 * The last live object of a BAD word is gone (switched to a
++			 * rescue segment, or freed).
++			 */
++			if (flags == CPTE_SEG_BAD && units && live == 0)
++				atomic_dec(&fc->nr_bad_live);
++			/*
++			 * An object died, so the GC trigger is looked at.  A store
++			 * cannot run at the reserve, so nothing else kicks the pass.  Only queued here:
++			 * the entry's LOCK and the PTL may be held.
++			 */
++			cpte_gc_note_free();
++			return freed;
++		}
++	} while (true);
++}
++
++/* The fault's reads from DISK: where the object came from, and the re-reads. */
++static atomic_long_t cpte_spill_read_staging = ATOMIC_LONG_INIT(0);
++static atomic_long_t cpte_spill_read_disk = ATOMIC_LONG_INIT(0);
++/* DISK words whose clen no object can have (cpte_disk_read refuses them before any copy). */
++static atomic_long_t cpte_spill_read_badlen = ATOMIC_LONG_INIT(0);
++/* DISK reads refused because the caller passed fewer pages than the object spans. */
++static atomic_long_t cpte_spill_read_short_pg = ATOMIC_LONG_INIT(0);
++/*
++ * The fault's device read errors (a bio that failed, told apart from a bad word or
++ * header in cpte_disk_read), and the latched DISK errors a later read cleared.
++ */
++static atomic_long_t cpte_spill_read_ioerr = ATOMIC_LONG_INIT(0);
++
++bool cpte_seg_id_same(int gen, u32 seq, int gen0, u32 seq0, bool claim)
++{
++	if (gen != gen0)
++		return false;
++	return seq == seq0;
++}
++
++static const char * const cpte_seg_names[] = {
++	"FREE", "OPEN", "IN_FLIGHT", "FULL", "BAD",
++};
++
++/*
++ * A chunk's live bytes, as the chunk table shows them and the drain counts them (L_t).
++ * The caller holds rcu_read_lock over cpte_fchunks (fc is freed only after a grace period).
++ * Lock-free: a racing store or free makes it a sample, as the table always was.
++ */
++static u64 cpte_fchunk_live_bytes(struct cpte_fchunk *fc)
++{
++	u64 live = 0;
++	u32 seg;
++
++	for (seg = 0; seg < fc->nr_segs; seg++) {
++		u32 w = READ_ONCE(fc->segtab[seg]);
++		u32 units = seg_live(w);
++
++		/* As cpte_spill_totals: a resubmit's hold is one unit that is no object. */
++		if (test_bit(seg, fc->resub_held) && units)
++			units--;
++		if (seg_flags(w) != CPTE_SEG_FREE)
++			live += (u64)units * CPTE_SEG_UNIT;
++	}
++	return live;
++}
++
++/*
++ * The bytes of a DISK object, for the fault: the payload,
++ * which is the RAM object's [hdr][dlen] bytes, copied into @buf (the acomp buffer:
++ * PAGE_SIZE + CPTE_OBJ_HDR_BYTES + 2, since the in-band header is copied in with
++ * the payload and stripped after its check).  A staging buffer serves an object
++ * whose segment is still in flight (its reader reference, cpte_stage_lookup_read).
++ * Otherwise the segment is read from the device into @pg (@nr_pg pages, from the
++ * caller: allocated before the acomp context is taken, since a reclaim it could
++ * start would store through that same context), then the in-band header is checked
++ * against the cid.  Sleeps on the device read, so the caller may hold a mutex but
++ * no spinlock.  Returns the payload length, -ENOMEM (no bio), or -EIO.
++ */
++int cpte_disk_read(u32 cid, unsigned long w0, u8 *buf, struct page **pg,
++		   unsigned int nr_pg)
++{
++	struct cpte_disk_loc loc;
++
++	/* A word with the spare bits set is not ours; refuse it before any IO. */
++	if (!cpte_disk_word_ok(w0))
++		return -EIO;
++	loc = cpte_disk_decode(w0);
++	unsigned int total = CPTE_OBJ_HDR_BYTES + loc.clen;
++	unsigned int off = loc.offset & (PAGE_SIZE - 1);
++	unsigned int done, i, nr;
++	struct cpte_file *f;
++	unsigned long first;
++	int ret;
++
++	/*
++	 * No object is longer than PAGE_SIZE + 2 (a compressed page), and a raw one is a
++	 * page.  A longer clen is a corrupt word: the copy below would run past @buf
++	 * before the header check could refuse it.  Reported, never read past.
++	 */
++	if (loc.clen > PAGE_SIZE + 2 || (loc.raw && loc.clen != PAGE_SIZE)) {
++		atomic_long_inc(&cpte_spill_read_badlen);
++		pr_err_ratelimited("cpte: DISK word of cid %u has clen %u raw %d, refused\n",
++				   cid, loc.clen, loc.raw);
++		return -EIO;
++	}
++
++	ret = cpte_stage_lookup_read(cid, w0, buf);
++	if (ret != -EAGAIN) {
++		if (ret)
++			return -EIO;
++		atomic_long_inc(&cpte_spill_read_staging);
++		return loc.clen;
++	}
++
++	/*
++	 * The object lies within its segment and spans at most three pages: a raw
++	 * object is 8 + PAGE bytes, and a page-aligned start is not guaranteed.  The
++	 * clen check above keeps every accepted object within three, so here
++	 * cpte_disk_pages() is the exact span (its clamp never acts).
++	 */
++	if (loc.offset + total > CPTE_STAGE_BYTES || total > 3 * PAGE_SIZE)
++		return -EIO;
++	first = loc.offset >> PAGE_SHIFT;
++	nr = cpte_disk_pages(loc);
++	/*
++	 * The caller sized @pg by the same span.  Fewer pages is the
++	 * caller's bug: reported and refused before any IO, never read short.
++	 */
++	if (nr > nr_pg) {
++		atomic_long_inc(&cpte_spill_read_short_pg);
++		pr_err_ratelimited("cpte: DISK object of cid %u at offset %u clen %u spans %u pages, %u given\n",
++				   cid, loc.offset, loc.clen, nr, nr_pg);
++		return -EIO;
++	}
++	f = cpte_file_get(loc.fchunk);
++	if (!f)
++		return -EIO;
++	ret = cpte_file_read(f, loc.segment, first << PAGE_SHIFT, nr << PAGE_SHIFT,
++			     pg, nr);
++	if (ret) {
++		/*
++		 * -EIO from cpte_file_read() is the device's (the bio, or the
++		 * decrypt of what it read; -EINVAL is a location out of the chunk), counted
++		 * here.  No bio is no memory: -ENOMEM, which latches nothing.
++		 */
++		if (ret == -EIO)
++			atomic_long_inc(&cpte_spill_read_ioerr);
++		if (ret != -ENOMEM)
++			ret = -EIO;
++		goto out;
++	}
++	/* The object's bytes: from the first page at its in-page offset, then across. */
++	for (i = 0, done = 0; i < nr; i++) {
++		unsigned int from = i ? 0 : off;
++		unsigned int n = min_t(unsigned int, PAGE_SIZE - from, total - done);
++
++		memcpy(buf + done, page_address(pg[i]) + from, n);
++		done += n;
++	}
++	ret = cpte_obj_hdr_check(buf, cid, loc.clen, loc.raw, buf + CPTE_OBJ_HDR_BYTES);
++	if (ret) {
++		ret = -EIO;
++		goto out;
++	}
++	memmove(buf, buf + CPTE_OBJ_HDR_BYTES, loc.clen);
++	atomic_long_inc(&cpte_spill_read_disk);
++	ret = loc.clen;
++out:
++	cpte_file_put(f);
++	return ret;
++}
++
++/*
++ * Frees a DISK object: the segment's live drops by the
++ * object's bytes, and no IO is done.  The chunk is found from the word's fchunk
++ * without a reference: the entry's segment holds live until this
++ * call, so detach cannot have freed the chunk before it.  A segment that reaches
++ * live 0 while FULL becomes FREE (cpte_seg_live_sub), and from that cmpxchg on
++ * a detach may free the chunk: it stays valid through the rest of live_sub
++ * because live_sub runs in one RCU read-side section, which the detach's
++ * synchronize_rcu() waits for.  The chunk is not touched after live_sub.
++ */
++void cpte_disk_free(struct ctab_chunk_hdr *hdr, u32 cid, struct ctab_entry *e,
++		    unsigned long w0)
++{
++	struct cpte_disk_loc loc = cpte_disk_decode(w0);
++	struct cpte_fchunk *fc = cpte_fchunk_lookup(loc.fchunk);
++
++	/*
++	 * The DISK count is released even when the chunk is gone.  Returning first left
++	 * the entry counted, a permanent leak.
++	 */
++	if (WARN_ON_ONCE(!fc)) {
++		ctab_disk_del(hdr, CPTE_OBJ_HDR_BYTES + loc.clen);
++		return;
++	}
++	cpte_seg_live_sub(fc, loc.segment, CPTE_OBJ_HDR_BYTES + loc.clen, e);
++	ctab_disk_del(hdr, CPTE_OBJ_HDR_BYTES + loc.clen);
++}
++
++/*
++ * Undoes a direct append whose store aborted before its publish (the shmem
++ * store after cpte_stage_ram): the object's bytes leave the segment's live count as in
++ * cpte_disk_free(), but no DISK entry was listed, so there is no ctab_disk_del().  The
++ * chunk is found as there: the segment holds live until this call.
++ */
++void cpte_disk_unappend(u32 cid, struct ctab_entry *e, unsigned long w0)
++{
++	struct cpte_disk_loc loc = cpte_disk_decode(w0);
++	struct cpte_fchunk *fc = cpte_fchunk_lookup(loc.fchunk);
++
++	if (WARN_ON_ONCE(!fc))
++		return;
++	cpte_seg_live_sub(fc, loc.segment, CPTE_OBJ_HDR_BYTES + loc.clen, e);
++}
+-- 
+2.98.0
+

@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-2.0
+# cpte-provisioner.service: the spill-file provisioner.  It creates and attaches
+# file chunks as /sys/kernel/mm/cpte/spill/want says, and checks the free-space floor.
+#
+# Ordering: it must never run before the resume decision.  Truncating file chunks that a hibernation
+# image references would corrupt the resumed system, so it starts after the resume service.
+# After=swap.target: the provisioner starts once the swap units are up.  The guard does
+# not depend on this: a resume area that is not swapped on keeps its hibernation signature after boot, and
+# the guard refuses (cpte-provisioner.c, hibernate_guard).  swapon does rewrite a hibernation signature
+# ("software suspend data detected"), so an fstab resume area that is swapped on is re-signed before the
+# provisioner starts; that destroys the image, which is then gone and safe to reuse.
+# Memory: its own pages are cpte candidates, and it is needed exactly when memory is short, so it is
+# locked (mlockall in the provisioner) and has a memory floor.
+[Unit]
+Description=cpte spill-file provisioner
+After=systemd-hibernate-resume.service
+After=swap.target
+# Never runs with cpte refused.  Requires= makes a failed cpte-enable (exit 1, cpte off) fail
+# this unit too; After= orders it behind the enable.
+Requires=cpte-enable.service
+After=cpte-enable.service
+# A missing or unmounted spill directory made the provisioner exit 1 every RestartSec for
+# ever, and each restart re-ran cpte-enable.  A failing provisioner stops after StartLimitBurst starts in
+# StartLimitIntervalSec.  There is no default directory.  CPTE_DIR comes from
+# /etc/cpte-provisioner.conf (cpte-provisioner.conf.example): without that file the unit fails to start, and
+# an unset, empty or relative CPTE_DIR, or a directory that is missing, not root's or writable by group or
+# others, makes the provisioner refuse.  systemd expands ${CPTE_DIR} in ExecStart= only, so this unit cannot
+# name the directory in RequiresMountsFor=: add a drop-in that does (required; see the .conf example).
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+EnvironmentFile=/etc/cpte-provisioner.conf
+ExecStart=/usr/local/bin/cpte-provisioner --dir ${CPTE_DIR}
+# The provisioner's death ends every grow wait and opens the kills, so the OOM killer
+# picks something else first.
+OOMScoreAdjust=-1000
+# systemd-oomd ignores OOMScoreAdjust.  It watches the pressure of system.slice, where this
+# unit runs, and kills a unit it picks; an oomd kill of the provisioner ends the grow hold the kernel is
+# waiting on.  omit keeps oomd off this unit.
+ManagedOOMPreference=omit
+Restart=on-failure
+RestartSec=5
+MemoryMin=16M
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

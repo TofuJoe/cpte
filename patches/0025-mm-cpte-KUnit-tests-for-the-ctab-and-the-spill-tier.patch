@@ -1,0 +1,3483 @@
+From 55c281767026037170219d9392137f21de748a8e Mon Sep 17 00:00:00 2001
+From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:41 +0000
+Subject: [PATCH 25/29] mm/cpte: KUnit tests for the ctab and the spill tier
+
+Add two KUnit suites under CONFIG_CPTE_KUNIT_TEST.  Both run at boot.
+
+cpte_ctab (mm/cpte_ctab_kunit.c, 16 cases) tests the cid
+to entry table:
+- the gauge of attempted-mark folios;
+- allocation and free, the COUNT overflow and its races (including a
+  lost overflow slot), concurrent allocation, the cid range, and the
+  reference rules for the single freer and the mover, documented in
+  Documentation/admin-guide/mm/cpte.rst ("Locking and lifetime
+  rules");
+- the entry lock's spin, for both lock helpers: against a LOCK that
+  another thread holds, each helper spins and then sets LOCK on the
+  word it read last, and ctab_lock_for_commit() gives up with the word
+  unchanged when a PIN appears during the spin or in the store that
+  releases LOCK; and the preemption count that ctab_lock_for_commit()
+  and a mover's claim (ctab_claim_move()) leave on their true and false
+  returns.
+The gauge case and the entry lock cases need no boot state (the spin
+cases skip with fewer than two online CPUs, the preemption count cases
+without CONFIG_PREEMPT_COUNT); the others need a table, so each one
+skips unless the kernel was booted with cpte=on.
+
+cpte_spill (mm/cpte_spill_kunit.c, 41 cases) tests the disk tier:
+- the DISK word: every field at its limit, the chunk range, and each
+  field decoded alone;
+- the object header: encode and decode, and a read that fails with
+  -EIO when one bit of a checked header field or of the payload is
+  flipped;
+- the segment table: the segment life cycle, zero and bad segments,
+  reuse after quarantine, the count of failed segments with no live
+  object and the emptiness and consolidator tests built on it,
+  concurrent state changes, and segment ids across chunk instances;
+- the staging buffers: fill and read back, reads of an open buffer,
+  reads after a free, concurrent readers, two chunks, the generation
+  checks that keep a read from returning a reused segment or a wrong
+  cid, the buffer lookup, the move of an object that is no longer
+  live, the room count that leaves out the GC buffer, the wake-up of
+  throttled reclaimers on a free, the restart of the over-high drain
+  on a write completion, and a move abandoned at its commit;
+- where the spill scan stops at a lost buffer, and the segment walk;
+- the sizing and grow arithmetic: grow latency, headroom, the rate
+  inputs, the grow deadline, the kill classes, the room cap (its
+  no-chunk, floor and ok causes), the disk states and their readers,
+  and the freshness of the room report ("Sizing", "Waiting for a
+  grow");
+- the read path's arithmetic: the runs that cpte_file_run_end() cuts a
+  segment's pages into (all back to back, an extent that ends after
+  each page, none back to back, the bio size cap, a one-page read),
+  and the pages a DISK object spans (cpte_disk_pages(): a raw object,
+  a 1 KiB object, an object that ends on a page's last byte and one
+  byte later, a compressed page, and a length no object has, clamped
+  to three; the case skips unless pages are 4 KiB).
+The pure-function cases need no boot state; the staging cases and the
+concurrent segment case skip unless the kernel was booted with
+cpte=on.
+
+Assisted-by: Claude Opus (claude CLI)
+---
+ mm/Makefile           |    2 +
+ mm/cpte_ctab_kunit.c  | 1328 ++++++++++++++++++++++++++
+ mm/cpte_spill_kunit.c | 2057 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 3387 insertions(+)
+ create mode 100644 mm/cpte_ctab_kunit.c
+ create mode 100644 mm/cpte_spill_kunit.c
+
+diff --git a/mm/Makefile b/mm/Makefile
+index 904efb996..cdebf9ef4 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -127,6 +127,8 @@ obj-$(CONFIG_CPTE)	+= cpte_shmem.o
+ obj-$(CONFIG_CPTE)	+= cpte_gc.o
+ obj-$(CONFIG_CPTE_FILE)	+= cpte_file.o
+ obj-$(CONFIG_CPTE_FILE)	+= cpte_size.o
++obj-$(CONFIG_CPTE_KUNIT_TEST) += cpte_ctab_kunit.o
++obj-$(CONFIG_CPTE_KUNIT_TEST) += cpte_spill_kunit.o
+ obj-$(CONFIG_GENERIC_EARLY_IOREMAP) += early_ioremap.o
+ obj-$(CONFIG_CMA)	+= cma.o
+ obj-$(CONFIG_NUMA) += numa.o
+diff --git a/mm/cpte_ctab_kunit.c b/mm/cpte_ctab_kunit.c
+new file mode 100644
+index 000000000..9cf9597ef
+--- /dev/null
++++ b/mm/cpte_ctab_kunit.c
+@@ -0,0 +1,1328 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * KUnit tests for the cpte ctab: allocation/free, count overflow, and the
++ * word1 single-freer / mover refcount rules (L1-L7, Documentation/admin-guide/mm/cpte.rst).
++ * Run at boot with "cpte=on" on the kernel command line; otherwise each test is skipped.
++ */
++#include <kunit/static_stub.h>
++#include <kunit/test.h>
++
++#include <linux/completion.h>
++#include <linux/cpte.h>
++#include <linux/cpumask.h>
++#include <linux/delay.h>
++#include <linux/kernel.h>
++#include <linux/kthread.h>
++#include <linux/memcontrol.h>
++#include <linux/mmzone.h>
++#include <linux/random.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
++
++#include "cpte_internal.h"
++#include "internal.h"
++
++#define CPTE_TEST_NR_SINGLES	100000
++#define CPTE_FREER_ROUNDS	10000
++#define CPTE_FREER_NR_PINNERS	8
++
++static struct lruvec *cpte_root_lruvec(void)
++{
++	return mem_cgroup_lruvec(NULL, NODE_DATA(0));
++}
++
++static void cpte_ctab_alloc_free(struct kunit *test)
++{
++	struct lruvec *lruvec;
++	u32 *cids, cid0;
++	unsigned long chunks_before, entries_before;
++	unsigned int i, k;
++	int ret;
++
++	if (!cpte_ctab_enabled()) {
++		kunit_skip(test, "cpte disabled (boot with cpte=on)");
++		return;
++	}
++
++	lruvec = cpte_root_lruvec();
++	chunks_before = cpte_ctab_chunks_allocated();
++	entries_before = cpte_ctab_entries_used();
++	kunit_info(test, "ctab before: chunks_allocated=%lu entries_used=%lu\n",
++		   chunks_before, entries_before);
++
++	/* A retired, emptied chunk must be freed. */
++	{
++		u32 c[CTAB_PER_CHUNK + 1];
++		unsigned long before;
++
++		for (i = 0; i < CTAB_PER_CHUNK + 1; i++) {
++			ret = ctab_alloc_run(lruvec, CTAB_COLD, 1, GFP_KERNEL,
++					     &c[i]);
++			KUNIT_ASSERT_EQ_MSG(test, ret, 0, "chunk fill %u", i);
++		}
++		flush_work(&lruvec->cpte_lruvec_state.refill_work);
++		before = cpte_ctab_chunks_allocated();
++		for (i = 0; i < CTAB_PER_CHUNK + 1; i++)
++			ctab_free(c[i]);
++		rcu_barrier();
++		KUNIT_EXPECT_EQ_MSG(test, cpte_ctab_chunks_allocated(),
++				    before - 1, "retired empty chunk not freed");
++	}
++
++	/*
++	 * Deterministic retire: a chunk that is retired while still
++	 * holding one live entry must not be freed until that last entry is
++	 * freed, even though its run space was reused to force the retire.
++	 */
++	{
++		u32 run0;
++		unsigned long before;
++
++		/* All but one slot of a fresh current chunk. */
++		ret = ctab_alloc_run(lruvec, CTAB_COLD, CTAB_PER_CHUNK - 1,
++				     GFP_KERNEL, &run0);
++		KUNIT_ASSERT_EQ_MSG(test, ret, 0, "deterministic fill");
++		for (i = 0; i < CTAB_PER_CHUNK - 2; i++)
++			ctab_free(run0 + i);
++
++		/* A run larger than the remaining free space forces a retire. */
++		ret = ctab_alloc_run(lruvec, CTAB_COLD, CTAB_PER_CHUNK,
++				     GFP_KERNEL, &cid0);
++		KUNIT_ASSERT_EQ_MSG(test, ret, 0, "deterministic retire");
++		flush_work(&lruvec->cpte_lruvec_state.refill_work);
++
++		/* Freeing the last entry must free the retired chunk. */
++		before = cpte_ctab_chunks_allocated();
++		ctab_free(run0 + CTAB_PER_CHUNK - 2);
++		rcu_barrier();
++		KUNIT_EXPECT_EQ_MSG(test, cpte_ctab_chunks_allocated(),
++				    before - 1,
++				    "retired chunk not freed after last entry");
++
++		for (i = 0; i < CTAB_PER_CHUNK; i++)
++			ctab_free(cid0 + i);
++	}
++
++	/* Allocate and free a large number of single cids. */
++	cids = kunit_kcalloc(test, CPTE_TEST_NR_SINGLES, sizeof(*cids),
++			     GFP_KERNEL);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cids);
++
++	for (i = 0; i < CPTE_TEST_NR_SINGLES; i++) {
++		ret = ctab_alloc_run(lruvec, CTAB_COLD, 1, GFP_KERNEL, &cids[i]);
++		KUNIT_ASSERT_EQ_MSG(test, ret, 0, "single alloc %u", i);
++		KUNIT_ASSERT_NE(test, cids[i], 0);
++	}
++
++	/* Runs of 1, 7 and 256 must be contiguous and look up correctly. */
++	{
++		static const unsigned int runs[] = { 1, 7, 256 };
++		unsigned int j;
++
++		for (j = 0; j < ARRAY_SIZE(runs); j++) {
++			struct ctab_entry *base;
++
++			ret = ctab_alloc_run(lruvec, CTAB_COLD, runs[j],
++					     GFP_KERNEL, &cid0);
++			KUNIT_ASSERT_EQ(test, ret, 0);
++			base = ctab_lookup(cid0);
++			KUNIT_ASSERT_NOT_NULL(test, base);
++			for (k = 0; k < runs[j]; k++)
++				KUNIT_ASSERT_PTR_EQ(test, ctab_lookup(cid0 + k),
++						    base + k);
++			for (k = 0; k < runs[j]; k++)
++				ctab_free(cid0 + k);
++		}
++	}
++
++	for (i = 0; i < CPTE_TEST_NR_SINGLES; i++)
++		ctab_free(cids[i]);
++
++	rcu_barrier();
++	flush_work(&lruvec->cpte_lruvec_state.refill_work);
++
++	KUNIT_EXPECT_EQ(test, cpte_ctab_entries_used(), entries_before);
++	/* Only the current chunk and the spare can remain. */
++	KUNIT_EXPECT_LE(test, cpte_ctab_chunks_allocated(),
++			chunks_before + 2);
++	kunit_info(test, "ctab after: chunks_allocated=%lu entries_used=%lu\n",
++		   cpte_ctab_chunks_allocated(), cpte_ctab_entries_used());
++}
++
++static void cpte_ctab_overflow(struct kunit *test)
++{
++	struct lruvec *lruvec;
++	struct ctab_chunk_hdr *hdr;
++	struct ctab_entry *e;
++	u32 cid;
++	unsigned int i;
++	int ret, free_count = 0;
++
++	if (!cpte_ctab_enabled()) {
++		kunit_skip(test, "cpte disabled (boot with cpte=on)");
++		return;
++	}
++
++	lruvec = cpte_root_lruvec();
++	ret = ctab_alloc_run(lruvec, CTAB_COLD, 1, GFP_KERNEL, &cid);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	e = ctab_lookup(cid);
++	KUNIT_ASSERT_NOT_NULL(test, e);
++
++	/* Start COUNT 0, STATE RAM so the final put can observe CPUT_FREE. */
++	atomic_long_set(&e->w1, CST_RAM << CW1_STATE_SHIFT);
++
++	for (i = 0; i < 1000; i++) {
++		if (!ctab_get_fast(e)) {
++			ret = ctab_get_slow(e, GFP_KERNEL);
++			KUNIT_ASSERT_EQ_MSG(test, ret, 0, "get_slow %u", i);
++		}
++	}
++
++	for (i = 0; i < 1000; i++) {
++		enum cput_result r = ctab_put_fast(e);
++
++		if (r == CPUT_SLOW)
++			r = ctab_put_slow(e);
++		if (r == CPUT_FREE)
++			free_count++;
++	}
++	KUNIT_EXPECT_EQ(test, free_count, 1);
++
++	/* The overflow xarray must be empty again (L5). */
++	hdr = ctab_lookup_hdr(cid);
++	KUNIT_ASSERT_NOT_NULL(test, hdr);
++	KUNIT_EXPECT_TRUE(test, !hdr->ext || xa_empty(hdr->ext));
++
++	ctab_free(cid);
++}
++
++#define CPTE_OVF_THREADS	8
++#define CPTE_OVF_ITERS		2000
++#define CPTE_OVF_BASE		0xfd	/* base references held by the test */
++#define CPTE_OVF_ROUNDS		20
++
++struct cpte_ovf_race {
++	struct ctab_entry *e;
++	atomic_t free_count;
++	atomic_t get_fail;
++	atomic_t running;	/* threads not yet finished */
++	struct completion done;	/* completed by the last thread to finish */
++};
++
++/*
++ * The race threads run to completion and exit by themselves, so the test
++ * waits on a completion instead of kthread_stop(): kthread_stop() on a thread
++ * that has already exited is a use-after-free of its task_struct, and on a
++ * thread that has not started yet it skips the thread function entirely.
++ */
++static int cpte_ovf_thread_fn(struct cpte_ovf_race *r);
++
++static int cpte_ovf_thread(void *arg)
++{
++	struct cpte_ovf_race *r = arg;
++	int ret = cpte_ovf_thread_fn(r);
++
++	if (atomic_dec_and_test(&r->running))
++		complete(&r->done);
++	return ret;
++}
++
++/*
++ * Each thread repeatedly takes one transient reference (fast, else slow) and
++ * drops it again (fast, else slow).  With CPTE_OVF_BASE base references held
++ * by the test, COUNT stays >= CPTE_OVF_BASE, so no put may report CPUT_FREE
++ * and no reference may be lost (a lost decrement leaks the entry: the final
++ * base-reference puts below never reach COUNT == 0).
++ */
++static int cpte_ovf_thread_fn(struct cpte_ovf_race *r)
++{
++	int i;
++
++	for (i = 0; i < CPTE_OVF_ITERS; i++) {
++		enum cput_result res;
++
++		if (!ctab_get_fast(r->e)) {
++			if (ctab_get_slow(r->e, GFP_KERNEL)) {
++				atomic_inc(&r->get_fail);
++				return 0;
++			}
++		}
++		res = ctab_put_fast(r->e);
++		if (res == CPUT_SLOW)
++			res = ctab_put_slow(r->e);
++		if (res == CPUT_FREE)
++			atomic_inc(&r->free_count);
++	}
++	return 0;
++}
++
++static void cpte_ctab_overflow_race(struct kunit *test)
++{
++	struct cpte_ovf_race race = {
++		.free_count = ATOMIC_INIT(0),
++		.get_fail = ATOMIC_INIT(0),
++	};
++	struct task_struct *threads[CPTE_OVF_THREADS];
++	struct ctab_chunk_hdr *hdr;
++	struct lruvec *lruvec;
++	struct ctab_entry *e;
++	u32 cid;
++	unsigned int round, i;
++	int ret;
++
++	if (!cpte_ctab_enabled()) {
++		kunit_skip(test, "cpte disabled (boot with cpte=on)");
++		return;
++	}
++
++	lruvec = cpte_root_lruvec();
++	ret = ctab_alloc_run(lruvec, CTAB_COLD, 1, GFP_KERNEL, &cid);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	e = ctab_lookup(cid);
++	KUNIT_ASSERT_NOT_NULL(test, e);
++	race.e = e;
++
++	for (round = 0; round < CPTE_OVF_ROUNDS; round++) {
++		int free_total = 0;
++
++		/* STATE RAM, CPTE_OVF_BASE base references (L1). */
++		atomic_long_set(&e->w1,
++				((unsigned long)CPTE_OVF_BASE << CW1_COUNT_SHIFT) |
++				(CST_RAM << CW1_STATE_SHIFT));
++		atomic_set(&race.free_count, 0);
++		atomic_set(&race.get_fail, 0);
++		atomic_set(&race.running, CPTE_OVF_THREADS);
++		init_completion(&race.done);
++
++		for (i = 0; i < CPTE_OVF_THREADS; i++) {
++			threads[i] = kthread_run(cpte_ovf_thread, &race,
++						 "cpte-ovf-%u", i);
++			KUNIT_ASSERT_NOT_ERR_OR_NULL(test, threads[i]);
++		}
++		wait_for_completion(&race.done);
++
++		KUNIT_ASSERT_EQ_MSG(test, atomic_read(&race.get_fail), 0,
++				    "get_slow failed, round %u", round);
++		KUNIT_EXPECT_EQ_MSG(test, atomic_read(&race.free_count), 0,
++				    "spurious CPUT_FREE, round %u", round);
++
++		/* Drop the CPTE_OVF_BASE base references one by one. */
++		for (i = 0; i < CPTE_OVF_BASE; i++) {
++			enum cput_result res = ctab_put_fast(e);
++
++			if (res == CPUT_SLOW)
++				res = ctab_put_slow(e);
++			if (res == CPUT_FREE)
++				free_total++;
++		}
++		KUNIT_EXPECT_EQ_MSG(test, free_total, 1,
++				    "not exactly one freer, round %u", round);
++		KUNIT_EXPECT_EQ_MSG(test,
++				    cw1_count(atomic_long_read(&e->w1)), 0,
++				    "leaked references, round %u", round);
++	}
++
++	/* The overflow xarray must be empty again (L5). */
++	hdr = ctab_lookup_hdr(cid);
++	KUNIT_ASSERT_NOT_NULL(test, hdr);
++	KUNIT_EXPECT_TRUE(test, !hdr->ext || xa_empty(hdr->ext));
++
++	ctab_free(cid);
++}
++
++/*
++ * The first overflow commit with a lost reservation (L5; the entry encoding:
++ * "0xff = overflow: real count = 0xfe + ext").  Invariant: COUNT == 0xff <=>
++ * the entry's ext slot holds the overflow count >= 1.
++ *
++ * T1 (this test's ctab_get_slow) reserves the ext slot at COUNT 0xfe and drops
++ * hdr->lock.  Before it takes the lock again, T2 gets (0xfe -> 0xff, ext = 1,
++ * into T1's reserved slot) and T3 puts (ext 1 -> COUNT 0xfe, xa_erase: the slot
++ * and T1's reservation are gone, the node is freed).  T1 then sees 0xfe again,
++ * moves COUNT to 0xff and stores ext = 1 with GFP_NOWAIT, which now has to
++ * allocate a node and can fail.
++ *
++ * Single-threaded and deterministic: a static stub on ctab_ext_reserve_slot()
++ * makes T1's reservation and then runs T2 and T3 at the point where T1 holds
++ * no lock.  A stub on ctab_ext_store_first() fails the store with -ENOMEM
++ * exactly when the real one has to allocate a node: the slot is neither
++ * stored nor reserved and the xarray is empty (the index is >= 1, so the
++ * store cannot go into the xarray head).  Otherwise it does the real store.
++ */
++struct cpte_ovf_seam {
++	struct ctab_entry *e;
++	bool interleaved;	/* T2 and T3 ran inside T1's reserve */
++	int t2_ret;		/* T2's ctab_get_slow() */
++	bool t2_ovf;		/* after T2: COUNT 0xff, ext 1 */
++	bool t3_gone;		/* after T3: COUNT 0xfe, slot neither stored nor reserved */
++	bool t3_node_freed;	/* after T3: the xarray is empty */
++	int stores;		/* calls of ctab_ext_store_first() */
++	int injected;		/* of those, failed with -ENOMEM */
++};
++
++static struct cpte_ovf_seam *cpte_ovf_seam;
++
++/* The raw slot: NULL if neither stored nor reserved (xa_load hides reservations). */
++static void *cpte_ext_slot(struct xarray *xa, unsigned long index)
++{
++	XA_STATE(xas, xa, index);
++	void *entry;
++
++	xa_lock(xa);
++	entry = xas_load(&xas);
++	xa_unlock(xa);
++	return entry;
++}
++
++static int cpte_seam_reserve(struct ctab_chunk_hdr *hdr, unsigned int index,
++			     gfp_t gfp)
++{
++	struct cpte_ovf_seam *s = cpte_ovf_seam;
++	unsigned long w;
++	int ret;
++
++	/* The test made hdr->ext; this is the reservation of the real function. */
++	ret = xa_reserve(hdr->ext, index, gfp);
++	if (ret || s->interleaved)
++		return ret;
++	s->interleaved = true;
++
++	/* T2: the overflow get that consumes T1's reservation */
++	s->t2_ret = ctab_get_slow(s->e, GFP_KERNEL);
++	w = atomic_long_read(&s->e->w1);
++	s->t2_ovf = cw1_count(w) == CW1_COUNT_OVF &&
++		    xa_load(hdr->ext, index) == xa_mk_value(1);
++
++	/* T3: the put that leaves overflow and erases the slot */
++	ctab_put_slow(s->e);
++	w = atomic_long_read(&s->e->w1);
++	s->t3_gone = cw1_count(w) == CW1_COUNT_OVF - 1 &&
++		     !cpte_ext_slot(hdr->ext, index);
++	s->t3_node_freed = xa_empty(hdr->ext);
++	return ret;
++}
++
++static void *cpte_seam_store_first(struct ctab_chunk_hdr *hdr,
++				   unsigned int index)
++{
++	struct cpte_ovf_seam *s = cpte_ovf_seam;
++
++	s->stores++;
++	if (index && !cpte_ext_slot(hdr->ext, index) && xa_empty(hdr->ext)) {
++		s->injected++;
++		return XA_ERROR(-ENOMEM);
++	}
++	return xa_store(hdr->ext, index, xa_mk_value(1), GFP_NOWAIT);
++}
++
++static void cpte_ctab_ovf_lost_slot(struct kunit *test)
++{
++	struct cpte_ovf_seam seam = {};
++	struct ctab_chunk_hdr *hdr;
++	struct ctab_entry *e;
++	unsigned int index, i;
++	unsigned long w, ext;
++	int ret, nr_free = 0;
++	bool ok;
++	u32 cid0, cid;
++
++	if (!cpte_ctab_enabled()) {
++		kunit_skip(test, "cpte disabled (boot with cpte=on)");
++		return;
++	}
++
++	/* A run of two, so the entry's index in its chunk is >= 1. */
++	ret = ctab_alloc_run(cpte_root_lruvec(), CTAB_COLD, 2, GFP_KERNEL,
++			     &cid0);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	cid = cid0 + 1;
++	e = ctab_lookup(cid);
++	hdr = ctab_lookup_hdr(cid);
++	KUNIT_ASSERT_NOT_NULL(test, e);
++	KUNIT_ASSERT_NOT_NULL(test, hdr);
++	index = e - hdr->entries;
++
++	/* Make the chunk's xarray (outside the stubs), then start from a bare slot. */
++	KUNIT_ASSERT_EQ(test, ctab_ext_prepare(e, GFP_KERNEL), 0);
++	xa_release(hdr->ext, index);
++
++	/* STATE RAM, 0xfe references held by the test (L1). */
++	atomic_long_set(&e->w1,
++			((CW1_COUNT_OVF - 1) << CW1_COUNT_SHIFT) |
++			(CST_RAM << CW1_STATE_SHIFT));
++
++	seam.e = e;
++	cpte_ovf_seam = &seam;
++	kunit_activate_static_stub(test, ctab_ext_reserve_slot,
++				   cpte_seam_reserve);
++	kunit_activate_static_stub(test, ctab_ext_store_first,
++				   cpte_seam_store_first);
++	ret = ctab_get_slow(e, GFP_KERNEL);	/* T1 */
++	kunit_deactivate_static_stub(test, ctab_ext_store_first);
++	kunit_deactivate_static_stub(test, ctab_ext_reserve_slot);
++	cpte_ovf_seam = NULL;
++
++	w = atomic_long_read(&e->w1);
++	ext = xa_to_value(xa_load(hdr->ext, index));
++	kunit_info(test,
++		   "cid %u index %u: T1 ret %d, T2 ret %d ovf %d, T3 gone %d node_freed %d, stores %d injected %d; COUNT 0x%lx ext %lu\n",
++		   cid, index, ret, seam.t2_ret, seam.t2_ovf, seam.t3_gone,
++		   seam.t3_node_freed, seam.stores, seam.injected,
++		   cw1_count(w), ext);
++
++	/* The path must really have run, else this proves nothing. */
++	if (!seam.interleaved || seam.t2_ret || !seam.t2_ovf ||
++	    !seam.t3_gone || !seam.injected) {
++		atomic_long_set(&e->w1, CST_RAM << CW1_STATE_SHIFT);
++		xa_erase(hdr->ext, index);
++		ctab_free(cid0);
++		ctab_free(cid);
++		kunit_skip(test, "SETUP-FAIL: the lost-reservation store did not run");
++		return;
++	}
++
++	/* 0xfe + T2 - T3 + T1 = 0xff references: COUNT 0xff with ext 1 (L5). */
++	KUNIT_EXPECT_EQ(test, ret, 0);
++	KUNIT_EXPECT_EQ_MSG(test, cw1_count(w), CW1_COUNT_OVF,
++			    "COUNT after the race");
++	ok = cw1_count(w) == CW1_COUNT_OVF && ext == 1;
++	KUNIT_EXPECT_TRUE_MSG(test, ok,
++			      "L5 broken: COUNT 0x%lx with ext %lu after a failed GFP_NOWAIT ext store (a reference is lost)",
++			      cw1_count(w), ext);
++
++	if (ok) {
++		/* Drop all 0xff references: exactly the last one frees (L3). */
++		for (i = 0; i < CW1_COUNT_OVF; i++) {
++			enum cput_result r = ctab_put_fast(e);
++
++			if (r == CPUT_SLOW)
++				r = ctab_put_slow(e);
++			if (r == CPUT_FREE)
++				nr_free++;
++			if (r == CPUT_FREE && i != CW1_COUNT_OVF - 1)
++				break;
++		}
++		KUNIT_EXPECT_EQ(test, nr_free, 1);
++		KUNIT_EXPECT_EQ(test, i, CW1_COUNT_OVF);
++		KUNIT_EXPECT_NULL(test, cpte_ext_slot(hdr->ext, index));
++	}
++
++	/* Reset without the puts a broken count would turn into a double put. */
++	atomic_long_set(&e->w1, CST_RAM << CW1_STATE_SHIFT);
++	xa_erase(hdr->ext, index);
++	ctab_free(cid0);
++	ctab_free(cid);
++}
++
++struct cpte_barrier {
++	spinlock_t lock;	/* guards count and generation */
++	int count;
++	int generation;
++	int n;
++	wait_queue_head_t wq;
++};
++
++static void cpte_barrier_init(struct cpte_barrier *b, int n)
++{
++	spin_lock_init(&b->lock);
++	init_waitqueue_head(&b->wq);
++	b->count = 0;
++	b->generation = 0;
++	b->n = n;
++}
++
++/*
++ * Centralised reusable barrier.  Returns false once @stop is set, so a torn-
++ * down race can release all its threads without them deadlocking in the wait.
++ */
++static bool cpte_barrier_wait(struct cpte_barrier *b, atomic_t *stop)
++{
++	DEFINE_WAIT(wait);
++	int gen;
++
++	if (atomic_read(stop))
++		return false;
++
++	spin_lock(&b->lock);
++	gen = b->generation;
++	if (++b->count == b->n) {
++		b->count = 0;
++		b->generation++;
++		spin_unlock(&b->lock);
++		wake_up_all(&b->wq);
++		return true;
++	}
++
++	for (;;) {
++		prepare_to_wait(&b->wq, &wait, TASK_INTERRUPTIBLE);
++		if (b->generation != gen)
++			break;
++		spin_unlock(&b->lock);
++		if (atomic_read(stop)) {
++			finish_wait(&b->wq, &wait);
++			return false;
++		}
++		schedule();
++		spin_lock(&b->lock);
++	}
++	spin_unlock(&b->lock);
++	finish_wait(&b->wq, &wait);
++	return true;
++}
++
++struct cpte_freer_race {
++	struct ctab_entry *e;
++	struct cpte_barrier b_pin;
++	struct cpte_barrier b_release;
++	struct cpte_barrier b_done;
++	atomic_t free_count;
++	atomic_t stop;
++	struct completion done[CPTE_FREER_NR_PINNERS + 1];
++};
++
++struct cpte_thread_ctx {
++	struct cpte_freer_race *race;
++	unsigned int index;
++};
++
++static int cpte_pinner_thread(void *arg)
++{
++	struct cpte_thread_ctx *ctx = arg;
++	struct cpte_freer_race *r = ctx->race;
++	unsigned long snap;
++
++	while (!atomic_read(&r->stop)) {
++		if (!cpte_barrier_wait(&r->b_pin, &r->stop))
++			break;
++		/* COUNT == 1, no LOCK, PIN < 15: the pin must succeed (L2). */
++		ctab_pin(r->e, &snap);
++		if (!cpte_barrier_wait(&r->b_release, &r->stop))
++			break;
++		if (ctab_unpin(r->e) == CPUT_FREE)
++			atomic_inc(&r->free_count);
++		if (!cpte_barrier_wait(&r->b_done, &r->stop))
++			break;
++	}
++	complete(&r->done[ctx->index]);
++	return 0;
++}
++
++static int cpte_putter_thread(void *arg)
++{
++	struct cpte_thread_ctx *ctx = arg;
++	struct cpte_freer_race *r = ctx->race;
++
++	while (!atomic_read(&r->stop)) {
++		if (!cpte_barrier_wait(&r->b_pin, &r->stop))
++			break;
++		if (!cpte_barrier_wait(&r->b_release, &r->stop))
++			break;
++		if (ctab_put_fast(r->e) == CPUT_FREE)
++			atomic_inc(&r->free_count);
++		if (!cpte_barrier_wait(&r->b_done, &r->stop))
++			break;
++	}
++	complete(&r->done[ctx->index]);
++	return 0;
++}
++
++static void cpte_ctab_single_freer(struct kunit *test)
++{
++	struct cpte_freer_race race = {
++		.free_count = ATOMIC_INIT(0),
++		.stop = ATOMIC_INIT(0),
++	};
++	struct cpte_thread_ctx ctx[CPTE_FREER_NR_PINNERS + 1];
++	struct task_struct *threads[CPTE_FREER_NR_PINNERS + 1];
++	struct lruvec *lruvec;
++	u32 cid;
++	unsigned int i, round;
++	int ret;
++
++	if (!cpte_ctab_enabled()) {
++		kunit_skip(test, "cpte disabled (boot with cpte=on)");
++		return;
++	}
++
++	lruvec = cpte_root_lruvec();
++	ret = ctab_alloc_run(lruvec, CTAB_COLD, 1, GFP_KERNEL, &cid);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	race.e = ctab_lookup(cid);
++	KUNIT_ASSERT_NOT_NULL(test, race.e);
++
++	/* 9 threads + the test thread itself participate in every barrier. */
++	cpte_barrier_init(&race.b_pin, CPTE_FREER_NR_PINNERS + 2);
++	cpte_barrier_init(&race.b_release, CPTE_FREER_NR_PINNERS + 2);
++	cpte_barrier_init(&race.b_done, CPTE_FREER_NR_PINNERS + 2);
++
++	for (i = 0; i < CPTE_FREER_NR_PINNERS + 1; i++) {
++		ctx[i].race = &race;
++		ctx[i].index = i;
++		init_completion(&race.done[i]);
++	}
++
++	/* ctx[0] is the putter, ctx[1..N] the pinners. */
++	threads[0] = kthread_run(cpte_putter_thread, &ctx[0], "cpte-putter");
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, threads[0]);
++	for (i = 1; i <= CPTE_FREER_NR_PINNERS; i++) {
++		threads[i] = kthread_run(cpte_pinner_thread, &ctx[i],
++					 "cpte-pinner-%u", i);
++		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, threads[i]);
++	}
++
++	for (round = 0; round < CPTE_FREER_ROUNDS; round++) {
++		atomic_set(&race.free_count, 0);
++		/* COUNT 1, STATE RAM, PIN 0 (L1/L3). */
++		atomic_long_set(&race.e->w1,
++				(1UL << CW1_COUNT_SHIFT) |
++				(CST_RAM << CW1_STATE_SHIFT));
++		cpte_barrier_wait(&race.b_pin, &race.stop);
++		cpte_barrier_wait(&race.b_release, &race.stop);
++		cpte_barrier_wait(&race.b_done, &race.stop);
++		KUNIT_EXPECT_EQ_MSG(test, atomic_read(&race.free_count), 1,
++				    "round %u", round);
++	}
++
++	atomic_set(&race.stop, 1);
++	wake_up_all(&race.b_pin.wq);
++	wake_up_all(&race.b_release.wq);
++	wake_up_all(&race.b_done.wq);
++	for (i = 0; i < CPTE_FREER_NR_PINNERS + 1; i++)
++		wait_for_completion(&race.done[i]);
++
++	ctab_free(cid);
++}
++
++static void cpte_ctab_mover(struct kunit *test)
++{
++	struct lruvec *lruvec;
++	struct ctab_entry *e;
++	u32 cid;
++	unsigned long snap;
++	unsigned int i;
++	int ret;
++
++	if (!cpte_ctab_enabled()) {
++		kunit_skip(test, "cpte disabled (boot with cpte=on)");
++		return;
++	}
++
++	lruvec = cpte_root_lruvec();
++	ret = ctab_alloc_run(lruvec, CTAB_COLD, 1, GFP_KERNEL, &cid);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	e = ctab_lookup(cid);
++	KUNIT_ASSERT_NOT_NULL(test, e);
++
++	/* claim_move fails while PIN > 0 (L6). */
++	atomic_long_set(&e->w1, (1UL << CW1_COUNT_SHIFT) |
++				(1UL << CW1_PIN_SHIFT) |
++				(CST_RAM << CW1_STATE_SHIFT));
++	KUNIT_EXPECT_FALSE(test, ctab_claim_move(e, CST_RAM));
++
++	/* ctab_pin fails while LOCK is held (L6). */
++	atomic_long_set(&e->w1, (1UL << CW1_COUNT_SHIFT) | CW1_LOCK |
++				(CST_RAM << CW1_STATE_SHIFT));
++	KUNIT_EXPECT_FALSE(test, ctab_pin(e, &snap));
++
++	/*
++	 * put while MOVE is set must not free; only the MOVE release frees.  The put is made
++	 * by this thread: a waiter would sleep under LOCK, and LOCK holds preemption off (L6).
++	 */
++	for (i = 0; i < 100; i++) {
++		atomic_long_set(&e->w1, (1UL << CW1_COUNT_SHIFT) |
++					(CST_RAM << CW1_STATE_SHIFT));
++		KUNIT_ASSERT_TRUE(test, ctab_claim_move(e, CST_RAM));
++		KUNIT_ASSERT_EQ(test, ctab_put_fast(e), CPUT_LIVE);
++
++		KUNIT_ASSERT_EQ(test, ctab_release_bits(e, CW1_LOCK), CPUT_LIVE);
++		KUNIT_ASSERT_EQ(test, ctab_release_bits(e, CW1_MOVE), CPUT_FREE);
++	}
++
++	ctab_free(cid);
++}
++
++/*
++ * The entry LOCK helpers against a LOCK that another thread holds (L6).
++ * A helper must spin until the holder releases LOCK, then set LOCK and change no other
++ * bit; ctab_lock_for_commit() must give up, w1 untouched, as soon as a read shows PIN.
++ * The test thread is the holder: it sets and clears LOCK on a test entry with plain
++ * atomics, not ctab_lock(), so that it may sleep while the spinner waits.  The spinner
++ * waits with preemption off (ctab_lock_enter()) on a second CPU, so the test thread
++ * stays on its own CPU (migrate_disable()): queued behind the spinner it would never
++ * release.  Worked example: COUNT 3, STATE RAM, LOCK held (CPTE_LS_W_HELD).
++ */
++#define CPTE_LS_W_RAM	((3UL << CW1_COUNT_SHIFT) | (CST_RAM << CW1_STATE_SHIFT))
++#define CPTE_LS_W_HELD	(CPTE_LS_W_RAM | CW1_LOCK)
++#define CPTE_LS_PIN1	BIT(CW1_PIN_SHIFT)
++#define CPTE_LS_STUCK	"STUCK: the helper did not return after LOCK was released"
++
++enum cpte_ls_case { CPTE_LS_HELD, CPTE_LS_PIN_IN_SPIN, CPTE_LS_PIN_AT_RELEASE };
++
++/* kzalloc()ed, not kunit_kzalloc()ed: a stuck spinner may use it after the test ended. */
++struct cpte_lockspin {
++	struct ctab_entry e;	/* a test entry: only w1 is used, never freed by ctab */
++	bool commit;		/* true: ctab_lock_for_commit(), false: ctab_lock() */
++	unsigned long w1_before;	/* w1 read by the thread just before the call */
++	unsigned long w1_after;	/* w1 right after the helper returned, before any unlock */
++	bool ret;		/* the helper's result (ctab_lock(): true) */
++	struct completion started, returned, done;
++};
++
++/* Exits by itself, the test waits on done (see cpte_ovf_thread() on kthread_stop()). */
++static int cpte_lockspin_thread(void *arg)
++{
++	struct cpte_lockspin *s = arg;
++	bool ret = true;
++
++	/*
++	 * Preemption off from the read of w1_before until the helper has returned: no
++	 * preemption falls between this read and the helper's own first read, so the
++	 * helper meets the LOCK this read saw, and the test's 200 ms hold window counts
++	 * spin time only.  complete() does not sleep.
++	 */
++	preempt_disable();
++	s->w1_before = atomic_long_read(&s->e.w1);
++	complete(&s->started);
++	if (s->commit)
++		ret = ctab_lock_for_commit(&s->e);
++	else
++		ctab_lock(&s->e);
++	s->w1_after = atomic_long_read(&s->e.w1);
++	s->ret = ret;
++	complete(&s->returned);
++	preempt_enable();
++	if (ret)
++		ctab_unlock(&s->e);
++	kthread_complete_and_exit(&s->done, 0);
++}
++
++/*
++ * The case's action while the spinner waits on the test's LOCK.  Returns early, the
++ * failure recorded, when the helper does not return; the caller then cleans up.
++ */
++static void cpte_lockspin_act(struct kunit *test, struct cpte_lockspin *s,
++			      enum cpte_ls_case c, bool *released, bool *pin_added)
++{
++	long exp = CPTE_LS_W_HELD;
++
++	switch (c) {
++	case CPTE_LS_HELD:
++		atomic_long_andnot(CW1_LOCK, &s->e.w1);
++		*released = true;
++		if (!wait_for_completion_timeout(&s->returned, 5 * HZ)) {
++			KUNIT_FAIL(test, CPTE_LS_STUCK);
++			return;
++		}
++		KUNIT_EXPECT_TRUE_MSG(test, s->ret, "returned %d after the release", s->ret);
++		KUNIT_EXPECT_EQ_MSG(test, s->w1_after, CPTE_LS_W_HELD,
++				    "COUNT 3 kept, LOCK the helper's: w1 %lx, want %lx",
++				    s->w1_after, CPTE_LS_W_HELD);
++		return;
++	case CPTE_LS_PIN_IN_SPIN:
++		/*
++		 * A pinner shows up while LOCK is still held: the commit must give up now.
++		 * Not a production state: ctab_pin() refuses a pin while LOCK is held (L6).
++		 * The case checks the helper's PIN recheck in its spin.
++		 */
++		atomic_long_add(CPTE_LS_PIN1, &s->e.w1);
++		*pin_added = true;
++		if (!wait_for_completion_timeout(&s->returned, 2 * HZ)) {
++			KUNIT_FAIL(test, "PIN during the spin: no abandon while LOCK held (w1 %lx)",
++				   atomic_long_read(&s->e.w1));
++			return;
++		}
++		KUNIT_EXPECT_FALSE_MSG(test, s->ret, "PIN during the spin: returned %d, want 0",
++				       s->ret);
++		KUNIT_EXPECT_EQ_MSG(test, s->w1_after, CPTE_LS_W_HELD | CPTE_LS_PIN1,
++				    "the abandoning commit changed w1: %lx", s->w1_after);
++		return;
++	case CPTE_LS_PIN_AT_RELEASE:
++		/* LOCK released and PIN taken in one store: no read sees LOCK clear and PIN 0. */
++		if (!atomic_long_try_cmpxchg(&s->e.w1, &exp, CPTE_LS_W_RAM | CPTE_LS_PIN1)) {
++			KUNIT_FAIL(test, "SETUP-FAIL: w1 moved before the release: %lx", exp);
++			return;
++		}
++		*released = true;
++		*pin_added = true;
++		if (!wait_for_completion_timeout(&s->returned, 5 * HZ)) {
++			KUNIT_FAIL(test, CPTE_LS_STUCK);
++			return;
++		}
++		KUNIT_EXPECT_FALSE_MSG(test, s->ret, "took LOCK under a PIN: w1 %lx", s->w1_after);
++		KUNIT_EXPECT_EQ_MSG(test, s->w1_after, CPTE_LS_W_RAM | CPTE_LS_PIN1,
++				    "w1 after the abandon %lx, want %lx", s->w1_after,
++				    CPTE_LS_W_RAM | CPTE_LS_PIN1);
++		return;
++	}
++}
++
++static void cpte_lockspin_run(struct kunit *test, bool commit, enum cpte_ls_case c)
++{
++	bool released = false, pin_added = false, early;
++	struct cpte_lockspin *s;
++	struct task_struct *t;
++	unsigned int a, b;
++	unsigned long w1;
++
++	if (num_online_cpus() < 2) {
++		kunit_skip(test, "SETUP-FAIL: needs 2 online CPUs");
++		return;
++	}
++	s = kzalloc(sizeof(*s), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, s);
++	s->commit = commit;
++	init_completion(&s->started);
++	init_completion(&s->returned);
++	init_completion(&s->done);
++	atomic_long_set(&s->e.w1, CPTE_LS_W_HELD);
++
++	/*
++	 * No KUNIT_ASSERT from here on: it would end this thread with migration disabled
++	 * and the spinner live.  The cleanup at the end always runs.
++	 */
++	migrate_disable();
++	a = smp_processor_id();
++	b = cpumask_any_but(cpu_online_mask, a);
++	t = ERR_PTR(-ENODEV);
++	if (b < nr_cpu_ids)
++		t = kthread_create(cpte_lockspin_thread, s, "cpte-lockspin");
++	if (IS_ERR(t)) {
++		migrate_enable();
++		kfree(s);
++		kunit_skip(test, "SETUP-FAIL: no spinner on a second CPU (%ld)", PTR_ERR(t));
++		return;
++	}
++	kthread_bind(t, b);
++	wake_up_process(t);
++
++	if (!wait_for_completion_timeout(&s->started, 10 * HZ)) {
++		/* LOCK cleared, so that a late spinner returns; s is leaked: it may still run. */
++		atomic_long_andnot(CW1_LOCK, &s->e.w1);
++		KUNIT_FAIL(test, "SETUP-FAIL: spinner did not start");
++		migrate_enable();
++		return;
++	}
++	KUNIT_EXPECT_TRUE_MSG(test, s->w1_before & CW1_LOCK,
++			      "SETUP-FAIL: the helper did not meet LOCK (w1 %lx)", s->w1_before);
++
++	/* The hold window: the helper must be spinning, w1 untouched. */
++	msleep(200);
++	early = completion_done(&s->returned);
++	w1 = atomic_long_read(&s->e.w1);
++	KUNIT_EXPECT_FALSE_MSG(test, early,
++			       "returned while another thread held LOCK (w1 %lx)", w1);
++	KUNIT_EXPECT_EQ_MSG(test, w1, CPTE_LS_W_HELD,
++			    "w1 changed while LOCK was held: %lx, want %lx", w1,
++			    CPTE_LS_W_HELD);
++	/* A helper that returned already failed: the case's checks would only repeat it. */
++	if (!early)
++		cpte_lockspin_act(test, s, c, &released, &pin_added);
++
++	/* Cleanup, always.  The helper's own LOCK is never cleared here, only the test's. */
++	if (!released)
++		atomic_long_andnot(CW1_LOCK, &s->e.w1);
++	if (!wait_for_completion_timeout(&s->done, 5 * HZ)) {
++		KUNIT_FAIL(test, CPTE_LS_STUCK);
++		migrate_enable();
++		return;		/* s is leaked: the spinner may still use it */
++	}
++	if (pin_added) {
++		KUNIT_EXPECT_FALSE_MSG(test, s->ret,
++				       "returned %d after the release: took LOCK under a PIN",
++				       s->ret);
++		atomic_long_sub(CPTE_LS_PIN1, &s->e.w1);
++	}
++	w1 = atomic_long_read(&s->e.w1);
++	KUNIT_EXPECT_EQ_MSG(test, w1, CPTE_LS_W_RAM, "final w1 %lx, want %lx", w1, CPTE_LS_W_RAM);
++	migrate_enable();
++	kfree(s);
++}
++
++/*
++ * ctab_lock() (cpte_stage_ram()) meeting a held LOCK: it must spin, then set LOCK on the
++ * w1 it read last, not write a new w1 computed before the spin (0 when never computed).
++ */
++static void cpte_ctab_lock_held_spin(struct kunit *test)
++{
++	cpte_lockspin_run(test, false, CPTE_LS_HELD);
++}
++
++/* The same for ctab_lock_for_commit() (cpte_spill_commit(), cpte_gc_commit()). */
++static void cpte_ctab_commit_held_spin(struct kunit *test)
++{
++	cpte_lockspin_run(test, true, CPTE_LS_HELD);
++}
++
++/* A pinner appearing while the commit spins: the commit abandons, w1 unchanged (L6/L7). */
++static void cpte_ctab_commit_pin_in_spin(struct kunit *test)
++{
++	cpte_lockspin_run(test, true, CPTE_LS_PIN_IN_SPIN);
++}
++
++/* LOCK released and PIN taken in one store: abandon, never LOCK under the PIN (L6). */
++static void cpte_ctab_commit_pin_at_release(struct kunit *test)
++{
++	cpte_lockspin_run(test, true, CPTE_LS_PIN_AT_RELEASE);
++}
++
++/*
++ * The preemption balance of the LOCK helpers (L6): a helper that takes LOCK returns with
++ * preemption disabled once more, the release enables it again, and an exit that takes
++ * no LOCK leaves preempt_count() as it found it: a disable left behind would run the
++ * caller atomic from there on.  The thread stays on its CPU (migrate_disable(), which
++ * leaves preempt_count() as it is), and every check runs after the release, so that the
++ * test never sleeps under LOCK.  Base word CPTE_PB_B: COUNT 1, STATE RAM, PIN 0, neither
++ * LOCK nor MOVE.
++ */
++#define CPTE_PB_B	((1UL << CW1_COUNT_SHIFT) | (CST_RAM << CW1_STATE_SHIFT))
++#define CPTE_PB_NEEDS	"SETUP-FAIL: needs CONFIG_PREEMPT_COUNT"
++
++/* The claim's five false exits: each returns false, w1 and preempt_count() unchanged. */
++static void cpte_ctab_claim_false_exits(struct kunit *test)
++{
++	static const struct {
++		const char *what;
++		unsigned long w1;
++	} cases[] = {
++		{ "COUNT 0", CPTE_PB_B & ~CW1_COUNT_MASK },
++		{ "PIN 1", CPTE_PB_B | CPTE_LS_PIN1 },
++		{ "LOCK", CPTE_PB_B | CW1_LOCK },
++		{ "MOVE", CPTE_PB_B | CW1_MOVE },
++		{ "STATE DISK", (CPTE_PB_B & ~CW1_STATE_MASK) | (CST_DISK << CW1_STATE_SHIFT) },
++	};
++	struct ctab_entry e = {};
++	unsigned long w1;
++	unsigned int i;
++	int p0, p;
++	bool r;
++
++	if (!IS_ENABLED(CONFIG_PREEMPT_COUNT)) {
++		kunit_skip(test, CPTE_PB_NEEDS);
++		return;
++	}
++	migrate_disable();
++	/* The claim takes the base word: each false below comes from the word changed. */
++	atomic_long_set(&e.w1, CPTE_PB_B);
++	r = ctab_claim_move(&e, CST_RAM);
++	if (!r) {
++		migrate_enable();
++		KUNIT_FAIL(test, "SETUP-FAIL: the claim on %lx returned false", CPTE_PB_B);
++		return;
++	}
++	ctab_release_bits(&e, CW1_LOCK | CW1_MOVE);
++
++	for (i = 0; i < ARRAY_SIZE(cases); i++) {
++		atomic_long_set(&e.w1, cases[i].w1);
++		p0 = preempt_count();
++		r = ctab_claim_move(&e, CST_RAM);
++		p = preempt_count();
++		w1 = atomic_long_read(&e.w1);
++		if (r)		/* a wrong claim: release before the checks */
++			ctab_release_bits(&e, CW1_LOCK | CW1_MOVE);
++		KUNIT_EXPECT_FALSE_MSG(test, r, "%s: claimed w1 %lx", cases[i].what, cases[i].w1);
++		KUNIT_EXPECT_EQ_MSG(test, p, p0,
++				    "%s: preempt_count %d after the false exit, want %d",
++				    cases[i].what, p, p0);
++		KUNIT_EXPECT_EQ_MSG(test, w1, cases[i].w1,
++				    "%s: w1 %lx after the false exit, want %lx",
++				    cases[i].what, w1, cases[i].w1);
++	}
++	migrate_enable();
++}
++
++/* A true claim: one disable more while LOCK | MOVE are held, none after the release. */
++static void cpte_ctab_claim_balance(struct kunit *test)
++{
++	struct ctab_entry e = {};
++	unsigned long w_held, w_rel;
++	int p0, p_held, p_rel;
++	bool r;
++
++	if (!IS_ENABLED(CONFIG_PREEMPT_COUNT)) {
++		kunit_skip(test, CPTE_PB_NEEDS);
++		return;
++	}
++	migrate_disable();
++	atomic_long_set(&e.w1, CPTE_PB_B);
++	p0 = preempt_count();
++	r = ctab_claim_move(&e, CST_RAM);
++	p_held = preempt_count();
++	w_held = atomic_long_read(&e.w1);
++	if (r)
++		ctab_release_bits(&e, CW1_LOCK | CW1_MOVE);
++	p_rel = preempt_count();
++	w_rel = atomic_long_read(&e.w1);
++	migrate_enable();
++
++	KUNIT_EXPECT_TRUE_MSG(test, r, "the claim on %lx returned false", CPTE_PB_B);
++	KUNIT_EXPECT_EQ_MSG(test, p_held, p0 + 1, "preempt_count %d under the claim, want %d",
++			    p_held, p0 + 1);
++	KUNIT_EXPECT_EQ_MSG(test, w_held, CPTE_PB_B | CW1_LOCK | CW1_MOVE,
++			    "w1 %lx under the claim, want %lx", w_held,
++			    CPTE_PB_B | CW1_LOCK | CW1_MOVE);
++	KUNIT_EXPECT_EQ_MSG(test, p_rel, p0, "preempt_count %d after the release, want %d",
++			    p_rel, p0);
++	KUNIT_EXPECT_EQ_MSG(test, w_rel, CPTE_PB_B, "w1 %lx after the release, want %lx",
++			    w_rel, CPTE_PB_B);
++}
++
++/* ctab_lock_for_commit(): false under a PIN with no disable left, true with one more. */
++static void cpte_ctab_commit_pin_balance(struct kunit *test)
++{
++	struct ctab_entry e = {};
++	unsigned long w_pin, w_held, w_rel;
++	int p0_pin, p_pin, p0, p_held, p_rel;
++	bool r_pin, r;
++
++	if (!IS_ENABLED(CONFIG_PREEMPT_COUNT)) {
++		kunit_skip(test, CPTE_PB_NEEDS);
++		return;
++	}
++	migrate_disable();
++	atomic_long_set(&e.w1, CPTE_PB_B | CPTE_LS_PIN1);
++	p0_pin = preempt_count();
++	r_pin = ctab_lock_for_commit(&e);
++	p_pin = preempt_count();
++	w_pin = atomic_long_read(&e.w1);
++	if (r_pin)	/* took LOCK under the PIN: release before the checks */
++		ctab_unlock(&e);
++
++	atomic_long_set(&e.w1, CPTE_PB_B);
++	p0 = preempt_count();
++	r = ctab_lock_for_commit(&e);
++	p_held = preempt_count();
++	w_held = atomic_long_read(&e.w1);
++	if (r)
++		ctab_unlock(&e);
++	p_rel = preempt_count();
++	w_rel = atomic_long_read(&e.w1);
++	migrate_enable();
++
++	KUNIT_EXPECT_FALSE_MSG(test, r_pin, "took LOCK under a PIN: w1 %lx", w_pin);
++	KUNIT_EXPECT_EQ_MSG(test, p_pin, p0_pin, "preempt_count %d after the PIN exit, want %d",
++			    p_pin, p0_pin);
++	KUNIT_EXPECT_EQ_MSG(test, w_pin, CPTE_PB_B | CPTE_LS_PIN1,
++			    "w1 %lx after the PIN exit, want %lx", w_pin, CPTE_PB_B | CPTE_LS_PIN1);
++	KUNIT_EXPECT_TRUE_MSG(test, r, "the commit lock on %lx returned false", CPTE_PB_B);
++	KUNIT_EXPECT_EQ_MSG(test, p_held, p0 + 1, "preempt_count %d under LOCK, want %d",
++			    p_held, p0 + 1);
++	KUNIT_EXPECT_EQ_MSG(test, w_held, CPTE_PB_B | CW1_LOCK, "w1 %lx under LOCK, want %lx",
++			    w_held, CPTE_PB_B | CW1_LOCK);
++	KUNIT_EXPECT_EQ_MSG(test, p_rel, p0, "preempt_count %d after the unlock, want %d",
++			    p_rel, p0);
++	KUNIT_EXPECT_EQ_MSG(test, w_rel, CPTE_PB_B, "w1 %lx after the unlock, want %lx",
++			    w_rel, CPTE_PB_B);
++}
++
++static void cpte_ctab_cid_range(struct kunit *test)
++{
++	struct lruvec *lruvec;
++	unsigned long cid_max;
++	unsigned int i;
++	u32 cid;
++	int ret;
++
++	if (!cpte_ctab_enabled()) {
++		kunit_skip(test, "cpte disabled (boot with cpte=on)");
++		return;
++	}
++
++	lruvec = cpte_root_lruvec();
++	cid_max = cpte_cid_max();
++
++	for (i = 0; i < 1000; i++) {
++		ret = ctab_alloc_run(lruvec, CTAB_COLD, 1, GFP_KERNEL, &cid);
++		KUNIT_ASSERT_EQ(test, ret, 0);
++		KUNIT_ASSERT_NE(test, cid, 0);
++		KUNIT_ASSERT_LE(test, (unsigned long)cid, cid_max);
++		ctab_free(cid);
++	}
++}
++
++#define CPTE_ALLOC_RACE_THREADS	8
++#define CPTE_ALLOC_RACE_ITERS	5000
++
++struct cpte_alloc_race_ctx {
++	struct lruvec *lruvec;
++	u64 tag;
++	atomic_t *fail;
++	atomic_t *running;
++	struct completion *done;
++};
++
++/*
++ * Concurrent allocation stress: several threads allocate and free runs
++ * of random length on the same (lruvec, class), racing each other through the
++ * retire / become-current / free paths.  Each thread stamps a per-thread tag
++ * into every entry's w0 it was handed and checks it is intact before freeing,
++ * so a run that overlaps another thread's (or a use-after-free) shows up as a
++ * mismatched tag or a NULL lookup; KASAN additionally catches the UAF.  On
++ * success entries_used returns to its starting value.
++ */
++static int cpte_alloc_race_thread_fn(struct cpte_alloc_race_ctx *ctx)
++{
++	unsigned int iter, k;
++
++	for (iter = 0; iter < CPTE_ALLOC_RACE_ITERS; iter++) {
++		unsigned int nr = get_random_u32_below(64) + 1;
++		u32 cid0;
++
++		if (ctab_alloc_run(ctx->lruvec, CTAB_COLD, nr, GFP_KERNEL,
++				   &cid0)) {
++			atomic_inc(ctx->fail);
++			return 0;
++		}
++		for (k = 0; k < nr; k++) {
++			struct ctab_entry *e = ctab_lookup(cid0 + k);
++
++			if (!e) {
++				atomic_inc(ctx->fail);
++				return 0;
++			}
++			e->w0 = ctx->tag;
++		}
++		for (k = 0; k < nr; k++) {
++			struct ctab_entry *e = ctab_lookup(cid0 + k);
++
++			if (!e || e->w0 != ctx->tag) {
++				atomic_inc(ctx->fail);
++				return 0;
++			}
++		}
++		for (k = 0; k < nr; k++)
++			ctab_free(cid0 + k);
++	}
++	return 0;
++}
++
++/* Signals completion instead of being kthread_stop()ed; see cpte_ovf_thread(). */
++static int cpte_alloc_race_thread(void *arg)
++{
++	struct cpte_alloc_race_ctx *ctx = arg;
++	int ret = cpte_alloc_race_thread_fn(ctx);
++
++	if (atomic_dec_and_test(ctx->running))
++		complete(ctx->done);
++	return ret;
++}
++
++static void cpte_ctab_alloc_race(struct kunit *test)
++{
++	struct lruvec *lruvec;
++	struct task_struct *threads[CPTE_ALLOC_RACE_THREADS];
++	struct cpte_alloc_race_ctx ctx[CPTE_ALLOC_RACE_THREADS];
++	atomic_t fail = ATOMIC_INIT(0);
++	atomic_t running = ATOMIC_INIT(CPTE_ALLOC_RACE_THREADS);
++	DECLARE_COMPLETION_ONSTACK(done);
++	unsigned long entries_before;
++	unsigned int i;
++
++	if (!cpte_ctab_enabled()) {
++		kunit_skip(test, "cpte disabled (boot with cpte=on)");
++		return;
++	}
++
++	lruvec = cpte_root_lruvec();
++	entries_before = cpte_ctab_entries_used();
++
++	for (i = 0; i < CPTE_ALLOC_RACE_THREADS; i++) {
++		ctx[i].lruvec = lruvec;
++		ctx[i].tag = (u64)(i + 1) << 48;
++		ctx[i].fail = &fail;
++		ctx[i].running = &running;
++		ctx[i].done = &done;
++		threads[i] = kthread_run(cpte_alloc_race_thread, &ctx[i],
++					 "cpte-alloc-%u", i);
++		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, threads[i]);
++	}
++	wait_for_completion(&done);
++
++	KUNIT_ASSERT_EQ_MSG(test, atomic_read(&fail), 0,
++			    "alloc race detected overlap/UAF");
++
++	flush_work(&lruvec->cpte_lruvec_state.refill_work);
++	rcu_barrier();
++	KUNIT_EXPECT_EQ(test, cpte_ctab_entries_used(), entries_before);
++}
++
++/*
++ * The marked-folio gauge moves with the flag: +1 at the first mark and not at a second,
++ * -1 at a drop (not at a second), at an access hook's clear and at the free of a marked folio
++ * (cpte_attempted_freed, from __free_pages_prepare()).  Needs no cpte boot state.  A boot-time
++ * reclaim marking folios on the same node would move the gauge too; there is none at this point.
++ */
++static void cpte_marked_gauge(struct kunit *test)
++{
++	struct folio *folio = folio_alloc(GFP_KERNEL, 0);
++	unsigned long base, lbase;
++	struct lruvec *lruvec;
++	int nid;
++
++	KUNIT_ASSERT_NOT_NULL(test, folio);
++	nid = folio_nid(folio);
++	base = cpte_marked_node(nid);
++	/* An uncharged folio's share is the root's (the node's) lruvec, moved likewise. */
++	lruvec = mem_cgroup_lruvec(NULL, NODE_DATA(nid));
++	lbase = cpte_lruvec_marked(lruvec);
++
++	cpte_attempted_mark(folio);
++	KUNIT_EXPECT_TRUE(test, folio_test_cpte_attempted(folio));
++	KUNIT_EXPECT_EQ(test, cpte_marked_node(nid), base + 1);
++	KUNIT_EXPECT_EQ(test, cpte_lruvec_marked(lruvec), lbase + 1);
++	cpte_attempted_mark(folio);
++	KUNIT_EXPECT_EQ(test, cpte_marked_node(nid), base + 1);
++	cpte_attempted_drop(folio);
++	KUNIT_EXPECT_EQ(test, cpte_marked_node(nid), base);
++	KUNIT_EXPECT_EQ(test, cpte_lruvec_marked(lruvec), lbase);
++	cpte_attempted_drop(folio);
++	KUNIT_EXPECT_EQ(test, cpte_marked_node(nid), base);
++
++	cpte_attempted_mark(folio);
++	KUNIT_EXPECT_EQ(test, cpte_marked_node(nid), base + 1);
++	cpte_attempted_touch(folio, CPTE_ATT_ACCESSED);
++	KUNIT_EXPECT_FALSE(test, folio_test_cpte_attempted(folio));
++	KUNIT_EXPECT_EQ(test, cpte_marked_node(nid), base);
++	KUNIT_EXPECT_EQ(test, cpte_lruvec_marked(lruvec), lbase);
++
++	cpte_attempted_mark(folio);
++	KUNIT_EXPECT_EQ(test, cpte_marked_node(nid), base + 1);
++	folio_put(folio);
++	KUNIT_EXPECT_EQ(test, cpte_marked_node(nid), base);
++	KUNIT_EXPECT_EQ(test, cpte_lruvec_marked(lruvec), lbase);
++}
++
++static struct kunit_case cpte_ctab_test_cases[] = {
++	KUNIT_CASE(cpte_marked_gauge),
++	KUNIT_CASE(cpte_ctab_alloc_free),
++	KUNIT_CASE(cpte_ctab_overflow),
++	KUNIT_CASE(cpte_ctab_overflow_race),
++	KUNIT_CASE(cpte_ctab_ovf_lost_slot),
++	KUNIT_CASE(cpte_ctab_alloc_race),
++	KUNIT_CASE(cpte_ctab_single_freer),
++	KUNIT_CASE(cpte_ctab_mover),
++	KUNIT_CASE(cpte_ctab_lock_held_spin),
++	KUNIT_CASE(cpte_ctab_commit_held_spin),
++	KUNIT_CASE(cpte_ctab_commit_pin_in_spin),
++	KUNIT_CASE(cpte_ctab_commit_pin_at_release),
++	KUNIT_CASE(cpte_ctab_claim_false_exits),
++	KUNIT_CASE(cpte_ctab_claim_balance),
++	KUNIT_CASE(cpte_ctab_commit_pin_balance),
++	KUNIT_CASE(cpte_ctab_cid_range),
++	{}
++};
++
++static struct kunit_suite cpte_ctab_test_suite = {
++	.name = "cpte_ctab",
++	.test_cases = cpte_ctab_test_cases,
++};
++
++kunit_test_suite(cpte_ctab_test_suite);
++
++MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
++MODULE_DESCRIPTION("KUnit tests for the cpte ctab");
++MODULE_LICENSE("GPL");
+diff --git a/mm/cpte_spill_kunit.c b/mm/cpte_spill_kunit.c
+new file mode 100644
+index 000000000..7efa48546
+--- /dev/null
++++ b/mm/cpte_spill_kunit.c
+@@ -0,0 +1,2057 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * KUnit tests for the disk tier's data structures.
++ * Pure functions only: no cpte boot state is needed.
++ */
++#include <kunit/test.h>
++#include <linux/completion.h>
++#include <linux/mm.h>
++#include <linux/moduleparam.h>
++#include <linux/err.h>
++#include <linux/kthread.h>
++#include <linux/limits.h>
++#include <linux/memcontrol.h>
++#include <linux/random.h>
++#include <linux/sched/mm.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#include "cpte_internal.h"
++
++/* Every field at its limit survives the round trip, and each field decodes alone. */
++static void cpte_disk_word_limits(struct kunit *test)
++{
++	struct cpte_disk_loc max = {
++		.fchunk = CW0_D_NR_FCHUNKS - 1,
++		.segment = CW0_D_CHUNK_SEGS - 1,
++		.offset = CW0_D_SEG_BYTES - 1,
++		.clen = (1U << CW0_D_CLEN_BITS) - 1,
++		.raw = true,
++	};
++	unsigned long w = cpte_disk_encode(max);
++	struct cpte_disk_loc got = cpte_disk_decode(w);
++
++	KUNIT_EXPECT_EQ(test, got.fchunk, max.fchunk);
++	KUNIT_EXPECT_EQ(test, got.segment, max.segment);
++	KUNIT_EXPECT_EQ(test, got.offset, max.offset);
++	KUNIT_EXPECT_EQ(test, got.clen, max.clen);
++	KUNIT_EXPECT_EQ(test, got.raw, max.raw);
++	/* The word stays inside the 62-bit DISK layout (bits 62..63 are spare). */
++	KUNIT_EXPECT_EQ(test, w >> 62, 0UL);
++
++	/* A word of all ones decodes to every field's maximum, one field at a time. */
++	got = cpte_disk_decode(~0UL);
++	KUNIT_EXPECT_EQ(test, got.offset, (u32)(CW0_D_SEG_BYTES - 1));
++	KUNIT_EXPECT_EQ(test, got.segment, (u32)(CW0_D_CHUNK_SEGS - 1));
++	KUNIT_EXPECT_EQ(test, got.fchunk, (u32)(CW0_D_NR_FCHUNKS - 1));
++	KUNIT_EXPECT_EQ(test, got.clen, (u32)((1U << CW0_D_CLEN_BITS) - 1));
++	KUNIT_EXPECT_TRUE(test, got.raw);
++}
++
++/*
++ * The fchunk field is 16 bits.  Each id at the edges of the first and the last
++ * 1024-entry block and at the top of the range round-trips, with every other field
++ * at its limit or at zero; the spare bits 62..63 are refused.
++ */
++static void cpte_disk_word_fchunk_range(struct kunit *test)
++{
++	static const u32 ids[] = { 0, 1, 1023, 1024, CW0_D_NR_FCHUNKS - 1 };
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(ids); i++) {
++		struct cpte_disk_loc in[2] = {
++			{ .fchunk = ids[i], .segment = CW0_D_CHUNK_SEGS - 1,
++			  .offset = CW0_D_SEG_BYTES - 1, .clen = (1U << CW0_D_CLEN_BITS) - 1,
++			  .raw = true },
++			{ .fchunk = ids[i] },
++		};
++		unsigned int j;
++
++		for (j = 0; j < ARRAY_SIZE(in); j++) {
++			unsigned long w = cpte_disk_encode(in[j]);
++			struct cpte_disk_loc got = cpte_disk_decode(w);
++
++			KUNIT_EXPECT_TRUE(test, cpte_disk_word_ok(w));
++			KUNIT_EXPECT_EQ(test, got.fchunk, in[j].fchunk);
++			KUNIT_EXPECT_EQ(test, got.segment, in[j].segment);
++			KUNIT_EXPECT_EQ(test, got.offset, in[j].offset);
++			KUNIT_EXPECT_EQ(test, got.clen, in[j].clen);
++			KUNIT_EXPECT_EQ(test, got.raw, in[j].raw);
++			KUNIT_EXPECT_FALSE(test, cpte_disk_word_ok(w | BIT(62)));
++			KUNIT_EXPECT_FALSE(test, cpte_disk_word_ok(w | BIT(63)));
++		}
++	}
++	KUNIT_EXPECT_FALSE(test, cpte_disk_word_ok(~0UL));
++	KUNIT_EXPECT_TRUE(test, cpte_disk_word_ok(0));
++}
++
++/* Each field, alone, lands in its own bits and nowhere else. */
++static void cpte_disk_word_fields(struct kunit *test)
++{
++	struct cpte_disk_loc z = { 0 };
++	struct cpte_disk_loc one;
++	unsigned long w;
++
++	one = z;
++	one.offset = 1;
++	KUNIT_EXPECT_EQ(test, cpte_disk_encode(one), 1UL << CW0_D_OFF_SHIFT);
++	one = z;
++	one.segment = 1;
++	KUNIT_EXPECT_EQ(test, cpte_disk_encode(one), 1UL << CW0_D_SEG_SHIFT);
++	one = z;
++	one.fchunk = 1;
++	KUNIT_EXPECT_EQ(test, cpte_disk_encode(one), 1UL << CW0_D_FCHUNK_SHIFT);
++	one = z;
++	one.clen = 1;
++	KUNIT_EXPECT_EQ(test, cpte_disk_encode(one), 1UL << CW0_D_CLEN_SHIFT);
++	one = z;
++	one.raw = true;
++	w = cpte_disk_encode(one);
++	KUNIT_EXPECT_EQ(test, w, CW0_D_RAW);
++}
++
++/* A header written for an object reads back clean, for any cid and any size. */
++static void cpte_obj_hdr_roundtrip(struct kunit *test)
++{
++	u8 hdr[CPTE_OBJ_HDR_BYTES];
++	u8 *obj = kunit_kmalloc(test, 4104, GFP_KERNEL);
++	int i;
++
++	KUNIT_ASSERT_NOT_NULL(test, obj);
++	for (i = 0; i < 200; i++) {
++		u32 cid = get_random_u32();
++		u32 clen = 40 + get_random_u32_below(4104 - 40 + 1);
++		bool raw = get_random_u32_below(2);
++
++		get_random_bytes(obj, clen);
++		cpte_obj_hdr_write(hdr, cid, clen, raw, obj);
++		KUNIT_ASSERT_EQ_MSG(test, cpte_obj_hdr_check(hdr, cid, clen, raw, obj), 0,
++				    "round trip %d: cid %u clen %u", i, cid, clen);
++	}
++}
++
++/*
++ * One bit flipped in each checked field, or one payload byte, is -EIO: the
++ * cid, the clen and the crc in the header, and the object bytes.  The raw bit is
++ * not checked against the DISK word and is not tested here.
++ */
++static void cpte_obj_hdr_flips(struct kunit *test)
++{
++	u8 hdr[CPTE_OBJ_HDR_BYTES];
++	u8 *obj = kunit_kmalloc(test, 4104, GFP_KERNEL);
++	const u32 cid = 0x1234abcd;
++	const u32 clen = 1000;
++	u64 good;
++	int bit;
++
++	KUNIT_ASSERT_NOT_NULL(test, obj);
++	get_random_bytes(obj, clen);
++	cpte_obj_hdr_write(hdr, cid, clen, false, obj);
++	good = get_unaligned_le64(hdr);
++	KUNIT_ASSERT_EQ(test, cpte_obj_hdr_check(hdr, cid, clen, false, obj), 0);
++
++	for (bit = 0; bit < 32; bit += 13) {	/* cid */
++		u32 flipped = cid ^ (1U << bit);
++
++		put_unaligned_le64(good ^ (1ULL << bit), hdr);
++		KUNIT_EXPECT_EQ_MSG(test, cpte_obj_hdr_check(hdr, cid, clen, false, obj), -EIO,
++				    "cid bit %d (expected cid)", bit);
++		/*
++		 * The read path (cpte_stage_read) has no cid to compare with, so it
++		 * checks against the header's own cid: only the crc, which covers
++		 * the cid, can catch a changed cid there.
++		 */
++		KUNIT_EXPECT_EQ_MSG(test, cpte_obj_hdr_check(hdr, flipped, clen, false, obj), -EIO,
++				    "cid bit %d (the header's own cid)", bit);
++	}
++	for (bit = 32; bit < 49; bit += 5) {	/* clen */
++		put_unaligned_le64(good ^ (1ULL << bit), hdr);
++		KUNIT_EXPECT_EQ_MSG(test, cpte_obj_hdr_check(hdr, cid, clen, false, obj), -EIO,
++				    "clen bit %d", bit);
++	}
++	for (bit = 50; bit < 64; bit += 6) {	/* crc */
++		put_unaligned_le64(good ^ (1ULL << bit), hdr);
++		KUNIT_EXPECT_EQ_MSG(test, cpte_obj_hdr_check(hdr, cid, clen, false, obj), -EIO,
++				    "crc bit %d", bit);
++	}
++	put_unaligned_le64(good, hdr);
++	obj[0] ^= 1;				/* payload, first byte */
++	KUNIT_EXPECT_EQ(test, cpte_obj_hdr_check(hdr, cid, clen, false, obj), -EIO);
++	obj[0] ^= 1;
++	obj[clen - 1] ^= 0x80;			/* payload, last byte */
++	KUNIT_EXPECT_EQ(test, cpte_obj_hdr_check(hdr, cid, clen, false, obj), -EIO);
++	obj[clen - 1] ^= 0x80;			/* restore: the raw checks below need the payload */
++
++	/* The raw bit: the DISK word says raw, the header does not (or the reverse). */
++	put_unaligned_le64(good ^ (1ULL << 49), hdr);
++	KUNIT_EXPECT_EQ(test, cpte_obj_hdr_check(hdr, cid, clen, false, obj), -EIO);
++	KUNIT_EXPECT_EQ(test, cpte_obj_hdr_check(hdr, cid, clen, true, obj), 0);
++	put_unaligned_le64(good, hdr);
++	KUNIT_EXPECT_EQ(test, cpte_obj_hdr_check(hdr, cid, clen, false, obj), 0);
++}
++
++/* The flags field of a segment word, read through the table (the test's view). */
++static enum cpte_seg_state test_flags(struct cpte_fchunk *fc, u32 seg)
++{
++	return (fc->segtab[seg] >> CPTE_SEG_FLAGS_SHIFT) & 0xff;
++}
++
++/* FREE count checked against a scan of the table: they must agree at rest. */
++static u32 test_scan_free(struct cpte_fchunk *fc)
++{
++	u32 seg, n = 0;
++
++	for (seg = 0; seg < CPTE_SEG_NR; seg++)
++		if (test_flags(fc, seg) == CPTE_SEG_FREE)
++			n++;
++	return n;
++}
++
++/*
++ * The lifecycle: alloc gives the lowest free segment; a segment with live data
++ * stays IN_FLIGHT or FULL until live reaches 0, and only then is FREE again.
++ */
++static void cpte_seg_lifecycle(struct kunit *test)
++{
++	struct cpte_fchunk *fc = cpte_fchunk_new(0, CPTE_SEG_NR);
++	int seg;
++
++	KUNIT_ASSERT_NOT_NULL(test, fc);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), CPTE_SEG_NR);
++
++	seg = cpte_seg_alloc(fc);
++	KUNIT_ASSERT_EQ(test, seg, 0);
++	KUNIT_EXPECT_EQ(test, test_flags(fc, 0), CPTE_SEG_OPEN);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), CPTE_SEG_NR - 1);
++
++	/* OPEN never frees, even at live 0: an open segment still takes objects. */
++	cpte_seg_live_add(fc, 0, 100);
++	cpte_seg_live_sub(fc, 0, 100, NULL);
++	KUNIT_EXPECT_EQ(test, test_flags(fc, 0), CPTE_SEG_OPEN);
++
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 0, CPTE_SEG_OPEN, CPTE_SEG_IN_FLIGHT));
++	cpte_seg_live_add(fc, 0, 200);
++	cpte_seg_live_sub(fc, 0, 200, NULL);
++	KUNIT_EXPECT_EQ(test, test_flags(fc, 0), CPTE_SEG_IN_FLIGHT);
++
++	/* Written with live data: FULL, not FREE. */
++	cpte_seg_live_add(fc, 0, 200);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 0, CPTE_SEG_IN_FLIGHT, CPTE_SEG_FULL));
++	KUNIT_EXPECT_EQ(test, test_flags(fc, 0), CPTE_SEG_FULL);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), CPTE_SEG_NR - 1);
++
++	/* The last live object goes: FULL -> FREE, and nr_free comes back. */
++	cpte_seg_live_sub(fc, 0, 200, NULL);
++	KUNIT_EXPECT_EQ(test, test_flags(fc, 0), CPTE_SEG_FREE);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), CPTE_SEG_NR);
++	KUNIT_EXPECT_EQ(test, test_scan_free(fc), (u32)CPTE_SEG_NR);
++	/* Reuse bumps the generation. */
++	KUNIT_EXPECT_EQ(test, cpte_seg_alloc(fc), 0);
++	KUNIT_EXPECT_EQ(test, fc->segtab[0] >> CPTE_SEG_GEN_SHIFT, 2U);
++	cpte_fchunk_free(fc);
++}
++
++/* A segment sealed with no live data goes FREE at once; a BAD one is not reused. */
++static void cpte_seg_zero_and_bad(struct kunit *test)
++{
++	struct cpte_fchunk *fc = cpte_fchunk_new(0, CPTE_SEG_NR);
++	int seg;
++
++	KUNIT_ASSERT_NOT_NULL(test, fc);
++	seg = cpte_seg_alloc(fc);
++	KUNIT_ASSERT_EQ(test, seg, 0);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 0, CPTE_SEG_OPEN, CPTE_SEG_IN_FLIGHT));
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 0, CPTE_SEG_IN_FLIGHT, CPTE_SEG_FULL));
++	KUNIT_EXPECT_EQ(test, test_flags(fc, 0), CPTE_SEG_FREE);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), CPTE_SEG_NR);
++
++	KUNIT_EXPECT_EQ(test, cpte_seg_alloc(fc), 0);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 0, CPTE_SEG_OPEN, CPTE_SEG_IN_FLIGHT));
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 0, CPTE_SEG_IN_FLIGHT, CPTE_SEG_BAD));
++	KUNIT_EXPECT_EQ(test, test_flags(fc, 0), CPTE_SEG_BAD);
++	/* The next allocation skips the BAD segment. */
++	KUNIT_EXPECT_EQ(test, cpte_seg_alloc(fc), 1);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), CPTE_SEG_NR - 2);
++	cpte_fchunk_free(fc);
++}
++
++/*
++ * A quarantined segment (a crc failure) is freed with its data, and its reuse is a new
++ * generation with new data.  The quarantine bit must not outlive the segment: else the reused
++ * segment is never a victim and stays counted as quarantined.
++ */
++static void cpte_seg_quarantine_reuse(struct kunit *test)
++{
++	struct cpte_fchunk *fc = cpte_fchunk_new(0, CPTE_SEG_NR);
++
++	KUNIT_ASSERT_NOT_NULL(test, fc);
++	KUNIT_ASSERT_EQ(test, cpte_seg_alloc(fc), 0);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 0, CPTE_SEG_OPEN, CPTE_SEG_IN_FLIGHT));
++	cpte_seg_live_add(fc, 0, 200);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 0, CPTE_SEG_IN_FLIGHT, CPTE_SEG_FULL));
++	set_bit(0, fc->gc_bad);	/* cpte_gc_quarantine(): a victim's object failed its crc */
++	cpte_seg_live_sub(fc, 0, 200, NULL);
++	KUNIT_ASSERT_EQ(test, test_flags(fc, 0), CPTE_SEG_FREE);
++	KUNIT_EXPECT_EQ(test, cpte_seg_alloc(fc), 0);
++	KUNIT_EXPECT_FALSE(test, test_bit(0, fc->gc_bad));
++	cpte_fchunk_free(fc);
++}
++
++/* The chunk's own counts through the predicates, as the sizing tick reads them. */
++static bool test_chunk_empty(struct cpte_fchunk *fc)
++{
++	return cpte_chunk_empty(atomic_read(&fc->nr_free), cpte_fchunk_bad_dead(fc), fc->nr_segs);
++}
++
++static bool test_cons_cand(struct cpte_fchunk *fc)
++{
++	return cpte_cons_cand(atomic_read(&fc->nr_free), cpte_fchunk_bad_dead(fc), fc->nr_segs,
++			      atomic_read(&fc->nr_bad_live), false);
++}
++
++/*
++ * nr_bad counts the segments below nr_segs that moved to BAD, and a BAD segment
++ * is dead (empty for the shrink and the drain's end) only once it has no live object.  The slots
++ * past nr_segs are BAD from the start and count in neither.  A BAD segment is never reused.
++ */
++static void cpte_seg_bad_dead_count(struct kunit *test)
++{
++	struct cpte_fchunk *fc = cpte_fchunk_new(0, 8);
++
++	KUNIT_ASSERT_NOT_NULL(test, fc);
++	/* Fresh: the 4088 slots past nr_segs are BAD, and not counted. */
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), 8);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_bad), 0);
++	KUNIT_EXPECT_EQ(test, cpte_fchunk_bad_dead(fc), 0);
++	KUNIT_EXPECT_EQ(test, test_flags(fc, 8), CPTE_SEG_BAD);
++	KUNIT_EXPECT_TRUE(test, test_chunk_empty(fc));
++
++	/* Case 1: a failed write that keeps live objects (a kept buffer): not dead. */
++	KUNIT_ASSERT_EQ(test, cpte_seg_alloc(fc), 0);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 0, CPTE_SEG_OPEN, CPTE_SEG_IN_FLIGHT));
++	cpte_seg_live_add(fc, 0, 200);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 0, CPTE_SEG_IN_FLIGHT, CPTE_SEG_BAD));
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_bad), 1);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_bad_live), 1);
++	KUNIT_EXPECT_EQ(test, cpte_fchunk_bad_dead(fc), 0);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), 7);
++	KUNIT_EXPECT_FALSE(test, test_chunk_empty(fc));
++	KUNIT_EXPECT_FALSE(test, test_cons_cand(fc));
++
++	/* Case 2: its last live object goes (rescued or freed): BAD stays, and is dead. */
++	cpte_seg_live_sub(fc, 0, 200, NULL);
++	KUNIT_EXPECT_EQ(test, test_flags(fc, 0), CPTE_SEG_BAD);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_bad_live), 0);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_bad), 1);
++	KUNIT_EXPECT_EQ(test, cpte_fchunk_bad_dead(fc), 1);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), 7);
++	KUNIT_EXPECT_TRUE(test, test_chunk_empty(fc));
++	KUNIT_EXPECT_EQ(test, cpte_chunk_used(7, 1, 8), 0U);
++	KUNIT_EXPECT_FALSE(test, test_cons_cand(fc));
++
++	/* A failed spill write: BAD at live 0 straight from the write. */
++	KUNIT_ASSERT_EQ(test, cpte_seg_alloc(fc), 1);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 1, CPTE_SEG_OPEN, CPTE_SEG_IN_FLIGHT));
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 1, CPTE_SEG_IN_FLIGHT, CPTE_SEG_BAD));
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_bad), 2);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_bad_live), 0);
++	KUNIT_EXPECT_EQ(test, cpte_fchunk_bad_dead(fc), 2);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), 6);
++	KUNIT_EXPECT_TRUE(test, test_chunk_empty(fc));
++
++	/* No reuse: the next segment is 2, and a FULL one makes the chunk a candidate. */
++	KUNIT_ASSERT_EQ(test, cpte_seg_alloc(fc), 2);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 2, CPTE_SEG_OPEN, CPTE_SEG_IN_FLIGHT));
++	cpte_seg_live_add(fc, 2, 50);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, 2, CPTE_SEG_IN_FLIGHT, CPTE_SEG_FULL));
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), 5);
++	KUNIT_EXPECT_EQ(test, cpte_fchunk_bad_dead(fc), 2);
++	KUNIT_EXPECT_FALSE(test, test_chunk_empty(fc));
++	KUNIT_EXPECT_EQ(test, cpte_chunk_used(5, 2, 8), 1U);
++	KUNIT_EXPECT_TRUE(test, test_cons_cand(fc));
++	cpte_seg_live_sub(fc, 2, 50, NULL);
++	KUNIT_EXPECT_EQ(test, test_flags(fc, 2), CPTE_SEG_FREE);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), 6);
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_bad), 2);
++	KUNIT_EXPECT_TRUE(test, test_chunk_empty(fc));
++	KUNIT_EXPECT_FALSE(test, test_cons_cand(fc));
++	cpte_fchunk_free(fc);
++}
++
++/*
++ * The predicates' table for a 16 MiB chunk (255 segments).  A chunk whose only
++ * used segment is a dead BAD one is empty and no consolidator candidate, also once its skip has
++ * expired; a BAD segment with live keeps it from both.
++ */
++static void cpte_cons_cand_bad(struct kunit *test)
++{
++	static const struct {
++		int nr_free, dead, bad_live;
++		bool skip, empty, cand;
++		int used;	/* -1: not asked (a count out of range) */
++	} t[] = {
++		{ 255, 0, 0, false, true, false, 0 },
++		{ 254, 1, 0, false, true, false, 0 },	/* the skip expired */
++		{ 254, 1, 0, true, true, false, 0 },
++		{ 250, 1, 0, false, false, true, 4 },
++		{ 254, 0, 1, false, false, false, 1 },	/* a BAD segment with live */
++		{ 249, 1, 1, false, false, false, 5 },
++		{ 0, 255, 0, false, true, false, 0 },
++		{ -1, 0, 0, false, false, false, -1 },
++		{ 254, 2, 0, false, false, false, -1 },	/* an over-count */
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(t); i++) {
++		int nr_free = t[i].nr_free, dead = t[i].dead;
++
++		KUNIT_EXPECT_EQ_MSG(test, cpte_chunk_empty(nr_free, dead, 255), t[i].empty,
++				    "row %u", i);
++		KUNIT_EXPECT_EQ_MSG(test,
++				    cpte_cons_cand(nr_free, dead, 255, t[i].bad_live, t[i].skip),
++				    t[i].cand, "row %u", i);
++		if (t[i].used >= 0)
++			KUNIT_EXPECT_EQ_MSG(test, cpte_chunk_used(nr_free, dead, 255),
++					    (u32)t[i].used, "row %u", i);
++	}
++}
++
++struct seg_race {
++	struct cpte_fchunk *fc;
++	u32 segs[64];
++	struct completion done;
++};
++
++/* Random add/sub pairs on the race segments.  The thread exits by itself. */
++static int seg_race_thread(void *arg)
++{
++	struct seg_race *r = arg;
++	unsigned int i;
++
++	for (i = 0; i < 2000; i++) {
++		u32 seg = r->segs[get_random_u32_below(ARRAY_SIZE(r->segs))];
++		unsigned int bytes = 1 + get_random_u32_below(64);
++
++		cpte_seg_live_add(r->fc, seg, bytes);
++		cpte_seg_live_sub(r->fc, seg, bytes, NULL);
++	}
++	complete(&r->done);
++	return 0;
++}
++
++/*
++ * Eight threads add and remove live bytes on 64 IN_FLIGHT segments, each
++ * segment keeping a base object so no segment frees during the race.  At rest
++ * nr_free is NR - 64; then the base objects go and every segment is FREE again,
++ * nr_free matches a scan, and no thread's pair left live bytes behind.
++ */
++static void cpte_seg_race(struct kunit *test)
++{
++	struct seg_race r = { 0 };
++	struct cpte_fchunk *fc = cpte_fchunk_new(0, CPTE_SEG_NR);
++	int i;
++	u32 seg;
++
++	KUNIT_ASSERT_NOT_NULL(test, fc);
++	r.fc = fc;
++	init_completion(&r.done);
++	for (i = 0; i < ARRAY_SIZE(r.segs); i++) {
++		int s = cpte_seg_alloc(fc);
++
++		KUNIT_ASSERT_GE(test, s, 0);
++		r.segs[i] = s;
++		cpte_seg_live_add(fc, s, CPTE_SEG_UNIT);	/* the base object */
++		KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, s, CPTE_SEG_OPEN, CPTE_SEG_IN_FLIGHT));
++	}
++
++	for (i = 0; i < 8; i++)
++		KUNIT_ASSERT_FALSE(test, IS_ERR(kthread_run(seg_race_thread, &r,
++							    "cpte-seg-race-%d", i)));
++	for (i = 0; i < 8; i++)
++		wait_for_completion(&r.done);
++
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), CPTE_SEG_NR - 64);
++
++	for (i = 0; i < ARRAY_SIZE(r.segs); i++) {
++		seg = r.segs[i];
++		KUNIT_ASSERT_TRUE(test, cpte_seg_move(fc, seg, CPTE_SEG_IN_FLIGHT, CPTE_SEG_FULL));
++		KUNIT_EXPECT_EQ(test, test_flags(fc, seg), CPTE_SEG_FULL);
++		cpte_seg_live_sub(fc, seg, CPTE_SEG_UNIT, NULL);
++		KUNIT_EXPECT_EQ(test, test_flags(fc, seg), CPTE_SEG_FREE);
++	}
++	KUNIT_EXPECT_EQ(test, atomic_read(&fc->nr_free), CPTE_SEG_NR);
++	KUNIT_EXPECT_EQ(test, test_scan_free(fc), (u32)CPTE_SEG_NR);
++	cpte_fchunk_free(fc);
++}
++
++/* A node-0 staging setup with a fresh chunk registered as id 0. */
++static struct cpte_fchunk *stage_setup(struct kunit *test)
++{
++	struct cpte_fchunk *fc;
++
++	if (!cpte_ctab_enabled())
++		kunit_skip(test, "cpte disabled (boot with cpte=on)");
++	KUNIT_ASSERT_EQ(test, cpte_spill_node_init(0), 0);
++	fc = cpte_fchunk_new(0, CPTE_SEG_NR);
++	KUNIT_ASSERT_NOT_NULL(test, fc);
++	KUNIT_ASSERT_EQ(test, cpte_fchunk_register(fc), 0);
++	return fc;
++}
++
++/*
++ * Unregister before the free: the debugfs file and stage_open read the table,
++ * so a freed chunk left registered is a use-after-free (KASAN).
++ * A file chunk's detach must do the same.
++ *
++ * The unregister only unpublishes: a walker under rcu_read_lock (cpte_spill_totals)
++ * may still hold the pointer it loaded before the erase.  Wait for a grace period,
++ * as cpte_file.c's detach does (synchronize_rcu() before cpte_fchunk_free()).
++ */
++static void stage_teardown(struct cpte_fchunk *fc)
++{
++	cpte_fchunk_unregister(fc->id);
++	synchronize_rcu();
++	cpte_fchunk_free(fc);
++}
++
++/*
++ * Objects of random sizes fill one buffer until -ENOSPC.  After the seal every
++ * one reads back exact, and at least one straddles a page boundary inside the
++ * buffer.
++ */
++static void cpte_stage_fill_readback(struct kunit *test)
++{
++	struct cpte_fchunk *fc = stage_setup(test);
++	struct cpte_stage *b;
++	u8 *src = kunit_kmalloc(test, CPTE_STAGE_BYTES, GFP_KERNEL);
++	u8 *dst = kunit_kmalloc(test, 4104, GFP_KERNEL);
++	unsigned long *dw = kunit_kcalloc(test, 128, sizeof(*dw), GFP_KERNEL);
++	u32 *src_off = kunit_kcalloc(test, 128, sizeof(*src_off), GFP_KERNEL);
++	u32 *len = kunit_kcalloc(test, 128, sizeof(*len), GFP_KERNEL);
++	bool straddle = false;
++	u32 n = 0, pos = 0;
++	u32 i;
++
++	KUNIT_ASSERT_NOT_NULL(test, src);
++	KUNIT_ASSERT_NOT_NULL(test, dst);
++	KUNIT_ASSERT_NOT_NULL(test, dw);
++	KUNIT_ASSERT_NOT_NULL(test, src_off);
++	KUNIT_ASSERT_NOT_NULL(test, len);
++	b = cpte_stage_open(0);
++	KUNIT_ASSERT_NOT_NULL(test, b);
++	while (n < 128) {
++		u32 clen = 40 + get_random_u32_below(4104 - 40 + 1);
++		long w;
++
++		if (pos + clen > CPTE_STAGE_BYTES)
++			break;
++		get_random_bytes(src + pos, clen);
++		w = cpte_stage_append_direct(b, 0x1000 + n, false, src + pos, clen);
++		if (w == -ENOSPC)
++			break;
++		KUNIT_ASSERT_GE_MSG(test, w, 0, "append %u", n);
++		dw[n] = w;
++		src_off[n] = pos;
++		len[n] = clen;
++		n++;
++		pos += clen;
++	}
++	KUNIT_ASSERT_GT(test, n, 1U);
++	KUNIT_ASSERT_EQ(test, cpte_stage_seal(b), 0);
++
++	for (i = 0; i < n; i++) {
++		struct cpte_disk_loc loc = cpte_disk_decode(dw[i]);
++
++		KUNIT_ASSERT_EQ_MSG(test, cpte_stage_read(b, 0x1000 + i, dw[i], dst), 0,
++				    "read %u", i);
++		KUNIT_EXPECT_EQ_MSG(test, memcmp(dst, src + src_off[i], len[i]), 0,
++				    "object %u differs", i);
++		if (loc.offset / PAGE_SIZE !=
++		    (loc.offset + CPTE_OBJ_HDR_BYTES + len[i] - 1) / PAGE_SIZE)
++			straddle = true;
++	}
++	KUNIT_EXPECT_TRUE_MSG(test, straddle, "no object straddles a page in the buffer");
++	cpte_stage_complete(b);
++	stage_teardown(fc);
++}
++
++/* An object in an OPEN buffer reads back exact: the reference is taken at open. */
++static void cpte_stage_read_open(struct kunit *test)
++{
++	struct cpte_fchunk *fc = stage_setup(test);
++	struct cpte_stage *b;
++	u8 src[300], dst[300];
++	long w;
++
++	get_random_bytes(src, sizeof(src));
++	b = cpte_stage_open(0);
++	KUNIT_ASSERT_NOT_NULL(test, b);
++	w = cpte_stage_append_direct(b, 0x55, false, src, sizeof(src));
++	KUNIT_ASSERT_GE(test, w, 0);
++	KUNIT_EXPECT_EQ(test, cpte_stage_read(b, 0x55, w, dst), 0);
++	KUNIT_EXPECT_EQ(test, memcmp(dst, src, sizeof(src)), 0);
++	KUNIT_ASSERT_EQ(test, cpte_stage_seal(b), 0);
++	cpte_stage_complete(b);
++	stage_teardown(fc);
++}
++
++/* Once the last reader and the writer are gone, a read gets -EAGAIN, not data. */
++static void cpte_stage_read_after_free(struct kunit *test)
++{
++	struct cpte_fchunk *fc = stage_setup(test);
++	struct cpte_stage *b;
++	u8 src[100], dst[100];
++	long w;
++
++	get_random_bytes(src, sizeof(src));
++	b = cpte_stage_open(0);
++	KUNIT_ASSERT_NOT_NULL(test, b);
++	w = cpte_stage_append_direct(b, 0x77, false, src, sizeof(src));
++	KUNIT_ASSERT_GE(test, w, 0);
++	KUNIT_ASSERT_EQ(test, cpte_stage_seal(b), 0);
++	KUNIT_ASSERT_EQ(test, cpte_stage_read(b, 0x77, w, dst), 0);
++	cpte_stage_complete(b);
++	KUNIT_EXPECT_EQ(test, cpte_stage_read(b, 0x77, w, dst), -EAGAIN);
++	stage_teardown(fc);
++}
++
++#define RACE_OBJS	8
++#define RACE_LEN	300
++#define RACE_GENS	200
++
++struct stage_race {
++	struct cpte_stage *cur;		/* the buffer of the current generation */
++	unsigned long dw[RACE_OBJS];	/* the same in every generation */
++	u8 *src;			/* RACE_OBJS payloads, identical each time */
++	bool stop;
++	atomic_t bad;
++	struct completion done;
++};
++
++/*
++ * A reader takes any object from the current buffer.  A read returns the exact
++ * payload or -EAGAIN; anything else counts as bad.  The thread exits by itself.
++ */
++static int stage_race_reader(void *arg)
++{
++	struct stage_race *r = arg;
++
++	while (!READ_ONCE(r->stop)) {
++		struct cpte_stage *b = READ_ONCE(r->cur);
++		u32 i = get_random_u32_below(RACE_OBJS);
++		u8 dst[RACE_LEN];
++		int rc = cpte_stage_read(b, 0x3000 + i, r->dw[i], dst);
++
++		if (rc == 0) {
++			if (memcmp(dst, r->src + i * RACE_LEN, RACE_LEN))
++				atomic_inc(&r->bad);
++		} else if (rc != -EAGAIN) {
++			atomic_inc(&r->bad);
++		}
++		cond_resched();
++	}
++	complete(&r->done);
++	return 0;
++}
++
++/*
++ * Eight readers read the buffer while the writer opens, fills, seals and
++ * completes RACE_GENS generations.  Every read is exact or -EAGAIN.
++ */
++static void cpte_stage_readers_race(struct kunit *test)
++{
++	struct cpte_fchunk *fc = stage_setup(test);
++	struct stage_race *r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
++	u32 g, i;
++	int t;
++
++	KUNIT_ASSERT_NOT_NULL(test, r);
++	r->src = kunit_kmalloc(test, RACE_OBJS * RACE_LEN, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, r->src);
++	get_random_bytes(r->src, RACE_OBJS * RACE_LEN);
++	init_completion(&r->done);
++
++	for (g = 0; g < RACE_GENS; g++) {
++		struct cpte_stage *b;
++
++		/* With four buffers and readers still in one, open can be busy briefly. */
++		while (!(b = cpte_stage_open(0)))
++			cond_resched();
++		for (i = 0; i < RACE_OBJS; i++) {
++			long w = cpte_stage_append_direct(b, 0x3000 + i, false,
++						   r->src + i * RACE_LEN, RACE_LEN);
++
++			KUNIT_ASSERT_GE(test, w, 0);
++			if (g == 0)
++				r->dw[i] = w;
++		}
++		KUNIT_ASSERT_EQ(test, cpte_stage_seal(b), 0);
++		WRITE_ONCE(r->cur, b);
++		if (g == 0)
++			for (t = 0; t < 8; t++)
++				KUNIT_ASSERT_FALSE(test, IS_ERR(kthread_run(stage_race_reader, r,
++									    "cpte-stage-%d", t)));
++		cpte_stage_complete(b);
++	}
++
++	WRITE_ONCE(r->stop, true);
++	for (t = 0; t < 8; t++)
++		wait_for_completion(&r->done);
++	KUNIT_EXPECT_EQ_MSG(test, atomic_read(&r->bad), 0,
++			    "reads that were neither exact nor -EAGAIN");
++	stage_teardown(fc);
++}
++
++/*
++ * Two registered chunks: when the first has no free segment, stage_open takes
++ * its segment from the second.  The first is exhausted through the table, so
++ * the buffer's chunk is the second.
++ */
++static void cpte_stage_two_chunks(struct kunit *test)
++{
++	struct cpte_fchunk *fc0 = stage_setup(test);
++	struct cpte_fchunk *fc1 = cpte_fchunk_new(1, CPTE_SEG_NR);
++	struct cpte_stage *b;
++	u8 src[64];
++	int seg;
++
++	KUNIT_ASSERT_NOT_NULL(test, fc1);
++	KUNIT_ASSERT_EQ(test, cpte_fchunk_register(fc1), 0);
++	get_random_bytes(src, sizeof(src));
++
++	while ((seg = cpte_seg_alloc(fc0)) >= 0)
++		;
++	KUNIT_ASSERT_EQ(test, seg, -ENOSPC);
++	KUNIT_ASSERT_EQ(test, atomic_read(&fc0->nr_free), 0);
++
++	b = cpte_stage_open(0);
++	KUNIT_ASSERT_NOT_NULL(test, b);
++	KUNIT_EXPECT_PTR_EQ(test, b->fc, fc1);
++	KUNIT_EXPECT_GE(test, cpte_stage_append_direct(b, 0x66, false, src, sizeof(src)), 0L);
++	KUNIT_ASSERT_EQ(test, cpte_stage_seal(b), 0);
++	cpte_stage_complete(b);
++
++	stage_teardown(fc1);
++	stage_teardown(fc0);
++}
++
++/*
++ * ABA: the buffer is freed and reopened for another segment, and an object is
++ * appended at the same offset.  The old DISK word must read -EAGAIN, not the
++ * new bytes (the identity check runs before the header check).
++ */
++static void cpte_stage_read_aba_test(struct kunit *test)
++{
++	struct cpte_fchunk *fc = stage_setup(test);
++	struct cpte_stage *b1, *b2;
++	struct cpte_disk_loc l1, l2;
++	u8 old[100], new[100], dst[100];
++	long w1, w2;
++
++	get_random_bytes(old, sizeof(old));
++	get_random_bytes(new, sizeof(new));
++	b1 = cpte_stage_open(0);
++	KUNIT_ASSERT_NOT_NULL(test, b1);
++	w1 = cpte_stage_append_direct(b1, 0x77, false, old, sizeof(old));
++	KUNIT_ASSERT_GE(test, w1, 0);
++	KUNIT_ASSERT_EQ(test, cpte_stage_seal(b1), 0);
++	cpte_stage_complete(b1);
++	KUNIT_ASSERT_EQ(test, cpte_stage_read(b1, 0x77, w1, dst), -EAGAIN);
++
++	/* Reopen: the lowest FREE buffer, which is b1 when every buffer was free. */
++	b2 = cpte_stage_open(0);
++	KUNIT_ASSERT_NOT_NULL(test, b2);
++	KUNIT_EXPECT_PTR_EQ(test, b2, b1);
++	w2 = cpte_stage_append_direct(b2, 0x99, false, new, sizeof(new));
++	KUNIT_ASSERT_GE(test, w2, 0);
++	l1 = cpte_disk_decode(w1);
++	l2 = cpte_disk_decode(w2);
++	KUNIT_EXPECT_EQ(test, l2.offset, l1.offset);
++	KUNIT_EXPECT_NE(test, l2.segment, l1.segment);
++	KUNIT_ASSERT_EQ(test, cpte_stage_seal(b2), 0);
++
++	KUNIT_EXPECT_EQ(test, cpte_stage_read(b2, 0x77, w1, dst), -EAGAIN);
++	KUNIT_ASSERT_EQ(test, cpte_stage_read(b2, 0x99, w2, dst), 0);
++	KUNIT_EXPECT_EQ(test, memcmp(dst, new, sizeof(new)), 0);
++	cpte_stage_complete(b2);
++	stage_teardown(fc);
++}
++
++/*
++ * The same (fchunk, segment) at two generations.  Buffer b1 keeps a reader
++ * reference (a reader in flight, as a completion holds it) after its segment went
++ * FREE; the segment is handed to b2 at the next generation, and b2 appends an object
++ * with the same cid at offset 0.  A read through b1 must not serve b1's old bytes:
++ * the generation check refuses it (-EAGAIN), and the read through b2 gets the object.
++ */
++static void cpte_stage_read_same_seg_gen_test(struct kunit *test)
++{
++	struct cpte_fchunk *fc = stage_setup(test);
++	struct cpte_stage *b1, *b2;
++	struct cpte_disk_loc l;
++	u8 old[100], new[100], dst[100];
++	long w1, w2;
++	u32 seg;
++
++	get_random_bytes(old, sizeof(old));
++	get_random_bytes(new, sizeof(new));
++	b1 = cpte_stage_open(0);
++	KUNIT_ASSERT_NOT_NULL(test, b1);
++	seg = b1->seg;
++	w1 = cpte_stage_append_direct(b1, 0x77, false, old, sizeof(old));
++	KUNIT_ASSERT_GE(test, w1, 0);
++	KUNIT_ASSERT_EQ(test, cpte_stage_seal(b1), 0);
++	/* A reader in flight holds b1 across its segment's FREE (the completion's hold). */
++	atomic_inc(&b1->readers);
++	cpte_stage_complete(b1);
++	cpte_seg_live_sub(fc, seg, CPTE_OBJ_HDR_BYTES + sizeof(old), NULL);
++
++	/* The segment is FREE with b1 still on it; b2 takes it at the next generation. */
++	b2 = cpte_stage_open(0);
++	KUNIT_ASSERT_NOT_NULL(test, b2);
++	KUNIT_ASSERT_EQ(test, b2->seg, seg);
++	KUNIT_EXPECT_NE(test, (unsigned int)b2->gen, (unsigned int)b1->gen);
++	w2 = cpte_stage_append_direct(b2, 0x77, false, new, sizeof(new));
++	KUNIT_ASSERT_GE(test, w2, 0);
++	l = cpte_disk_decode(w2);
++	KUNIT_EXPECT_EQ(test, l.offset, cpte_disk_decode(w1).offset);
++	KUNIT_ASSERT_EQ(test, cpte_stage_seal(b2), 0);
++
++	/* b1 names the segment, but not this generation: refused, not its old bytes. */
++	KUNIT_EXPECT_EQ(test, cpte_stage_read(b1, 0x77, w2, dst), -EAGAIN);
++	/* b2 holds the object of the current generation. */
++	KUNIT_ASSERT_EQ(test, cpte_stage_read(b2, 0x77, w2, dst), 0);
++	KUNIT_EXPECT_EQ(test, memcmp(dst, new, sizeof(new)), 0);
++
++	cpte_stage_complete(b2);
++	/* Release b1's reader reference: its last reader frees it. */
++	cpte_stage_complete(b1);
++	stage_teardown(fc);
++}
++
++/*
++ * A segment's identity names the chunk instance.  Chunk A at id 0 has segment 0
++ * FULL, and is freed; chunk B attaches at id 0 (ids are reused).  Both segments are generation 1,
++ * so only the sequence tells them apart: a reader that holds A's identity must not match B's.
++ */
++static void cpte_seg_id_instance(struct kunit *test)
++{
++	struct cpte_fchunk *a, *b;
++	u32 seq_a = 0, seq_b = 0;
++	int ga, gb;
++
++	a = stage_setup(test);
++	KUNIT_ASSERT_EQ(test, cpte_seg_alloc(a), 0);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(a, 0, CPTE_SEG_OPEN, CPTE_SEG_IN_FLIGHT));
++	cpte_seg_live_add(a, 0, 200);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(a, 0, CPTE_SEG_IN_FLIGHT, CPTE_SEG_FULL));
++	ga = cpte_seg_full_id(0, 0, &seq_a);
++	KUNIT_ASSERT_EQ(test, ga, 1);
++	KUNIT_ASSERT_NE(test, seq_a, 0U);
++	cpte_seg_live_sub(a, 0, 200, NULL);
++	stage_teardown(a);
++
++	b = cpte_fchunk_new(0, CPTE_SEG_NR);
++	KUNIT_ASSERT_NOT_NULL(test, b);
++	KUNIT_ASSERT_EQ(test, cpte_fchunk_register(b), 0);
++	KUNIT_ASSERT_EQ(test, cpte_seg_alloc(b), 0);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(b, 0, CPTE_SEG_OPEN, CPTE_SEG_IN_FLIGHT));
++	cpte_seg_live_add(b, 0, 200);
++	KUNIT_ASSERT_TRUE(test, cpte_seg_move(b, 0, CPTE_SEG_IN_FLIGHT, CPTE_SEG_FULL));
++	gb = cpte_seg_full_id(0, 0, &seq_b);
++	KUNIT_EXPECT_EQ(test, gb, ga);
++	KUNIT_EXPECT_NE(test, seq_b, seq_a);
++	cpte_seg_live_sub(b, 0, 200, NULL);
++	stage_teardown(b);
++}
++
++/* An object read with the wrong cid is -EIO: the header is not this entry's. */
++static void cpte_stage_read_wrong_cid(struct kunit *test)
++{
++	struct cpte_fchunk *fc = stage_setup(test);
++	struct cpte_stage *b;
++	u8 src[64], dst[64];
++	long w;
++
++	get_random_bytes(src, sizeof(src));
++	b = cpte_stage_open(0);
++	KUNIT_ASSERT_NOT_NULL(test, b);
++	w = cpte_stage_append_direct(b, 0x42, false, src, sizeof(src));
++	KUNIT_ASSERT_GE(test, w, 0);
++	KUNIT_ASSERT_EQ(test, cpte_stage_seal(b), 0);
++	KUNIT_EXPECT_EQ(test, cpte_stage_read(b, 0x43, w, dst), -EIO);
++	KUNIT_EXPECT_EQ(test, cpte_stage_read(b, 0x42, w, dst), 0);
++	cpte_stage_complete(b);
++	stage_teardown(fc);
++}
++
++/*
++ * lookup_read finds the buffer that holds an object by (chunk, segment), in
++ * each of two buffers.  Both are node 0's: this VM has one node, so the
++ * second node's buffers are not exercised.  A DISK word whose segment no
++ * buffer holds is -EAGAIN.
++ */
++static void cpte_stage_lookup(struct kunit *test)
++{
++	struct cpte_fchunk *fc = stage_setup(test);
++	struct cpte_stage *b1, *b2;
++	u8 a[80], c[80], dst[80];
++	long w1, w2, wx;
++
++	get_random_bytes(a, sizeof(a));
++	get_random_bytes(c, sizeof(c));
++	b1 = cpte_stage_open(0);
++	b2 = cpte_stage_open(0);
++	KUNIT_ASSERT_NOT_NULL(test, b1);
++	KUNIT_ASSERT_NOT_NULL(test, b2);
++	KUNIT_ASSERT_PTR_NE(test, b1, b2);
++	w1 = cpte_stage_append_direct(b1, 0xa1, false, a, sizeof(a));
++	w2 = cpte_stage_append_direct(b2, 0xa2, false, c, sizeof(c));
++	KUNIT_ASSERT_GE(test, w1, 0);
++	KUNIT_ASSERT_GE(test, w2, 0);
++	KUNIT_ASSERT_EQ(test, cpte_stage_seal(b1), 0);
++	KUNIT_ASSERT_EQ(test, cpte_stage_seal(b2), 0);
++
++	KUNIT_ASSERT_EQ(test, cpte_stage_lookup_read(0xa1, w1, dst), 0);
++	KUNIT_EXPECT_EQ(test, memcmp(dst, a, sizeof(a)), 0);
++	KUNIT_ASSERT_EQ(test, cpte_stage_lookup_read(0xa2, w2, dst), 0);
++	KUNIT_EXPECT_EQ(test, memcmp(dst, c, sizeof(c)), 0);
++	KUNIT_EXPECT_EQ(test, cpte_stage_lookup_read(0xa3, w1, dst), -EIO);
++
++	/* A segment that no buffer holds: the caller reads the disk. */
++	wx = cpte_disk_encode((struct cpte_disk_loc){
++		.fchunk = 0, .segment = CPTE_SEG_NR - 1,
++	});
++	KUNIT_EXPECT_EQ(test, cpte_stage_lookup_read(0xa1, wx, dst), -EAGAIN);
++
++	cpte_stage_complete(b1);
++	cpte_stage_complete(b2);
++	stage_teardown(fc);
++}
++
++/*
++ * A mover copy is not live until its commit: appended
++ * alone, it leaves the segment's live at 0; a direct object adds to it.  The
++ * pending list holds CPTE_STAGE_PEND_MAX copies and refuses the next.
++ */
++static void cpte_stage_move_not_live(struct kunit *test)
++{
++	struct cpte_fchunk *fc = stage_setup(test);
++	struct cpte_stage *b;
++	u8 src[8] = { 0 };
++	u32 seg, i;
++
++	b = cpte_stage_open(0);
++	KUNIT_ASSERT_NOT_NULL(test, b);
++	seg = b->seg;
++	KUNIT_EXPECT_GE(test, cpte_stage_append_move(b, 0x10, src, sizeof(src)), 0L);
++	KUNIT_EXPECT_EQ(test, fc->segtab[seg] & 0xffff, 0U);
++	KUNIT_EXPECT_GE(test, cpte_stage_append_direct(b, 0x11, false, src,
++						      sizeof(src)), 0L);
++	KUNIT_EXPECT_NE(test, fc->segtab[seg] & 0xffff, 0U);
++
++	/* The rest of the pending list: 1024 in all, then a refusal. */
++	for (i = 1; i < CPTE_STAGE_PEND_MAX; i++)
++		KUNIT_ASSERT_GE(test, cpte_stage_append_move(b, 0x100 + i, src, 1), 0L);
++	KUNIT_EXPECT_EQ(test, cpte_stage_append_move(b, 0x9999, src, 1), -ENOSPC);
++
++	/* Nothing is committed here: the list goes with the buffer. */
++	KUNIT_ASSERT_EQ(test, cpte_stage_seal(b), 0);
++	cpte_stage_complete(b);
++	stage_teardown(fc);
++}
++
++/*
++ * A completion counts as a drain completion iff its buffer holds an
++ * object the drain's walk moved into it.  X: a drain pass opened it (drain mark) and moved
++ * nothing; a direct store appended, and it was sealed (the tick's seal).  Its completion must leave
++ * the drain's back-off as it is.  Y: a drain pass opened it and moved one object into it (the
++ * owned append).  Its completion resets the back-off.  The completion's step is cpte_drain_kick()
++ * with cpte_stage_drained(), which is what cpte_stage_done_work() calls on a good write; the
++ * back-off is set to 800 ms first, so a reset shows.
++ */
++static void cpte_stage_drain_moved(struct kunit *test)
++{
++	struct cpte_fchunk *fc = stage_setup(test);
++	struct cpte_stage *x, *y;
++	u64 xseq = 0, yseq = 0;
++	u8 src[8] = { 0 };
++	bool xd, yd;
++
++	x = cpte_stage_open_seq(0, &xseq, true);
++	KUNIT_ASSERT_NOT_NULL(test, x);
++	y = cpte_stage_open_seq(0, &yseq, true);
++	if (!y) {
++		cpte_stage_seal(x);
++		cpte_stage_complete(x);
++		stage_teardown(fc);
++		KUNIT_FAIL(test, "no second buffer for Y");
++		return;
++	}
++	KUNIT_EXPECT_TRUE(test, x->drain);
++	KUNIT_EXPECT_TRUE(test, y->drain);
++	/* X: a store's object only. */
++	KUNIT_EXPECT_GE(test, cpte_stage_append_direct(x, 0x31, false, src, sizeof(src)), 0L);
++	/* Y: one object of the drain's walk, under Y's token, and a store's. */
++	KUNIT_EXPECT_GE(test, cpte_stage_append_owned(y, 0x32, src, sizeof(src), yseq), 0L);
++	KUNIT_EXPECT_GE(test, cpte_stage_append_direct(y, 0x33, false, src, sizeof(src)), 0L);
++	KUNIT_EXPECT_EQ(test, cpte_stage_seal(x), 0);
++	KUNIT_EXPECT_EQ(test, cpte_stage_seal(y), 0);
++
++	xd = cpte_stage_drained(x);
++	yd = cpte_stage_drained(y);
++	KUNIT_EXPECT_FALSE_MSG(test, xd, "X (0 moved, a store) completes as a drain write");
++	KUNIT_EXPECT_TRUE_MSG(test, yd, "Y (1 moved) does not complete as a drain write");
++#ifdef CONFIG_MEMCG
++	{
++		struct cpte_drain *d = &x->node->drain;
++		unsigned int saved, got;
++		bool wfail;
++
++		spin_lock(&d->lock);
++		saved = d->retry_ms;
++		wfail = d->wfail;
++		d->retry_ms = 800;
++		spin_unlock(&d->lock);
++		cpte_drain_kick(x->node, xd);
++		spin_lock(&d->lock);
++		got = d->retry_ms;
++		spin_unlock(&d->lock);
++		KUNIT_EXPECT_EQ_MSG(test, got, 800U, "X's completion changed the drain back-off");
++		cpte_drain_kick(y->node, yd);
++		spin_lock(&d->lock);
++		got = d->retry_ms;
++		d->retry_ms = saved;
++		d->wfail = wfail;
++		spin_unlock(&d->lock);
++		KUNIT_EXPECT_EQ_MSG(test, got, (unsigned int)CPTE_STAGE_FLUSH_MS,
++				    "Y's completion did not reset the drain back-off");
++	}
++#endif
++	cpte_stage_complete(x);
++	cpte_stage_complete(y);
++	stage_teardown(fc);
++}
++
++/*
++ * cpte_stage_done_work() reads cpte_stage_drained() before
++ * cpte_spill_commit() clears npend.  A read after the commit would make every drain write count as
++ * not drained, and a drain write's success would never reset the back-off.  This case runs the real
++ * completion on a drain-opened buffer holding one mover copy, with the back-off at 800 ms: the
++ * completion must reset it to CPTE_STAGE_FLUSH_MS.
++ *
++ * The copy is of a real entry (the commit looks it up), held with COUNT 1, PIN 1 and MOVE: the
++ * commit's lock fails on the pin, so the copy is abandoned (spill_abandoned +1, MOVE released, its
++ * admission returned) and no RAM object is touched.  The write is not submitted: fl.err 0 is a good
++ * write.
++ */
++static void cpte_stage_done_drain(struct kunit *test)
++{
++	struct cpte_fchunk *fc = stage_setup(test);
++	struct cpte_stage *b;
++	struct ctab_entry *e;
++	u8 src[8] = { 0 };
++	u64 seq = 0;
++	u32 cid;
++	int ret;
++
++	ret = ctab_alloc_run(mem_cgroup_lruvec(NULL, NODE_DATA(0)), CTAB_COLD, 1, GFP_KERNEL, &cid);
++	if (ret) {
++		stage_teardown(fc);
++		KUNIT_FAIL(test, "no ctab entry (%d)", ret);
++		return;
++	}
++	e = ctab_lookup(cid);
++	if (!e) {
++		ctab_free(cid);
++		stage_teardown(fc);
++		KUNIT_FAIL(test, "no entry for cid %u", cid);
++		return;
++	}
++	atomic_long_set(&e->w1, (1UL << CW1_COUNT_SHIFT) | (1UL << CW1_PIN_SHIFT) |
++			(CST_RAM << CW1_STATE_SHIFT) | CW1_MOVE);
++	b = cpte_stage_open_seq(0, &seq, true);
++	if (!b) {
++		atomic_long_set(&e->w1, 0);
++		ctab_free(cid);
++		stage_teardown(fc);
++		KUNIT_FAIL(test, "no buffer");
++		return;
++	}
++	KUNIT_EXPECT_GE(test, cpte_stage_append_owned(b, cid, src, sizeof(src), seq), 0L);
++	KUNIT_EXPECT_EQ(test, cpte_stage_seal(b), 0);
++	KUNIT_EXPECT_EQ(test, b->npend, 1U);
++#ifdef CONFIG_MEMCG
++	{
++		struct cpte_drain *d = &b->node->drain;
++		unsigned int saved, got;
++		bool wfail;
++
++		spin_lock(&d->lock);
++		saved = d->retry_ms;
++		wfail = d->wfail;
++		d->retry_ms = 800;
++		d->wfail = false;
++		spin_unlock(&d->lock);
++		b->fl.err = 0;
++		b->fl.f = NULL;
++		cpte_stage_done_work(&b->fl.work);	/* commits, completes (frees b), kicks */
++		spin_lock(&d->lock);
++		got = d->retry_ms;
++		d->retry_ms = saved;
++		d->wfail = wfail;
++		spin_unlock(&d->lock);
++		KUNIT_EXPECT_EQ_MSG(test, got, (unsigned int)CPTE_STAGE_FLUSH_MS,
++				    "a drain write's completion did not reset the back-off");
++	}
++#else
++	b->fl.err = 0;
++	b->fl.f = NULL;
++	cpte_stage_done_work(&b->fl.work);
++#endif
++	/* The abandoned copy released MOVE; the test's COUNT and PIN go with the entry. */
++	KUNIT_EXPECT_EQ(test, atomic_long_read(&e->w1) & (CW1_LOCK | CW1_MOVE), 0UL);
++	atomic_long_set(&e->w1, 0);
++	ctab_free(cid);
++	stage_teardown(fc);
++}
++
++/*
++ * COLD before WARM: a scan that lost its buffer after the walk.  The
++ * loop's step cannot be reached without the tick sealing the buffer between the walk and the second
++ * scan_owns() (a real race), so the decision is a helper and this case drives it.  The case is:
++ * not a drain pass, nothing moved, the walk stopped at the full (lost) buffer, budget left.
++ * The scan must end here, not step to the next class with COLD candidates still unwalked.
++ */
++static void cpte_scan_lost_next_cases(struct kunit *test)
++{
++	static const struct {
++		bool one_buf, moved, full, budget;
++		enum cpte_scan_next want;
++	} c[] = {
++		{ false, false, true,  true,  CPTE_SCAN_OUT },
++		{ false, false, false, true,  CPTE_SCAN_NEXT_CLASS },	/* class done */
++		{ false, true,  true,  true,  CPTE_SCAN_NEXT_BUF },
++		{ false, true,  true,  false, CPTE_SCAN_NEXT_CLASS },	/* budget spent */
++		{ false, true,  false, true,  CPTE_SCAN_NEXT_CLASS },
++		{ true,  false, true,  true,  CPTE_SCAN_OUT },		/* drain: one segment */
++		{ true,  true,  true,  true,  CPTE_SCAN_OUT },
++		{ true,  true,  false, true,  CPTE_SCAN_OUT },
++	};
++	unsigned int i;
++	int got;
++
++	for (i = 0; i < ARRAY_SIZE(c); i++) {
++		got = cpte_scan_lost_next(c[i].one_buf, c[i].moved, c[i].full, c[i].budget);
++		KUNIT_EXPECT_EQ_MSG(test, got, (int)c[i].want,
++				    "row %u (one_buf %d moved %d full %d budget %d)",
++				    i, c[i].one_buf, c[i].moved, c[i].full, c[i].budget);
++	}
++}
++
++/*
++ * Ends the buffers a case holds (a buffer still OPEN is sealed first), then the chunk.  NULL
++ * entries are buffers that are already done.
++ */
++static void room_skips_gc_drop(struct cpte_fchunk *fc, struct cpte_stage **held, int n)
++{
++	int i;
++
++	for (i = 0; i < n; i++) {
++		if (!held[i])
++			continue;
++		if (held[i]->state == CPTE_STAGE_OPEN)
++			cpte_stage_seal(held[i]);
++		cpte_stage_complete(held[i]);
++	}
++	stage_teardown(fc);
++}
++
++/*
++ * The GC's buffer is node buf[4], outside the four direct buffers, so a
++ * GC open takes only buf[4] and the room check walks only the four.  The order is the point.
++ * The four are sealed first (IN_FLIGHT), so none is FREE; then the GC open must still succeed,
++ * on buf[4].  With the GC buffer OPEN and holding a move, the room must say no: a store that
++ * counted it would unmap and compress, then be refused (direct_reject_full).  With buf[4]
++ * IN_FLIGHT, one direct buffer completes (FREE) and a second GC open must return NULL.
++ * Once that direct buffer is reopened by a direct store, the room is real and says yes.
++ */
++static void cpte_spill_room_skips_gc(struct kunit *test)
++{
++	struct cpte_fchunk *fc = stage_setup(test);
++	/* held[0..3]: the four direct buffers; held[4]: the GC buffer; held[5]: a probe (NULL). */
++	struct cpte_stage *held[6] = { NULL };
++	const char *skip = NULL;
++	u8 src[8] = { 0 };
++	int i;
++
++	for (i = 0; !skip && i < 4; i++) {
++		held[i] = cpte_stage_open(0);
++		if (!held[i])
++			skip = "no direct buffer opened";
++		else if (cpte_stage_seal(held[i]) || held[i]->state != CPTE_STAGE_IN_FLIGHT)
++			skip = "a direct buffer did not seal to IN_FLIGHT";
++	}
++	if (!skip) {
++		held[5] = cpte_stage_open(0);
++		if (held[5])
++			skip = "a direct buffer is FREE (a fifth direct open succeeded)";
++	}
++	if (skip) {
++		room_skips_gc_drop(fc, held, ARRAY_SIZE(held));
++		kunit_skip(test, "%s", skip);
++	}
++
++	/* The four are all busy: the GC open must still succeed, and take buf[4]. */
++	held[4] = cpte_gc_open_buf(0, fc->id);
++	KUNIT_ASSERT_NOT_NULL(test, held[4]);
++	KUNIT_EXPECT_TRUE(test, held[4]->gc);
++	KUNIT_ASSERT_GE(test, cpte_gc_append(held[4], 0x20, false, src, sizeof(src)), 0L);
++
++	/* The GC buffer is OPEN with a move: it is no room for a direct object. */
++	KUNIT_EXPECT_FALSE(test, cpte_spill_room(0));
++
++	/* buf[4] IN_FLIGHT; one direct buffer completes (FREE).  No second GC open may take it. */
++	KUNIT_ASSERT_EQ(test, cpte_stage_seal(held[4]), 0);
++	cpte_stage_complete(held[1]);
++	held[1] = NULL;
++	held[5] = cpte_gc_open_buf(0, fc->id);
++	KUNIT_EXPECT_NULL(test, held[5]);
++
++	/* A direct store opens the FREE buffer, and it has room. */
++	held[1] = cpte_stage_open(0);
++	KUNIT_ASSERT_NOT_NULL(test, held[1]);
++	KUNIT_EXPECT_FALSE(test, held[1]->gc);
++	KUNIT_EXPECT_TRUE(test, cpte_spill_room(0));
++
++	room_skips_gc_drop(fc, held, ARRAY_SIZE(held));
++}
++
++static void tier_wake_unthrottle(void *pgdat)
++{
++	atomic_dec(&((pg_data_t *)pgdat)->nr_writeback_throttled);
++}
++
++/*
++ * A store buffer that goes FREE wakes its node's writeback-throttled
++ * reclaimers, and counts tier_wake, only when one is throttled; the GC buffer's free wakes
++ * none.  A throttled reclaimer is stood in for by nr_writeback_throttled, the only thing the
++ * wake reads (the deferred action takes it back on any exit).
++ */
++static void cpte_tier_wake_on_free(struct kunit *test)
++{
++	struct cpte_fchunk *fc = stage_setup(test);
++	/* held[0..3]: the four direct buffers; held[4]: the GC buffer; held[5]: a probe (NULL). */
++	struct cpte_stage *held[6] = { NULL };
++	pg_data_t *pgdat = NODE_DATA(0);
++	const char *skip = NULL;
++	unsigned long w0;
++	u8 src[8] = { 0 };
++	int i;
++
++	for (i = 0; !skip && i < 4; i++) {
++		held[i] = cpte_stage_open(0);
++		if (!held[i])
++			skip = "no direct buffer opened";
++		else if (cpte_stage_seal(held[i]) || held[i]->state != CPTE_STAGE_IN_FLIGHT)
++			skip = "a direct buffer did not seal to IN_FLIGHT";
++	}
++	if (skip) {
++		room_skips_gc_drop(fc, held, ARRAY_SIZE(held));
++		kunit_skip(test, "%s", skip);
++	}
++
++	/* Nobody throttled: a store buffer's free counts no wake. */
++	w0 = cpte_tier_wake_count();
++	cpte_stage_complete(held[0]);
++	held[0] = NULL;
++	KUNIT_EXPECT_EQ(test, cpte_tier_wake_count(), w0);
++	held[0] = cpte_stage_open(0);
++	if (held[0])
++		cpte_stage_seal(held[0]);
++
++	atomic_inc(&pgdat->nr_writeback_throttled);
++	if (kunit_add_action_or_reset(test, tier_wake_unthrottle, pgdat)) {
++		room_skips_gc_drop(fc, held, ARRAY_SIZE(held));
++		KUNIT_FAIL(test, "no deferred action");
++		return;
++	}
++
++	/* One throttled: the GC buffer's free wakes nothing. */
++	held[4] = cpte_gc_open_buf(0, fc->id);
++	if (held[4]) {
++		KUNIT_EXPECT_GE(test, cpte_gc_append(held[4], 0x21, false, src, sizeof(src)), 0L);
++		KUNIT_EXPECT_EQ(test, cpte_stage_seal(held[4]), 0);
++		cpte_stage_complete(held[4]);
++		held[4] = NULL;
++		KUNIT_EXPECT_EQ(test, cpte_tier_wake_count(), w0);
++	} else {
++		KUNIT_FAIL(test, "no GC buffer opened");
++	}
++
++	/* One throttled: a store buffer's free wakes it, once. */
++	cpte_stage_complete(held[1]);
++	held[1] = NULL;
++	KUNIT_EXPECT_EQ(test, cpte_tier_wake_count(), w0 + 1);
++
++	room_skips_gc_drop(fc, held, ARRAY_SIZE(held));
++}
++
++/*
++ * cpte_seg_walk over five layouts.  The headers are written by cpte_obj_hdr_write, the
++ * helper the stage append uses, so the crc is real.
++ */
++
++#define WALK_VISIT_MAX 8
++
++struct walk_rec {
++	u32 n;
++	u32 cid[WALK_VISIT_MAX];
++	u32 off[WALK_VISIT_MAX];
++	u32 stop_cid;	/* the visitor returns false at this cid (0: never) */
++};
++
++static bool walk_rec_fn(u32 cid, u32 off, u32 clen, bool raw, const u8 *payload, void *arg)
++{
++	struct walk_rec *r = arg;
++
++	if (r->n < WALK_VISIT_MAX) {
++		r->cid[r->n] = cid;
++		r->off[r->n] = off;
++	}
++	r->n++;
++	return cid != r->stop_cid;
++}
++
++/*
++ * One object at @off: a payload of a pattern from @seed, then its header.  Returns the next
++ * offset.
++ */
++static u32 walk_put(u8 *buf, u32 off, u32 cid, u32 clen, u8 seed)
++{
++	u8 *obj = buf + off + CPTE_OBJ_HDR_BYTES;
++	u32 i;
++
++	for (i = 0; i < clen; i++)
++		obj[i] = seed + i;
++	cpte_obj_hdr_write(buf + off, cid, clen, false, obj);
++	return off + CPTE_OBJ_HDR_BYTES + clen;
++}
++
++static void walk_expect_visits(struct kunit *test, const struct walk_rec *r, u32 n,
++			       const u32 *cids, const u32 *offs)
++{
++	u32 i;
++
++	KUNIT_EXPECT_EQ(test, r->n, n);
++	for (i = 0; i < n && i < WALK_VISIT_MAX; i++) {
++		KUNIT_EXPECT_EQ(test, r->cid[i], cids[i]);
++		KUNIT_EXPECT_EQ(test, r->off[i], offs[i]);
++	}
++}
++
++static void cpte_seg_walk_cases(struct kunit *test)
++{
++	u8 *buf = kunit_kzalloc(test, CPTE_STAGE_BYTES, GFP_KERNEL);
++	u8 *big = kunit_kzalloc(test, CPTE_STAGE_BYTES, GFP_KERNEL);
++	const u32 cids3[] = { 0x101, 0x102, 0x103 };
++	const u32 offs3[] = { 0, 1008, 2016 };
++	const u32 cids1[] = { 0x101 };
++	const u32 offs1[] = { 0 };
++	struct walk_rec r;
++	enum cpte_walk_end e;
++	u32 off, end;
++
++	KUNIT_ASSERT_NOT_NULL(test, buf);
++	KUNIT_ASSERT_NOT_NULL(test, big);
++
++	/* 1: A (1000) at 0, B (1000) at 1008, C (500) at 2016, a zero header at 2524. */
++	end = walk_put(buf, 0, 0x101, 1000, 1);
++	end = walk_put(buf, end, 0x102, 1000, 2);
++	end = walk_put(buf, end, 0x103, 500, 3);
++	KUNIT_ASSERT_EQ(test, end, 2524u);
++	memset(&r, 0, sizeof(r));
++	off = 0;
++	e = cpte_seg_walk(buf, &off, walk_rec_fn, &r);
++	KUNIT_EXPECT_EQ(test, e, CPTE_WALK_END);
++	KUNIT_EXPECT_EQ(test, off, 2524u);
++	walk_expect_visits(test, &r, 3, cids3, offs3);
++
++	/* 2: the chain again, with one payload byte of B flipped: A is visited, B is BAD. */
++	buf[1008 + CPTE_OBJ_HDR_BYTES + 5] ^= 0x01;
++	memset(&r, 0, sizeof(r));
++	off = 0;
++	e = cpte_seg_walk(buf, &off, walk_rec_fn, &r);
++	KUNIT_EXPECT_EQ(test, e, CPTE_WALK_BAD);
++	KUNIT_EXPECT_EQ(test, off, 1008u);
++	walk_expect_visits(test, &r, 1, cids1, offs1);
++
++	/* 3: the chain, and the visitor stops at B: STOP at B's offset, with B visited. */
++	buf[1008 + CPTE_OBJ_HDR_BYTES + 5] ^= 0x01;
++	memset(&r, 0, sizeof(r));
++	r.stop_cid = 0x102;
++	off = 0;
++	e = cpte_seg_walk(buf, &off, walk_rec_fn, &r);
++	KUNIT_EXPECT_EQ(test, e, CPTE_WALK_STOP);
++	KUNIT_EXPECT_EQ(test, off, 1008u);
++	walk_expect_visits(test, &r, 2, cids3, offs3);
++
++	/* 4: B's clen passes the segment end (1008 + 8 + 64521 > 64 KiB): BAD at B, crc valid. */
++	memset(buf, 0, CPTE_STAGE_BYTES);
++	end = walk_put(buf, 0, 0x101, 1000, 1);
++	cpte_obj_hdr_write(buf + end, 0x102, 64521, false, big);
++	memset(&r, 0, sizeof(r));
++	off = 0;
++	e = cpte_seg_walk(buf, &off, walk_rec_fn, &r);
++	KUNIT_EXPECT_EQ(test, e, CPTE_WALK_BAD);
++	KUNIT_EXPECT_EQ(test, off, 1008u);
++	walk_expect_visits(test, &r, 1, cids1, offs1);
++
++	/* 5: one object filling the segment to its last byte, no zero header: END at 64 KiB. */
++	memset(buf, 0, CPTE_STAGE_BYTES);
++	end = walk_put(buf, 0, 0x101, CPTE_STAGE_BYTES - CPTE_OBJ_HDR_BYTES, 7);
++	KUNIT_ASSERT_EQ(test, end, (u32)CPTE_STAGE_BYTES);
++	memset(&r, 0, sizeof(r));
++	off = 0;
++	e = cpte_seg_walk(buf, &off, walk_rec_fn, &r);
++	KUNIT_EXPECT_EQ(test, e, CPTE_WALK_END);
++	KUNIT_EXPECT_EQ(test, off, (u32)CPTE_STAGE_BYTES);
++	walk_expect_visits(test, &r, 1, cids1, offs1);
++}
++
++/*
++ * The grow-latency buckets, in whole seconds (cpte_grow_lat_bucket).  The table
++ * is written in ms at HZ 1000.  Scaled to jiffies as ms * HZ / 1000 it lands in the same
++ * whole second at any HZ, so one table serves every HZ.
++ */
++static void cpte_grow_lat_worked(struct kunit *test)
++{
++	static const struct {
++		unsigned long ms;
++		int bucket;
++	} tab[] = {
++		{ 999, 0 }, { 1000, 1 }, { 1999, 1 }, { 2000, 2 }, { 20000, 5 }, { 300000, 9 },
++	};
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(tab); i++) {
++		int got = cpte_grow_lat_bucket(tab[i].ms * HZ / 1000);
++
++		KUNIT_EXPECT_EQ_MSG(test, got, tab[i].bucket, "ms %lu", tab[i].ms);
++	}
++}
++
++/*
++ * The edges: 2^k seconds is HZ << k jiffies, exact at any HZ.  An off-by-one (ilog2 without the +1)
++ * fails at 1 s and at 2 s, which is the table's 1000 and 2000 ms (cpte_grow_lat_worked).
++ */
++static void cpte_grow_lat_edges(struct kunit *test)
++{
++	unsigned long k;
++
++	KUNIT_EXPECT_EQ(test, cpte_grow_lat_bucket(0), 0);
++	KUNIT_EXPECT_EQ(test, cpte_grow_lat_bucket(ULONG_MAX), CPTE_GROW_LAT_BUCKETS - 1);
++	for (k = 0; k <= 8; k++) {
++		unsigned long hi = (unsigned long)HZ << k;
++
++		KUNIT_EXPECT_EQ_MSG(test, cpte_grow_lat_bucket(hi - 1), (int)k, "k %lu", k);
++		KUNIT_EXPECT_EQ_MSG(test, cpte_grow_lat_bucket(hi), (int)k + 1, "k %lu", k);
++	}
++}
++
++/*
++ * The headroom H of the sizing tick and the idle shrink's check on it.  The
++ * case: 256 MiB chunks (C = 4096 segments), grows in the 2-4 s bucket (lat_p99 4 s), a
++ * burst filling 1500 segments a second: H = max(8190, 1500 * 4 + 4096) = 10096.  The shrink waits
++ * for C + H = 14192.  A shrink that read the constant 8190 alone would take the chunk at 12286,
++ * and the next tick would ask the grow back: 13000 fails here, which is that alternation.
++ */
++static void cpte_size_headroom_worked(struct kunit *test)
++{
++	const u64 big = 1ULL << 30;
++
++	KUNIT_EXPECT_EQ(test, cpte_size_headroom(1500, 4, big), 10096ULL);
++	/* No grow measured: the constant floor only, whatever the rate. */
++	KUNIT_EXPECT_EQ(test, cpte_size_headroom(1500, 0, big), 8190ULL);
++	/* A rate term below the floor leaves the floor. */
++	KUNIT_EXPECT_EQ(test, cpte_size_headroom(0, 4, big), 8190ULL);
++	KUNIT_EXPECT_EQ(test, cpte_size_headroom(500, 4, big), 8190ULL);
++	/* The cap: what can still be attached bounds the rate term, never the floor. */
++	KUNIT_EXPECT_EQ(test, cpte_size_headroom(1500, 4, 9000), 9000ULL);
++	KUNIT_EXPECT_EQ(test, cpte_size_headroom(1500, 4, 100), 8190ULL);
++	KUNIT_EXPECT_EQ(test, cpte_size_headroom(1500, 4, 0), 8190ULL);
++
++	/* The shrink: C + H, and H taken with the room the detach opens (cap + C). */
++	KUNIT_EXPECT_FALSE(test, cpte_size_shrink_ok(13000, CPTE_SEG_NR, 1500, 4, big));
++	KUNIT_EXPECT_FALSE(test, cpte_size_shrink_ok(14191, CPTE_SEG_NR, 1500, 4, big));
++	KUNIT_EXPECT_TRUE(test, cpte_size_shrink_ok(14192, CPTE_SEG_NR, 1500, 4, big));
++	/* No rate term: C + the floor, 4096 + 8190 = 12286. */
++	KUNIT_EXPECT_FALSE(test, cpte_size_shrink_ok(12285, CPTE_SEG_NR, 0, 4, big));
++	KUNIT_EXPECT_TRUE(test, cpte_size_shrink_ok(12286, CPTE_SEG_NR, 0, 4, big));
++	/* The cap binds at the room after the detach: cap 0 + one chunk 4096 < 8190: H = 8190. */
++	KUNIT_EXPECT_TRUE(test, cpte_size_shrink_ok(12286, CPTE_SEG_NR, 1500, 4, 0));
++	/* Cap 6000 + chunk 4096 = 10096 reaches the example's H. */
++	KUNIT_EXPECT_FALSE(test, cpte_size_shrink_ok(14191, CPTE_SEG_NR, 1500, 4, 6000));
++
++	/* The idle tier: two real chunks (4095 segments each), not three. */
++	KUNIT_EXPECT_FALSE(test, 2 * 4095ULL < cpte_size_headroom(0, 0, big));
++	KUNIT_EXPECT_TRUE(test, cpte_size_shrink_ok(3 * 4095, 4095, 0, 0, big));
++	KUNIT_EXPECT_FALSE(test, cpte_size_shrink_ok(2 * 4095, 4095, 0, 0, big));
++}
++
++/*
++ * The grow-latency percentile (the upper edge of the bucket holding the 99th percentile) and the
++ * fill rate between samples (a rise counts 0: a free must not offset a fill).
++ */
++static void cpte_size_rate_inputs(struct kunit *test)
++{
++	unsigned long n[CPTE_GROW_LAT_BUCKETS] = { 0 };
++
++	KUNIT_EXPECT_EQ(test, cpte_grow_lat_p99_of(n), 0UL);
++	n[2] = 5;
++	KUNIT_EXPECT_EQ(test, cpte_grow_lat_p99_of(n), 4UL);
++	/* 99 of 100 in [1,2) s: the 99th is still there; one more outside moves it. */
++	memset(n, 0, sizeof(n));
++	n[1] = 99;
++	n[5] = 1;
++	KUNIT_EXPECT_EQ(test, cpte_grow_lat_p99_of(n), 2UL);
++	n[1] = 98;
++	n[5] = 2;
++	KUNIT_EXPECT_EQ(test, cpte_grow_lat_p99_of(n), 32UL);
++	memset(n, 0, sizeof(n));
++	n[0] = 1;
++	KUNIT_EXPECT_EQ(test, cpte_grow_lat_p99_of(n), 1UL);
++	n[CPTE_GROW_LAT_BUCKETS - 1] = 1;
++	KUNIT_EXPECT_EQ(test, cpte_grow_lat_p99_of(n), 512UL);
++
++	KUNIT_EXPECT_EQ(test, cpte_size_drop_rate(10000, 8500, HZ), 1500UL);
++	KUNIT_EXPECT_EQ(test, cpte_size_drop_rate(10000, 8500, 2 * HZ), 750UL);
++	KUNIT_EXPECT_EQ(test, cpte_size_drop_rate(8500, 10000, HZ), 0UL);
++	KUNIT_EXPECT_EQ(test, cpte_size_drop_rate(8500, 8500, HZ), 0UL);
++	KUNIT_EXPECT_EQ(test, cpte_size_drop_rate(10000, 8500, 0), 0UL);
++}
++
++/*
++ * The grow's window: T_grow from the brink (cpte_grow_left_at).
++ * Before the brink: all of T; inside: the rest; at and after brink + T: 0; a reader whose jiffies
++ * are older than a brink set by another party: T; and the same across the jiffies wrap.
++ */
++static void cpte_grow_left_at_cases(struct kunit *test)
++{
++	const unsigned long t = 20000;
++	unsigned long b;
++
++	/* Unset: the full window, whatever the clock or a stale brink value says. */
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(1000, false, 0, t), t);
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(ULONG_MAX, false, 5, t), t);
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(1000, false, 1000 - 3 * t, t), t);
++
++	/* Set: the rest of brink + T, then 0. */
++	b = 100000;
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(b, true, b, t), t);
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(b + t / 2, true, b, t), t / 2);
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(b + t - 1, true, b, t), 1UL);
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(b + t, true, b, t), 0UL);
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(b + 5 * t, true, b, t), 0UL);
++	/* A reader's jiffies before the brink (another party set it later): T, never more. */
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(b - 3, true, b, t), t);
++
++	/* The wrap: brink just below ULONG_MAX, the deadline past 0. */
++	b = ULONG_MAX - t / 4;
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(b, true, b, t), t);
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(b + t / 2, true, b, t), t / 2);
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(b + t, true, b, t), 0UL);
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(b + 2 * t, true, b, t), 0UL);
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(b - 1, true, b, t), t);
++
++	/* T = 0 (grow_wait_ms 0): no window at all. */
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(b, false, 0, 0), 0UL);
++	KUNIT_EXPECT_EQ(test, cpte_grow_left_at(b, true, b, 0), 0UL);
++}
++
++/*
++ * The kill class (cpte_grow_kill_class) for each row of the rule's table in
++ * cpte_grow_count_kill's comment (mm/cpte_file.c), and the nowait reason (cpte_grow_nowait_why).
++ * With the predicate peeked true: every context at a wait site (held for OK and KTHREAD, nowait
++ * with its reason otherwise), no wait site (nowait "site"), the provisioner at ALLOC with and
++ * without __GFP_FS and at CHARGE, and the peek, ALLOC, OK kill.  With it false: the rows
++ * (the late kill with the window closed; a waiter's kill with the window open;
++ * the one-jiffy window).
++ */
++struct cpte_kill_class_row {
++	const char *desc;
++	bool peek;
++	enum cpte_oom_site site;
++	enum cpte_grow_ctx ctx;
++	bool prov_fs, coming, alive;
++	unsigned long left;
++	enum cpte_grow_kill_class want;
++	enum cpte_nowait_why why;	/* checked for nowait rows only */
++};
++
++#define KC_ALLOC CPTE_OOM_SITE_ALLOC
++#define KC_CHARGE CPTE_OOM_SITE_CHARGE
++#define KC_NONE CPTE_OOM_SITE_NONE
++
++static const struct cpte_kill_class_row cpte_kill_class_rows[] = {
++	{ "peek, CHARGE, OK", true, KC_CHARGE, CPTE_GCTX_OK, false, true, true, 5000,
++	  CPTE_KILL_HELD },
++	{ "peek, ALLOC, OK", true, KC_ALLOC, CPTE_GCTX_OK, false, true, true, 5000,
++	  CPTE_KILL_HELD },
++	{ "peek, ALLOC, OK, no grow coming", true, KC_ALLOC, CPTE_GCTX_OK, false, false, false, 0,
++	  CPTE_KILL_HELD },
++	{ "peek, CHARGE, KTHREAD", true, KC_CHARGE, CPTE_GCTX_KTHREAD, false, true, true, 5000,
++	  CPTE_KILL_HELD },
++	{ "peek, ALLOC, KTHREAD", true, KC_ALLOC, CPTE_GCTX_KTHREAD, false, true, true, 5000,
++	  CPTE_KILL_HELD },
++	{ "peek, CHARGE, NOFS", true, KC_CHARGE, CPTE_GCTX_NOFS, false, true, true, 5000,
++	  CPTE_KILL_NOWAIT, CPTE_NOWAIT_NOFS },
++	{ "peek, CHARGE, MEMALLOC", true, KC_CHARGE, CPTE_GCTX_MEMALLOC, false, true, true, 5000,
++	  CPTE_KILL_NOWAIT, CPTE_NOWAIT_MEMALLOC },
++	{ "peek, CHARGE, DYING", true, KC_CHARGE, CPTE_GCTX_DYING, false, true, true, 5000,
++	  CPTE_KILL_NOWAIT, CPTE_NOWAIT_DYING },
++	{ "peek, CHARGE, FREEZE", true, KC_CHARGE, CPTE_GCTX_FREEZE, false, true, true, 5000,
++	  CPTE_KILL_NOWAIT, CPTE_NOWAIT_FREEZE },
++	{ "peek, CHARGE, NOSTORE", true, KC_CHARGE, CPTE_GCTX_NOSTORE, false, true, true, 5000,
++	  CPTE_KILL_NOWAIT, CPTE_NOWAIT_NOSTORE },
++	{ "peek, ALLOC, NOFS", true, KC_ALLOC, CPTE_GCTX_NOFS, false, true, true, 5000,
++	  CPTE_KILL_NOWAIT, CPTE_NOWAIT_NOFS },
++	{ "peek, NONE, OK (memory.max write)", true, KC_NONE, CPTE_GCTX_OK, false, true, true, 5000,
++	  CPTE_KILL_NOWAIT, CPTE_NOWAIT_SITE },
++	{ "peek, NONE, KTHREAD", true, KC_NONE, CPTE_GCTX_KTHREAD, false, true, true, 5000,
++	  CPTE_KILL_NOWAIT, CPTE_NOWAIT_SITE },
++	{ "peek, NONE, prov FS", true, KC_NONE, CPTE_GCTX_PROV, true, true, true, 5000,
++	  CPTE_KILL_NOWAIT, CPTE_NOWAIT_SITE },
++	{ "peek, ALLOC, prov FS", true, KC_ALLOC, CPTE_GCTX_PROV, true, true, true, 5000,
++	  CPTE_KILL_HELD },
++	{ "peek, ALLOC, prov !FS", true, KC_ALLOC, CPTE_GCTX_PROV, false, true, true, 5000,
++	  CPTE_KILL_NOWAIT, CPTE_NOWAIT_PROV },
++	{ "peek, CHARGE, prov FS", true, KC_CHARGE, CPTE_GCTX_PROV, true, true, true, 5000,
++	  CPTE_KILL_NOWAIT, CPTE_NOWAIT_PROV },
++	{ "prov, window open", false, KC_ALLOC, CPTE_GCTX_PROV, true, true, true, 5000,
++	  CPTE_KILL_PROV },
++	{ "prov at CHARGE, window open", false, KC_CHARGE, CPTE_GCTX_PROV, false, true, true,
++	  5000, CPTE_KILL_PROV },
++	{ "prov, window closed", false, KC_ALLOC, CPTE_GCTX_PROV, true, true, true, 0,
++	  CPTE_KILL_EXPIRED },
++	{ "waiter, not held, window open", false, KC_CHARGE, CPTE_GCTX_OK, false, true, true, 5000,
++	  CPTE_KILL_NONE },
++	{ "waiter, not held, window closed", false, KC_CHARGE, CPTE_GCTX_OK, false, true, true, 0,
++	  CPTE_KILL_EXPIRED },
++	{ "NOFS, not held, window open", false, KC_CHARGE, CPTE_GCTX_NOFS, false, true, true, 5000,
++	  CPTE_KILL_NONE },
++	{ "provisioner gone", false, KC_ALLOC, CPTE_GCTX_OK, false, true, false, 0,
++	  CPTE_KILL_NONE },
++	{ "no grow coming", false, KC_ALLOC, CPTE_GCTX_PROV, true, false, true, 0,
++	  CPTE_KILL_NONE },
++	{ "prov, one jiffy left", false, KC_ALLOC, CPTE_GCTX_PROV, true, true, true, 1,
++	  CPTE_KILL_PROV },
++};
++
++KUNIT_ARRAY_PARAM_DESC(cpte_kill_class, cpte_kill_class_rows, desc);
++
++static void cpte_grow_kill_class_cases(struct kunit *test)
++{
++	const struct cpte_kill_class_row *r = test->param_value;
++
++	KUNIT_EXPECT_EQ(test, cpte_grow_kill_class(r->peek, r->site, r->ctx, r->prov_fs, r->coming,
++						   r->alive, r->left),
++			r->want);
++	if (r->want == CPTE_KILL_NOWAIT)
++		KUNIT_EXPECT_EQ(test, cpte_grow_nowait_why(r->site, r->ctx), r->why);
++}
++
++/*
++ * The capacity cause (cpte_room_cap).  Precedence
++ * NOCHUNK > FLOOR; the floor is at-or-under (free == floor is FLOOR); no usable segment (every
++ * attached chunk fenced) is FLOOR whatever the count says; otherwise OK.  It has no buffer term,
++ * so there is no input for which an OPEN buffer could turn a FLOOR into OK.
++ */
++static void cpte_room_cap_cases(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, cpte_room_cap(false, false, 100, 8), CPTE_NOROOM_NOCHUNK);
++	KUNIT_EXPECT_EQ(test, cpte_room_cap(false, true, 0, 8), CPTE_NOROOM_NOCHUNK);
++	KUNIT_EXPECT_EQ(test, cpte_room_cap(true, true, 8, 8), CPTE_NOROOM_FLOOR);
++	KUNIT_EXPECT_EQ(test, cpte_room_cap(true, true, 3, 8), CPTE_NOROOM_FLOOR);
++	KUNIT_EXPECT_EQ(test, cpte_room_cap(true, true, -2, 8), CPTE_NOROOM_FLOOR);
++	KUNIT_EXPECT_EQ(test, cpte_room_cap(true, false, 100, 8), CPTE_NOROOM_FLOOR);
++	KUNIT_EXPECT_EQ(test, cpte_room_cap(true, true, 9, 8), CPTE_ROOM_OK);
++	KUNIT_EXPECT_EQ(test, cpte_room_cap(true, true, 1, 0), CPTE_ROOM_OK);
++	KUNIT_EXPECT_EQ(test, cpte_room_cap(true, true, 0, 0), CPTE_NOROOM_FLOOR);
++}
++
++/*
++ * The disk state (cpte_ds_of) on the worked examples and the edges
++ * around each test of the rule: room at P - 1 and P, the window at 1 and 0 jiffies, a latch with
++ * the room at or above P, the ceiling's room one segment under a chunk and at one chunk, the
++ * provisioner gone, the room unknown, and the flicker's BUSY as OK.
++ * @wait_off is cpte/grow_wait_off; on, can_grow is 0, so the cases that read GROWING with it off
++ * read AT_LIMIT (FLOOR, NOCHUNK) or ROOM (cap OK), hold nothing, and cpte_ds_rprime() is false.
++ */
++struct cpte_ds_row {
++	const char *desc;
++	enum cpte_room cap;
++	long room;
++	long ceil_room_segs;
++	unsigned long left;
++	bool room_known, prov_alive, latched;
++	enum cpte_ds want;
++	bool wait_off;
++};
++
++#define DS_P		CPTE_SEG_NR
++#define DS_CEIL		(4 * CPTE_SEG_NR)	/* room for four more chunks */
++#define DS_T		5000UL			/* jiffies left in an open window */
++
++static const struct cpte_ds_row cpte_ds_rows[] = {
++	/* The worked examples. */
++	{ "room 9000: ROOM", CPTE_ROOM_OK, 9000, DS_CEIL, DS_T, true, true, false, CPTE_DS_ROOM },
++	{ "room 3000: CATCHUP", CPTE_ROOM_OK, 3000, DS_CEIL, DS_T, true, true, false,
++	  CPTE_DS_CATCHUP },
++	{ "room 2 at FLOOR: GROWING", CPTE_NOROOM_FLOOR, 2, DS_CEIL, DS_T, true, true, false,
++	  CPTE_DS_GROWING },
++	{ "ceiling room 0 at FLOOR: AT_LIMIT", CPTE_NOROOM_FLOOR, 2, 0, DS_T, true, true, true,
++	  CPTE_DS_AT_LIMIT },
++	{ "room unknown at FLOOR: NONE", CPTE_NOROOM_FLOOR, 2, 0, DS_T, false, true, false,
++	  CPTE_DS_NONE },
++	{ "room unknown, one manual chunk, 900 free: ROOM", CPTE_ROOM_OK, 900, 0, DS_T, false,
++	  false, false, CPTE_DS_ROOM },
++	/* The pace mark. */
++	{ "room P - 1, no latch: CATCHUP", CPTE_ROOM_OK, DS_P - 1, DS_CEIL, DS_T, true, true, false,
++	  CPTE_DS_CATCHUP },
++	{ "room P - 1, latched: GROWING", CPTE_ROOM_OK, DS_P - 1, DS_CEIL, DS_T, true, true, true,
++	  CPTE_DS_GROWING },
++	{ "room P, no latch: ROOM", CPTE_ROOM_OK, DS_P, DS_CEIL, DS_T, true, true, false,
++	  CPTE_DS_ROOM },
++	{ "room P, latched: ROOM", CPTE_ROOM_OK, DS_P, DS_CEIL, DS_T, true, true, true,
++	  CPTE_DS_ROOM },
++	{ "room 9000, latched: ROOM", CPTE_ROOM_OK, 9000, DS_CEIL, DS_T, true, true, true,
++	  CPTE_DS_ROOM },
++	/* The window. */
++	{ "FLOOR, left 1: GROWING", CPTE_NOROOM_FLOOR, 2, DS_CEIL, 1, true, true, true,
++	  CPTE_DS_GROWING },
++	{ "FLOOR, left 0: EXPIRED", CPTE_NOROOM_FLOOR, 2, DS_CEIL, 0, true, true, true,
++	  CPTE_DS_EXPIRED },
++	{ "OK latched room < P, left 1: GROWING", CPTE_ROOM_OK, 100, DS_CEIL, 1, true, true, true,
++	  CPTE_DS_GROWING },
++	{ "OK latched room < P, left 0: CATCHUP", CPTE_ROOM_OK, 100, DS_CEIL, 0, true, true, true,
++	  CPTE_DS_CATCHUP },
++	/* The ceiling. */
++	{ "FLOOR, ceiling room one chunk - 1 segment: AT_LIMIT", CPTE_NOROOM_FLOOR, 2, DS_P - 1,
++	  DS_T, true, true, false, CPTE_DS_AT_LIMIT },
++	{ "FLOOR, ceiling room one chunk: GROWING", CPTE_NOROOM_FLOOR, 2, DS_P, DS_T, true, true,
++	  false, CPTE_DS_GROWING },
++	{ "FLOOR, ceiling room 0, left 0: AT_LIMIT", CPTE_NOROOM_FLOOR, 2, 0, 0, true, true, true,
++	  CPTE_DS_AT_LIMIT },
++	{ "OK room < P, ceiling room one chunk - 1 segment: ROOM", CPTE_ROOM_OK, 100, DS_P - 1,
++	  DS_T, true, true, true, CPTE_DS_ROOM },
++	/* cap OK and room < P with no grow possible: ROOM. */
++	{ "OK room < P, provisioner gone: ROOM", CPTE_ROOM_OK, 100, DS_CEIL, DS_T, true, false,
++	  true, CPTE_DS_ROOM },
++	{ "OK room < P, room unknown: ROOM", CPTE_ROOM_OK, 100, DS_CEIL, DS_T, false, true, true,
++	  CPTE_DS_ROOM },
++	/* FLOOR or NOCHUNK with no grow possible. */
++	{ "FLOOR, provisioner gone: AT_LIMIT", CPTE_NOROOM_FLOOR, 2, DS_CEIL, DS_T, true, false,
++	  true, CPTE_DS_AT_LIMIT },
++	{ "NOCHUNK, grow possible: GROWING", CPTE_NOROOM_NOCHUNK, 0, DS_CEIL, DS_T, true, true,
++	  false, CPTE_DS_GROWING },
++	{ "NOCHUNK, room unknown: NONE", CPTE_NOROOM_NOCHUNK, 0, DS_CEIL, DS_T, false, false, false,
++	  CPTE_DS_NONE },
++	{ "NOCHUNK, left 0: EXPIRED", CPTE_NOROOM_NOCHUNK, 0, DS_CEIL, 0, true, true, true,
++	  CPTE_DS_EXPIRED },
++	{ "NOCHUNK, ceiling room 0: AT_LIMIT", CPTE_NOROOM_NOCHUNK, 0, 0, DS_T, true, true, false,
++	  CPTE_DS_AT_LIMIT },
++	{ "BUSY latched room < P: GROWING", CPTE_NOROOM_BUSY, 100, DS_CEIL, DS_T, true, true, true,
++	  CPTE_DS_GROWING },
++	{ "BUSY room >= P: ROOM", CPTE_NOROOM_BUSY, 9000, DS_CEIL, DS_T, true, true, true,
++	  CPTE_DS_ROOM },
++	/* grow_wait_off: each case next to its twin with the switch off. */
++	{ "FLOOR, ceiling room two chunks, wait off: AT_LIMIT", CPTE_NOROOM_FLOOR, 2, 2 * DS_P,
++	  DS_T, true, true, false, CPTE_DS_AT_LIMIT, true },
++	{ "FLOOR, ceiling room two chunks, wait on: GROWING", CPTE_NOROOM_FLOOR, 2, 2 * DS_P,
++	  DS_T, true, true, false, CPTE_DS_GROWING, false },
++	{ "OK latched room < P, wait off: ROOM", CPTE_ROOM_OK, 100, DS_CEIL, DS_T, true, true, true,
++	  CPTE_DS_ROOM, true },
++	{ "OK latched room < P, wait on: GROWING", CPTE_ROOM_OK, 100, DS_CEIL, DS_T, true, true,
++	  true, CPTE_DS_GROWING, false },
++	{ "NOCHUNK, grow possible, wait off: AT_LIMIT", CPTE_NOROOM_NOCHUNK, 0, DS_CEIL, DS_T, true,
++	  true, false, CPTE_DS_AT_LIMIT, true },
++	{ "NOCHUNK, room unknown, wait off: NONE", CPTE_NOROOM_NOCHUNK, 0, DS_CEIL, DS_T, false,
++	  false, false, CPTE_DS_NONE, true },
++};
++
++KUNIT_ARRAY_PARAM_DESC(cpte_ds, cpte_ds_rows, desc);
++
++static void cpte_ds_of_cases(struct kunit *test)
++{
++	const struct cpte_ds_row *r = test->param_value;
++	struct cpte_ds_in in = {
++		.cap = r->cap, .room = r->room, .floor = 8, .pace = DS_P,
++		.ceil_room_segs = r->ceil_room_segs, .left = r->left,
++		.room_known = r->room_known, .prov_alive = r->prov_alive, .latched = r->latched,
++		.wait_off = r->wait_off,
++	};
++	enum cpte_ds st = cpte_ds_of(&in);
++
++	KUNIT_EXPECT_STREQ(test, cpte_ds_name(st), cpte_ds_name(r->want));
++	if (r->wait_off) {
++		/* Holds 0 even with the hold's own tests met; no cpte_ds_rprime() at the cause. */
++		in.base = true;
++		KUNIT_EXPECT_FALSE(test, cpte_ds_holds(&in, st, false));
++		KUNIT_EXPECT_FALSE(test, cpte_ds_rprime(st, r->cap));
++	}
++}
++
++/*
++ * The disk state's reader table: offer reads the cause only; unstorable is AT_LIMIT, NONE
++ * and EXPIRED; cpte_ds_rprime() is BUSY (any state), or FLOOR and NOCHUNK while GROWING.
++ */
++static void cpte_ds_reader_cases(struct kunit *test)
++{
++	static const enum cpte_room causes[] = {
++		CPTE_ROOM_OK, CPTE_NOROOM_NOCHUNK, CPTE_NOROOM_FLOOR, CPTE_NOROOM_BUSY,
++	};
++	enum cpte_ds st;
++	unsigned int i;
++
++	KUNIT_EXPECT_TRUE(test, cpte_ds_offer(CPTE_ROOM_OK));
++	KUNIT_EXPECT_TRUE(test, cpte_ds_offer(CPTE_NOROOM_BUSY));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_offer(CPTE_NOROOM_NOCHUNK));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_offer(CPTE_NOROOM_FLOOR));
++
++	KUNIT_EXPECT_FALSE(test, cpte_ds_unstorable(CPTE_DS_ROOM));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_unstorable(CPTE_DS_CATCHUP));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_unstorable(CPTE_DS_GROWING));
++	KUNIT_EXPECT_TRUE(test, cpte_ds_unstorable(CPTE_DS_AT_LIMIT));
++	KUNIT_EXPECT_TRUE(test, cpte_ds_unstorable(CPTE_DS_NONE));
++	KUNIT_EXPECT_TRUE(test, cpte_ds_unstorable(CPTE_DS_EXPIRED));
++
++	for (st = CPTE_DS_ROOM; st < CPTE_DS_NR; st++) {
++		for (i = 0; i < ARRAY_SIZE(causes); i++) {
++			enum cpte_room c = causes[i];
++			bool want = c == CPTE_NOROOM_BUSY ||
++				    (st == CPTE_DS_GROWING &&
++				     (c == CPTE_NOROOM_FLOOR || c == CPTE_NOROOM_NOCHUNK));
++
++			KUNIT_EXPECT_EQ_MSG(test, cpte_ds_rprime(st, c), want, "state %s cause %d",
++					    cpte_ds_name(st), c);
++		}
++	}
++	/* The cases the cpte_ds_rprime() rule names, spelled out. */
++	KUNIT_EXPECT_TRUE(test, cpte_ds_rprime(CPTE_DS_GROWING, CPTE_NOROOM_FLOOR));
++	KUNIT_EXPECT_TRUE(test, cpte_ds_rprime(CPTE_DS_GROWING, CPTE_NOROOM_NOCHUNK));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_rprime(CPTE_DS_GROWING, CPTE_ROOM_OK));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_rprime(CPTE_DS_EXPIRED, CPTE_NOROOM_FLOOR));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_rprime(CPTE_DS_AT_LIMIT, CPTE_NOROOM_FLOOR));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_rprime(CPTE_DS_NONE, CPTE_NOROOM_NOCHUNK));
++	KUNIT_EXPECT_TRUE(test, cpte_ds_rprime(CPTE_DS_ROOM, CPTE_NOROOM_BUSY));
++}
++
++/*
++ * The retry reader's table (cpte_ds_retry_drop), every state x cause x gr_closed x
++ * spent against drop <=> GROWING && cap in {FLOOR, NOCHUNK} && (gr_closed || spent).  Too broad
++ * would drop at cap OK while GROWING (the latch: a store can open a segment) or off GROWING (the
++ * other states are cpte_ds_unstorable's: AT_LIMIT, NONE and EXPIRED subtract already, ROOM and
++ * CATCHUP must not); too narrow would miss NOCHUNK or one of the two terms.
++ */
++static void cpte_ds_retry_cases(struct kunit *test)
++{
++	static const enum cpte_room causes[] = {
++		CPTE_ROOM_OK, CPTE_NOROOM_NOCHUNK, CPTE_NOROOM_FLOOR, CPTE_NOROOM_BUSY,
++	};
++	unsigned int i, g, s;
++	enum cpte_ds st;
++
++	for (st = CPTE_DS_ROOM; st < CPTE_DS_NR; st++) {
++		for (i = 0; i < ARRAY_SIZE(causes); i++) {
++			for (g = 0; g < 2; g++) {
++				for (s = 0; s < 2; s++) {
++					enum cpte_room c = causes[i];
++					bool want = st == CPTE_DS_GROWING &&
++						    (c == CPTE_NOROOM_FLOOR ||
++						     c == CPTE_NOROOM_NOCHUNK) && (g || s);
++
++					KUNIT_EXPECT_EQ_MSG(test, cpte_ds_retry_drop(st, c, g, s),
++							    want,
++							    "state %s cause %s gr_closed %u spent %u",
++							    cpte_ds_name(st), cpte_room_cap_name(c),
++							    g, s);
++				}
++			}
++		}
++	}
++	/* The cases the rule names, spelled out (gr_closed, spent last). */
++	KUNIT_EXPECT_TRUE(test, cpte_ds_retry_drop(CPTE_DS_GROWING, CPTE_NOROOM_FLOOR,
++						   true, false));
++	KUNIT_EXPECT_TRUE(test, cpte_ds_retry_drop(CPTE_DS_GROWING, CPTE_NOROOM_FLOOR,
++						   false, true));
++	KUNIT_EXPECT_TRUE(test, cpte_ds_retry_drop(CPTE_DS_GROWING, CPTE_NOROOM_NOCHUNK,
++						   true, false));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_retry_drop(CPTE_DS_GROWING, CPTE_NOROOM_FLOOR,
++						    false, false));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_retry_drop(CPTE_DS_GROWING, CPTE_ROOM_OK, true, true));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_retry_drop(CPTE_DS_GROWING, CPTE_NOROOM_BUSY, true, true));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_retry_drop(CPTE_DS_AT_LIMIT, CPTE_NOROOM_FLOOR,
++						    true, true));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_retry_drop(CPTE_DS_EXPIRED, CPTE_NOROOM_FLOOR,
++						    true, true));
++	KUNIT_EXPECT_FALSE(test, cpte_ds_retry_drop(CPTE_DS_CATCHUP, CPTE_ROOM_OK, true, true));
++}
++
++/*
++ * The room report's age (cpte_room_fresh_at) at its edges: no report, age 0,
++ * T_room - 1 jiffy, T_room, a reader whose jiffies predate the report, and a report made before
++ * the jiffies wrap read after it (16 jiffies old: fresh; T_room old: stale).
++ */
++static void cpte_room_fresh_at_cases(struct kunit *test)
++{
++	unsigned long t = msecs_to_jiffies(CPTE_SIZE_ROOM_AGE_MS), at = 1000, w = ULONG_MAX - 10;
++
++	KUNIT_ASSERT_GT(test, t, 16UL);
++	KUNIT_EXPECT_FALSE(test, cpte_room_fresh_at(false, at, at, t));
++	KUNIT_EXPECT_TRUE(test, cpte_room_fresh_at(true, at, at, t));
++	KUNIT_EXPECT_TRUE(test, cpte_room_fresh_at(true, at, at + t - 1, t));
++	KUNIT_EXPECT_FALSE(test, cpte_room_fresh_at(true, at, at + t, t));
++	KUNIT_EXPECT_FALSE(test, cpte_room_fresh_at(true, at, at + 5 * t, t));
++	KUNIT_EXPECT_TRUE(test, cpte_room_fresh_at(true, at, at - 3, t));
++	KUNIT_EXPECT_TRUE(test, cpte_room_fresh_at(true, w, 5, t));
++	KUNIT_EXPECT_FALSE(test, cpte_room_fresh_at(true, w, w + t, t));
++}
++
++/* Fills @sect with @n back-to-back pages from sector 1000. */
++static void run_end_fill(sector_t *sect, unsigned int n)
++{
++	unsigned int k;
++
++	for (k = 0; k < n; k++)
++		sect[k] = 1000 + (sector_t)k * (PAGE_SIZE >> SECTOR_SHIFT);
++}
++
++/*
++ * cpte_file_run_end over a segment's 16 pages: one run when all are back to back,
++ * two when an extent ends after page g (each g in 1..15, and the last page alone), one run per
++ * page when none are, the max_vecs cut (2 over 5: 2, 4, 5) and a one-page read.
++ */
++static void cpte_file_run_end_cases(struct kunit *test)
++{
++	unsigned int n = CPTE_FILE_SEG_PAGES, g, k;
++	sector_t sect[CPTE_FILE_SEG_PAGES];
++
++	run_end_fill(sect, n);
++	KUNIT_EXPECT_EQ(test, cpte_file_run_end(sect, 0, n, BIO_MAX_VECS), n);
++
++	for (g = 1; g < n; g++) {
++		run_end_fill(sect, n);
++		for (k = g; k < n; k++)
++			sect[k] += 4096;
++		KUNIT_EXPECT_EQ_MSG(test, cpte_file_run_end(sect, 0, n, BIO_MAX_VECS), g,
++				    "g %u", g);
++		KUNIT_EXPECT_EQ_MSG(test, cpte_file_run_end(sect, g, n, BIO_MAX_VECS), n,
++				    "g %u", g);
++	}
++
++	for (k = 0; k < n; k++)
++		sect[k] = 1000 + (sector_t)k * 64;
++	for (k = 0; k < n; k++)
++		KUNIT_EXPECT_EQ_MSG(test, cpte_file_run_end(sect, k, n, BIO_MAX_VECS), k + 1,
++				    "k %u", k);
++
++	run_end_fill(sect, 5);
++	KUNIT_EXPECT_EQ(test, cpte_file_run_end(sect, 0, 5, 2), 2U);
++	KUNIT_EXPECT_EQ(test, cpte_file_run_end(sect, 2, 5, 2), 4U);
++	KUNIT_EXPECT_EQ(test, cpte_file_run_end(sect, 4, 5, 2), 5U);
++
++	run_end_fill(sect, 1);
++	KUNIT_EXPECT_EQ(test, cpte_file_run_end(sect, 0, 1, BIO_MAX_VECS), 1U);
++
++	run_end_fill(sect, n);
++	sect[n - 1] = 7;
++	KUNIT_EXPECT_EQ(test, cpte_file_run_end(sect, 0, n, BIO_MAX_VECS), n - 1);
++	KUNIT_EXPECT_EQ(test, cpte_file_run_end(sect, n - 1, n, BIO_MAX_VECS), n);
++}
++
++/*
++ * cpte_disk_pages() of an object of @clen bytes at in-page offset @off of its
++ * segment's page 3 (so the offset's page bits must not count).
++ */
++static unsigned int disk_pages_at(unsigned int off, unsigned int clen, bool raw)
++{
++	struct cpte_disk_loc loc = {
++		.offset = 3 * PAGE_SIZE + off, .clen = clen, .raw = raw,
++	};
++
++	return cpte_disk_pages(loc);
++}
++
++/*
++ * The spans of a raw object (8 + 4096 bytes) at in-page 4090, 4088 and 0, a 1 KiB
++ * object at 100, 108 bytes (clen 100) ending on a page's last byte and one byte later, a
++ * compressed page (clen 4098) at 0 and 4095, and a clen no object has, clamped to three.
++ */
++static void cpte_disk_pages_cases(struct kunit *test)
++{
++	if (PAGE_SIZE != 4096)
++		kunit_skip(test, "the cases are for 4 KiB pages");
++	KUNIT_EXPECT_EQ(test, disk_pages_at(4090, 4096, true), 3U);
++	KUNIT_EXPECT_EQ(test, disk_pages_at(4088, 4096, true), 2U);
++	KUNIT_EXPECT_EQ(test, disk_pages_at(0, 4096, true), 2U);
++	KUNIT_EXPECT_EQ(test, disk_pages_at(100, 1024, false), 1U);
++	KUNIT_EXPECT_EQ(test, disk_pages_at(3988, 100, false), 1U);
++	KUNIT_EXPECT_EQ(test, disk_pages_at(3989, 100, false), 2U);
++	KUNIT_EXPECT_EQ(test, disk_pages_at(0, 4098, false), 2U);
++	KUNIT_EXPECT_EQ(test, disk_pages_at(4095, 4098, false), 3U);
++	KUNIT_EXPECT_EQ(test, disk_pages_at(0, 131071, false), 3U);
++}
++
++static struct kunit_case cpte_spill_test_cases[] = {
++	KUNIT_CASE(cpte_disk_word_limits),
++	KUNIT_CASE(cpte_disk_word_fchunk_range),
++	KUNIT_CASE(cpte_disk_word_fields),
++	KUNIT_CASE(cpte_obj_hdr_roundtrip),
++	KUNIT_CASE(cpte_obj_hdr_flips),
++	KUNIT_CASE(cpte_seg_lifecycle),
++	KUNIT_CASE(cpte_seg_zero_and_bad),
++	KUNIT_CASE(cpte_seg_quarantine_reuse),
++	KUNIT_CASE(cpte_seg_bad_dead_count),
++	KUNIT_CASE(cpte_cons_cand_bad),
++	KUNIT_CASE(cpte_seg_race),
++	KUNIT_CASE(cpte_seg_id_instance),
++	KUNIT_CASE(cpte_stage_fill_readback),
++	KUNIT_CASE(cpte_stage_read_open),
++	KUNIT_CASE(cpte_stage_read_after_free),
++	KUNIT_CASE(cpte_stage_readers_race),
++	KUNIT_CASE(cpte_stage_two_chunks),
++	KUNIT_CASE(cpte_stage_read_aba_test),
++	KUNIT_CASE(cpte_stage_read_same_seg_gen_test),
++	KUNIT_CASE(cpte_stage_read_wrong_cid),
++	KUNIT_CASE(cpte_stage_lookup),
++	KUNIT_CASE(cpte_stage_move_not_live),
++	KUNIT_CASE(cpte_spill_room_skips_gc),
++	KUNIT_CASE(cpte_tier_wake_on_free),
++	KUNIT_CASE(cpte_stage_drain_moved),
++	KUNIT_CASE(cpte_stage_done_drain),
++	KUNIT_CASE(cpte_scan_lost_next_cases),
++	KUNIT_CASE(cpte_seg_walk_cases),
++	KUNIT_CASE(cpte_grow_lat_worked),
++	KUNIT_CASE(cpte_grow_lat_edges),
++	KUNIT_CASE(cpte_size_headroom_worked),
++	KUNIT_CASE(cpte_size_rate_inputs),
++	KUNIT_CASE(cpte_grow_left_at_cases),
++	KUNIT_CASE_PARAM(cpte_grow_kill_class_cases, cpte_kill_class_gen_params),
++	KUNIT_CASE(cpte_room_cap_cases),
++	KUNIT_CASE_PARAM(cpte_ds_of_cases, cpte_ds_gen_params),
++	KUNIT_CASE(cpte_ds_reader_cases),
++	KUNIT_CASE(cpte_ds_retry_cases),
++	KUNIT_CASE(cpte_room_fresh_at_cases),
++	KUNIT_CASE(cpte_file_run_end_cases),
++	KUNIT_CASE(cpte_disk_pages_cases),
++	{}
++};
++
++static struct kunit_suite cpte_spill_test_suite = {
++	.name = "cpte_spill",
++	.test_cases = cpte_spill_test_cases,
++};
++
++kunit_test_suite(cpte_spill_test_suite);
++MODULE_LICENSE("GPL");
+-- 
+2.98.0
+
