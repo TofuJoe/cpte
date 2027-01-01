@@ -1,7 +1,7 @@
-From 12ba79b74303dbf29d29529d815977c7538fb2e7 Mon Sep 17 00:00:00 2001
+From 74668ec1f9e4ecf1fb5726980b6aa566769cf4e8 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:01 +0000
-Subject: [PATCH 10/29] mm/cpte: store anon folios from reclaim in a compressed
+Subject: [PATCH 07/26] mm/cpte: store anon folios from reclaim in a compressed
  RAM tier
 
 Add the store path.  shrink_folio_list() offers cpte_store_folio() every
@@ -2579,7 +2579,7 @@ index 65646ed6f..ffbcd307d 100644
  					    pvmw.pte, pteval, nr_pages)) {
  				set_ptes(mm, address, pvmw.pte, pteval, nr_pages);
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index f12a556c8..951eac354 100644
+index 13deb55e0..1521db218 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
 @@ -14,6 +14,7 @@

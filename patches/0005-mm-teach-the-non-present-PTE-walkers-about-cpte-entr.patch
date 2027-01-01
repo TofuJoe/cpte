@@ -1,7 +1,7 @@
-From 7a9296e4b7121911f72563a06c6525f9d1ef0fe7 Mon Sep 17 00:00:00 2001
+From ad1d81b23a9796eb721ea314d4a0c2e9bd1c7b4e Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:43:56 +0000
-Subject: [PATCH 08/29] mm: teach the non-present PTE walkers about cpte
+Subject: [PATCH 05/26] mm: teach the non-present PTE walkers about cpte
  entries
 
 A cpte entry is a swap-format PTE, but it is not a swap entry: it holds

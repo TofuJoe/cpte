@@ -1,7 +1,7 @@
-From a283a7b4ffccdbcb5b27bf5eb1a0827f69d76513 Mon Sep 17 00:00:00 2001
+From 766c75e70e35b48f3e440a7aa7a4b9aaf14fb1c5 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:38 +0000
-Subject: [PATCH 24/29] mm/cpte: boot parameters, sysfs enable/disable/drain
+Subject: [PATCH 21/26] mm/cpte: boot parameters, sysfs enable/disable/drain
  and documentation
 
 Add the controls an administrator uses: the boot parameters, the sysfs

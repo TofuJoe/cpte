@@ -1,7 +1,7 @@
-From a7d1537765b1424dc544ec4b1cdb156e1807cf69 Mon Sep 17 00:00:00 2001
+From ec29f7e3d81620e640f064a2613112883ee4f38c Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 18:38:11 +0000
-Subject: [PATCH 28/29] cgroup: add cgroup_freeze_start_ns()
+Subject: [PATCH 25/26] cgroup: add cgroup_freeze_start_ns()
 
 A user of the cgroup freezer that wants the entries a cgroup's tasks
 stored since its last freeze began needs the time that freeze began, and

@@ -1,7 +1,7 @@
-From 840bd20fdca2425fd5a5fb3548932fa0ce79f19b Mon Sep 17 00:00:00 2001
+From 3893ecb42275cf882924caadb684f420e81b64ed Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:36 +0000
-Subject: [PATCH 23/29] mm/cpte: the attempted mark and the kill-time verify
+Subject: [PATCH 20/26] mm/cpte: the attempted mark and the kill-time verify
  walk
 
 When the store refuses a folio (it compresses poorly, or the tiers have
@@ -1232,7 +1232,7 @@ index 3269cfbf1..f0300cc86 100644
  
  failed:
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index 4ace72298..95d7f365b 100644
+index 7e22a1d97..0ff471546 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
 @@ -183,6 +183,8 @@ struct scan_control {
@@ -1313,7 +1313,7 @@ index 4ace72298..95d7f365b 100644
  
  		switch (references) {
  		case FOLIOREF_ACTIVATE:
-@@ -3606,6 +3642,25 @@ static int folio_update_gen(struct folio *folio, int new_gen, int *type,
+@@ -3594,6 +3630,25 @@ static int folio_update_gen(struct folio *folio, int new_gen, int *type,
  	return old_gen;
  }
  
@@ -1339,7 +1339,7 @@ index 4ace72298..95d7f365b 100644
  static int __folio_inc_gen(struct folio *folio, int old_gen, bool *increased)
  {
  	unsigned long new_flags, old_flags = READ_ONCE(*folio_flags(folio, 0));
-@@ -3625,7 +3680,8 @@ static int __folio_inc_gen(struct folio *folio, int old_gen, bool *increased)
+@@ -3613,7 +3668,8 @@ static int __folio_inc_gen(struct folio *folio, int old_gen, bool *increased)
  		new_gen = (old_gen + 1) % MAX_NR_GENS;
  
  		lru_set_gen_flags(&new_flags, new_gen);
@@ -1349,7 +1349,7 @@ index 4ace72298..95d7f365b 100644
  	} while (!try_cmpxchg(folio_flags(folio, 0), &old_flags, new_flags));
  
  	if (increased)
-@@ -3843,6 +3899,12 @@ static void walk_update_folio(struct lru_gen_mm_walk *walk, struct vm_area_struc
+@@ -3831,6 +3887,12 @@ static void walk_update_folio(struct lru_gen_mm_walk *walk, struct vm_area_struc
  	if (!folio)
  		return;
  
@@ -1362,7 +1362,7 @@ index 4ace72298..95d7f365b 100644
  	new_gen = lru_gen_from_seq(READ_ONCE(lruvec->lrugen.max_seq));
  
  	if (dirty && !folio_test_dirty(folio) &&
-@@ -4304,8 +4366,13 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
+@@ -4292,8 +4354,13 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
  			   lrugen->nr_pages[old_gen][type][zone] - delta);
  		WRITE_ONCE(lrugen->nr_pages[target_gen][type][zone],
  			   lrugen->nr_pages[target_gen][type][zone] + delta);
@@ -1377,7 +1377,7 @@ index 4ace72298..95d7f365b 100644
  	}
  done:
  	reset_ctrl_pos(lruvec, type, true);
-@@ -5084,7 +5151,11 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
+@@ -5072,7 +5139,11 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
  	int type = folio_is_file_lru(folio);
  	int zone = folio_zonenum(folio);
  	int delta = folio_nr_pages(folio);
@@ -1390,7 +1390,7 @@ index 4ace72298..95d7f365b 100644
  	bool workingset = folio_test_workingset(folio);
  	int tier = lru_tier_from_refs(refs, workingset);
  	struct lru_gen_folio *lrugen = &lruvec->lrugen;
-@@ -5101,6 +5172,21 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
+@@ -5089,6 +5160,21 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
  		return true;
  	}
  
@@ -1412,7 +1412,7 @@ index 4ace72298..95d7f365b 100644
  	/* protected */
  	if (tier > tier_idx || refs + workingset == BIT(LRU_REFS_WIDTH) + 1) {
  		gen = folio_inc_gen(lruvec, folio);
-@@ -5177,6 +5263,9 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+@@ -5165,6 +5251,9 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
  		int skipped_zone = 0;
  		int zone = (sc->reclaim_idx + i) % MAX_NR_ZONES;
  		struct list_head *head = &lrugen->folios[gen][type][zone];
@@ -1422,7 +1422,7 @@ index 4ace72298..95d7f365b 100644
  
  		while (!list_empty(head)) {
  			struct folio *folio = lru_to_folio(head);
-@@ -5197,6 +5286,9 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+@@ -5185,6 +5274,9 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
  			} else {
  				list_move(&folio->lru, &moved);
  				skipped_zone += delta;
@@ -1432,7 +1432,7 @@ index 4ace72298..95d7f365b 100644
  			}
  
  			if (!--remaining || max(isolated, skipped_zone) >= MIN_LRU_BATCH)
-@@ -5204,6 +5296,11 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+@@ -5192,6 +5284,11 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
  		}
  
  		if (skipped_zone) {
@@ -1444,7 +1444,7 @@ index 4ace72298..95d7f365b 100644
  			list_splice(&moved, head);
  			__count_zid_vm_events(PGSCAN_SKIP, zone, skipped_zone);
  			skipped += skipped_zone;
-@@ -5504,24 +5601,176 @@ static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
+@@ -5492,24 +5589,176 @@ static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
   * 1. Defer try_to_inc_max_seq() to workqueues to reduce latency for memcg
   *    reclaim.
   */
@@ -1622,7 +1622,7 @@ index 4ace72298..95d7f365b 100644
  			if (try_to_inc_max_seq(lruvec, max_seq, swappiness, false))
  				need_rotate = true;
  			should_age = true;
-@@ -5546,6 +5795,18 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+@@ -5534,6 +5783,18 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
  		cond_resched();
  	}
  
@@ -1641,7 +1641,7 @@ index 4ace72298..95d7f365b 100644
  	return need_rotate;
  }
  
-@@ -5687,6 +5948,962 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
+@@ -5675,6 +5936,962 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
  	blk_finish_plug(&plug);
  }
  
@@ -2604,7 +2604,7 @@ index 4ace72298..95d7f365b 100644
  static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *sc)
  {
  	struct blk_plug plug;
-@@ -5830,6 +7047,15 @@ static bool drain_evictable(struct lruvec *lruvec)
+@@ -5818,6 +7035,15 @@ static bool drain_evictable(struct lruvec *lruvec)
  	return true;
  }
  
@@ -2620,7 +2620,7 @@ index 4ace72298..95d7f365b 100644
  static void lru_gen_change_state(bool enabled)
  {
  	static DEFINE_MUTEX(state_mutex);
-@@ -5864,12 +7090,23 @@ static void lru_gen_change_state(bool enabled)
+@@ -5852,12 +7078,23 @@ static void lru_gen_change_state(bool enabled)
  			VM_WARN_ON_ONCE(!state_is_valid(lruvec));
  
  			lruvec->lrugen.enabled = enabled;
@@ -2644,7 +2644,7 @@ index 4ace72298..95d7f365b 100644
  
  			lruvec_unlock_irq(lruvec);
  		}
-@@ -6442,6 +7679,20 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
+@@ -6430,6 +7667,20 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
  	BUILD_BUG();
  }
  

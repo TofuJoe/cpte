@@ -1,7 +1,7 @@
-From 6264cfee91ec6782c0ff743f5055b6e8f31e60b7 Mon Sep 17 00:00:00 2001
+From 6fc4d06f3f158b6c292f95629577c211a53211f0 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:33 +0000
-Subject: [PATCH 22/29] mm/cpte: the return-to-user wait and the memcg force
+Subject: [PATCH 19/26] mm/cpte: the return-to-user wait and the memcg force
 
 The previous patch holds page allocator requests while the disk tier
 grows.  A memory cgroup at its limit has no such wait: try_charge_memcg()

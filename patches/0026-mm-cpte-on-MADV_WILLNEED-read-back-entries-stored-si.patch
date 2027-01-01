@@ -1,7 +1,7 @@
-From 0707339cd27150d2b8fb99563a2d491bbc85ad81 Mon Sep 17 00:00:00 2001
+From 37359107e6f65b5644866875183147669ede5c86 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 18:38:11 +0000
-Subject: [PATCH 29/29] mm/cpte: on MADV_WILLNEED, read back entries stored
+Subject: [PATCH 26/26] mm/cpte: on MADV_WILLNEED, read back entries stored
  since a cgroup's last freeze
 
 MADV_WILLNEED (and process_madvise()) on a private anonymous or shmem
@@ -1440,7 +1440,7 @@ index 04e0514fb..0886da94f 100644
   * The GC's identity helpers, shared with the promotion (cpte_spill.c).  cpte_seg_id_same():
   * the generation and sequence of a segment at a check.  cpte_disk_loc_same(): a DISK word's
 diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
-index 87118f20c..641bd7a1c 100644
+index 34ba13314..60532f563 100644
 --- a/mm/cpte_spill.c
 +++ b/mm/cpte_spill.c
 @@ -1352,6 +1352,22 @@ static bool promote_can_move(bool raw, u32 clen)
@@ -1474,7 +1474,7 @@ index 87118f20c..641bd7a1c 100644
  	u32 fchunk, seg, seq, gen;	/* the key: set under cpte_ra_lock, at readers 0 */
  	u32 live;			/* the segment's live units at the fill */
  	u32 fill_units;			/* the filler's object's units (ra_unused) */
-@@ -5627,6 +5644,41 @@ static void ra_mark_bad(struct cpte_fchunk *fc, u32 seg, int gen0, u32 seq0)
+@@ -5664,6 +5681,41 @@ static void ra_mark_bad(struct cpte_fchunk *fc, u32 seg, int gen0, u32 seq0)
  	spin_unlock(&fc->lock);
  }
  
@@ -1516,7 +1516,7 @@ index 87118f20c..641bd7a1c 100644
  /*
   * RA(o) for a raw or big object whose segment is in no buffer: the read-ahead's conditions in
   * order (on, the segment FULL, in no buffer and not marked or read ahead before, this fault the
-@@ -5730,6 +5782,19 @@ static struct cpte_ra_buf *ra_fill(struct cpte_fchunk *fc, const struct cpte_dis
+@@ -5767,6 +5819,19 @@ static struct cpte_ra_buf *ra_fill(struct cpte_fchunk *fc, const struct cpte_dis
  	return b;
  }
  
@@ -1536,7 +1536,7 @@ index 87118f20c..641bd7a1c 100644
  struct cpte_ra_buf *cpte_ra_get(u32 cid, unsigned long w0, int nid, bool *filler)
  {
  	struct cpte_disk_loc loc;
-@@ -5742,8 +5807,7 @@ struct cpte_ra_buf *cpte_ra_get(u32 cid, unsigned long w0, int nid, bool *filler
+@@ -5779,8 +5844,7 @@ struct cpte_ra_buf *cpte_ra_get(u32 cid, unsigned long w0, int nid, bool *filler
  		return NULL;
  	loc = cpte_disk_decode(w0);
  	/* What cpte_disk_read() refuses is left to it: it reports a bad word. */
@@ -1546,7 +1546,7 @@ index 87118f20c..641bd7a1c 100644
  		return NULL;
  	/* The pinned entry's object keeps its chunk attached (L7), so fc stays valid. */
  	fc = cpte_fchunk_lookup(loc.fchunk);
-@@ -5762,12 +5826,205 @@ struct cpte_ra_buf *cpte_ra_get(u32 cid, unsigned long w0, int nid, bool *filler
+@@ -5799,12 +5863,205 @@ struct cpte_ra_buf *cpte_ra_get(u32 cid, unsigned long w0, int nid, bool *filler
  	return ra_fill(fc, &loc, nid, filler);
  }
  

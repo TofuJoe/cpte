@@ -1,14 +1,26 @@
 # How it was tested
 
 The short form comes first. It was the "How it was tested" item of the README's "Read this first"
-(now [RISKS.md](RISKS.md)), word for word.
+(now [RISKS.md](RISKS.md)), word for word, except that the patch numbers here and below are this release's.
+The runs named here were of the previous release's series (its patch 25 is patch 22 here, its patches 26 to 29
+are 23 to 26); that series also carried three fixes to mainline code that this release drops, and it did not have
+the spill-scope change of patches 13 and 16 (a memory cgroup above its `memory.high` has every WARM chunk in scope).
+
+## This series
+
+This series (26 patches, kernel tree `8bd00374`) was checked as follows. Every patch was built on its own, and the
+whole series once, with 0 warnings. A kernel built from this tree ran in QEMU/KVM guests: 4 first parks of frozen
+apps over a 32 MiB `memory.high` (37 to 39 MiB 60 s after the park, against a bound of 40 MiB), 4 parks of apps
+that kept running (16 to 30 MiB), and one 180 s run of an app below its `memory.high`, where the disk tier's drain
+never started. After every wake all page contents were compared: 0 mismatches. **Not run on this series:**
+KASAN or lockdep kernels, the benchmark, hibernation, and a real machine.
 
 ## Short form
 
 - **How it was tested** (in full: [docs/TESTING.md](#in-full)). Untimed functional tests in
-  QEMU/KVM guests; one timed benchmark. An earlier cut of patch 25 booted 3 times (lockdep,
+  QEMU/KVM guests; one timed benchmark. An earlier cut of patch 22 booted 3 times (lockdep,
   `DEBUG_VM`, KASAN in 2; 2 stored no page): KUnit passed; no BUG, WARNING, lockdep report or hung
-  task. Patches 26 to 29 ran 4 read-back tests (lockdep, `DEBUG_VM`, no KASAN): no BUG, WARNING or
+  task. Patches 23 to 26 ran 4 read-back tests (lockdep, `DEBUG_VM`, no KASAN): no BUG, WARNING or
   lockdep report. Pages read back were compared only in one of those (16384 pages) and in the
   benchmark. **Not tested on this series:** real hardware; filling memory, except the benchmark; the
   grow wait, held OOM kill and return-to-user wait; the consolidator and disk GC as a whole; memcg
@@ -23,24 +35,24 @@ The text below is the README's earlier
 "How it was tested" item, word for word. "Below" in it means the README's own sections
 ("Benchmark" was a section of the README; it is now at the top of [BENCH-METHOD.md](BENCH-METHOD.md)).
 
-- **How it was tested.** Functional tests, none of them timed; the one timed test is the benchmark (see "Benchmark" below). Patch 25 of the cut before the published
+- **How it was tested.** Functional tests, none of them timed; the one timed test is the benchmark (see "Benchmark" below). Patch 22 of the cut before the benchmarked
   series (tree `d6ec83884b99cef0b4fcdcb24938b8fb5772d8e8`, the cut compared in
   `docs/BENCH-METHOD.md`, section 2.2) was booted three times with `cpte=on` in an x86-64 QEMU/KVM guest, with lockdep and
   `CONFIG_DEBUG_VM` on, and KASAN on in two of the three. The kernel's built-in unit
   tests (KUnit) passed, and none of the runs reported a BUG, a WARNING, a lockdep
   warning or a hung task. Two of the three stored no page at all. **No run of that cut checked the
   contents of pages read back from either tier.** The cover letter
-  (`docs/cover-resplit9.txt`) has the exact list. The published series differs from the
+  (`docs/cover-resplit9.txt`) has the exact list. The benchmarked series differs from the
   booted cut in a Kconfig dependency change and one reworded comment line
-  (`docs/BENCH-METHOD.md`, section 2.2). Patches 26 to 29 (before a later two-line
-  change to the documentation text of patch 27) were booted in an x86-64 QEMU/KVM guest with `cpte=on` and
+  (`docs/BENCH-METHOD.md`, section 2.2). Patches 23 to 26 (before a later two-line
+  change to the documentation text of patch 24) were booted in an x86-64 QEMU/KVM guest with `cpte=on` and
   ran four functional tests of the read-back on `MADV_WILLNEED`: the gate's room cases, the room of
   the global zone and of a memory cgroup, and a read-back of 16384 pages with their contents checked;
   that kernel was built with `CONFIG_PROVE_LOCKING=y` (lockdep) and `CONFIG_DEBUG_VM=y`, without
   KASAN (`# CONFIG_KASAN is not set`), and none of the four runs printed a BUG, a WARNING or a lockdep
   report. **Not tested on this series** (copied
   from the cover letter): real hardware; a workload that fills memory, except the
-  benchmark's (see "Benchmark" below; it ran the published series in a 2 GiB QEMU guest, 3 runs of cpte);
+  benchmark's (see "Benchmark" below; it ran the benchmarked series in a 2 GiB QEMU guest, 3 runs of cpte);
   the grow wait, the held OOM kill and the
   return-to-user wait; the consolidator and the disk GC as a whole; memory cgroup
   accounting (`memory.swap.current`, `memory.swap.max`, the charge at fault,
@@ -51,7 +63,7 @@ The text below is the README's earlier
 
 ## Hibernation
 
-Tested 2026-12-31 on the published series (the laptop build, `3ecd99ab4962`;
+Tested 2026-12-31 on the previous release's series (the laptop build, `3ecd99ab4962`;
 no lockdep, KASAN or `DEBUG_VM`). Setup: a QEMU/KVM guest with 1 GiB RAM and 2 CPUs on virtio-blk disks.
 The resume came from `resume=/dev/vdb` on the kernel command line, and `/sys/power/disk` was `shutdown`.
 The public provisioner and cpte-enable were used, the same binaries as the release.
@@ -98,14 +110,14 @@ from an initramfs; uswsusp. The window between the snapshot and the power-off is
 
 Page contents that were read back were compared in three places only:
 
-- the read-back test of patches 26 to 29 above (16384 pages, their contents checked);
+- the read-back test of patches 23 to 26 above (16384 pages, their contents checked);
 - the benchmark: every page it read, in a switch or in the final pass, was compared in full
   with its expected content (`docs/BENCH-METHOD.md`, section 5, "Data check");
 - the hibernation test (see "Hibernation" above): after a resume from hibernation, every page
   of a 512 MiB process, twice per case, in four cases (with and without cpte, RAM and disk
   tier).
 
-No run of patch 25 compared them (the cover letter says: "No run listed
+No run of patch 22 compared them (the cover letter says: "No run listed
 above checked the contents of pages read back from either tier; the benchmark below did.").
 The KUnit suites compare the bytes of single objects in memory (objects written to and read
 from the disk tier's staging buffers in `cpte_spill`, zsmalloc objects in `zsmalloc_slot`);

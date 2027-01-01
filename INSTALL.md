@@ -36,13 +36,13 @@ directory). No step here was run on an installed machine with this series.
 
 ## 2. Get the source
 
-The series is 29 patches on mainline commit `4843f6873f7c` (921 commits after
+The series is 26 patches on mainline commit `4843f6873f7c` (921 commits after
 v7.4-rc3), in full `4843f6873f7c4835e62f2c73ba0fd538e57a2f22` (`make
-kernelversion` prints `7.4.0-rc3`). Do not check out the v7.4-rc3 tag: patch 8
+kernelversion` prints `7.4.0-rc3`). Do not check out the v7.4-rc3 tag: patch 5
 does not apply there.
 
-Take the 29 patches from `patches/` of the repository
-https://github.com/TofuJoe/cpte at `v0.1-experimental` and apply them to a
+Take the 26 patches from `patches/` of the repository
+https://github.com/TofuJoe/cpte at `v0.2-experimental` and apply them to a
 mainline clone:
 
 ```
@@ -51,17 +51,17 @@ cd linux
 git checkout -b cpte 4843f6873f7c4835e62f2c73ba0fd538e57a2f22
 git config user.name "Your Name"             # git am commits, so git needs an identity;
 git config user.email you@example.org        # without one it stops with "Committer identity unknown"
-git am /path/to/this-repository/patches/*.patch     # the 29 patch files, in order
-git log --oneline 4843f6873f7c.. | wc -l # must print 29
-git rev-parse 'HEAD^{tree}'              # must print dd0beca8b3cd47c6f106906e9f22b2306fc866dd
-git diff --stat 4843f6873f7c HEAD | tail -1   # 76 files changed, 31525 insertions(+), 414 deletions(-)
+git am /path/to/this-repository/patches/*.patch     # the 26 patch files, in order
+git log --oneline 4843f6873f7c.. | wc -l # must print 26
+git rev-parse 'HEAD^{tree}'              # must print 8bd00374aee540df5c0598c808a16f64fc5f9f45
+git diff --stat 4843f6873f7c HEAD | tail -1   # 74 files changed, 31509 insertions(+), 410 deletions(-)
 ```
 
 The tree id is what a check can rely on: it depends on the files only. The
 commit ids that `git am` makes differ from run to run and from the series'
 own ids, because a commit id includes the committer and the date.
 
-The 29 patch files are in `patches/` (`0001-...` to `0029-...`); `patches/series` lists them in order and `patches/BASE` names the base commit.
+The 26 patch files are in `patches/` (`0001-...` to `0026-...`); `patches/series` lists them in order and `patches/BASE` names the base commit.
 
 ## 3. Configure
 
@@ -202,7 +202,7 @@ these parameters (a `menuentry` in `/etc/grub.d/40_custom`, then
 `sudo update-grub`) **(unverified)**.
 
 `cpte=` and `cpte.compressor=` are kernel parameters that only the cpte kernel
-reads (patch 24 registers them with `__setup`). A stock kernel does not know
+reads (patch 21 registers them with `__setup`). A stock kernel does not know
 them. It does not stop: `cpte=on` is passed on to the init process as an
 environment variable, and the kernel logs "Unknown kernel command line
 parameters ... will be passed to user space". `cpte.compressor=lz4` has a dot

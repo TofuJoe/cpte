@@ -1,7 +1,7 @@
-From aff0d9cc8bc4b86cc65f2ab56ca204c197561e50 Mon Sep 17 00:00:00 2001
+From 027dfafc1497d191993788d59cbd16c2e94addcc Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:25 +0000
-Subject: [PATCH 19/29] mm/cpte: consolidate sparse chunks so the tier can
+Subject: [PATCH 16/26] mm/cpte: consolidate sparse chunks so the tier can
  shrink
 
 The garbage collector frees segments, but a chunk gives no space back
@@ -50,36 +50,33 @@ mem_cgroup_css_offline() calls the new cpte_drain_offline(), which
 queues the drain work of each node that holds an entry of that cgroup;
 the work drops the entries of an offline cgroup before it serves any
 other.  The call is a no-op with CONFIG_CPTE=n.
-memcontrol.c gains mem_cgroup_over_high(), mem_find_max_overage()'s
-test without its delay, for the shrinker and the drain, where a
-throttled sleep is not wanted.  With CONFIG_CPTE=n it is built and has
-no caller.
+The drain arms, and drops an entry under the high, on the spill scope's
+test (mem_cgroup_over_high(), added earlier in this series), so a
+queued cgroup's count and pass take every WARM chunk.
 
 The consolidator is documented in Documentation/admin-guide/mm/cpte.rst
 ("Disk tier": "The consolidator"), added later in this series.
 
 Assisted-by: Claude Opus (claude CLI)
 ---
- include/linux/memcontrol.h |   8 +
+ include/linux/memcontrol.h |   6 +
  mm/cpte_file.c             |  53 +++
  mm/cpte_file.h             |   2 +
  mm/cpte_gc.c               | 527 +++++++++++++++++++++++++++
  mm/cpte_internal.h         |  50 +++
  mm/cpte_size.c             | 442 +++++++++++++++++++++++
- mm/cpte_spill.c            | 709 +++++++++++++++++++++++++++++++++++++
- mm/memcontrol.c            |  23 ++
- 8 files changed, 1814 insertions(+)
+ mm/cpte_spill.c            | 716 +++++++++++++++++++++++++++++++++++++
+ mm/memcontrol.c            |   7 +
+ 8 files changed, 1803 insertions(+)
 
 diff --git a/include/linux/memcontrol.h b/include/linux/memcontrol.h
-index 4cb2a291f..8d0d35c5a 100644
+index f0701716b..8d0d35c5a 100644
 --- a/include/linux/memcontrol.h
 +++ b/include/linux/memcontrol.h
-@@ -911,6 +911,14 @@ static inline bool mm_match_cgroup(struct mm_struct *mm,
- 
- struct cgroup_subsys_state *get_mem_cgroup_css_from_folio(const struct folio *folio);
+@@ -913,6 +913,12 @@ struct cgroup_subsys_state *get_mem_cgroup_css_from_folio(const struct folio *fo
  ino_t page_cgroup_ino(const struct page *page);
-+/* @memcg or an ancestor is above its memory.high (cpte's drain). */
-+bool mem_cgroup_over_high(struct mem_cgroup *memcg);
+ /* @memcg or an ancestor is above its memory.high (cpte's drain). */
+ bool mem_cgroup_over_high(struct mem_cgroup *memcg);
 +/* @memcg's css went offline; cpte drops its drain entries. */
 +#if IS_ENABLED(CONFIG_CPTE)
 +void cpte_drain_offline(struct mem_cgroup *memcg);
@@ -1289,7 +1286,7 @@ index 399b2d6f0..455151e28 100644
  {
  	const struct cpte_file_view *tv;
 diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
-index d3192dd6d..ae7e1ee76 100644
+index 4acfdc546..3c3917b49 100644
 --- a/mm/cpte_spill.c
 +++ b/mm/cpte_spill.c
 @@ -1054,6 +1054,19 @@ static atomic_long_t cpte_drain_backoff_max_n = ATOMIC_LONG_INIT(0);
@@ -1586,7 +1583,7 @@ index d3192dd6d..ae7e1ee76 100644
  /*
   * One line per attached chunk for sysfs spill/chunk_table:
   * "id N nr_free F used U live_bytes L eligible E draining D".  nr_free counts the FREE
-@@ -2726,6 +2999,33 @@ static bool scan_owns(struct cpte_stage *b, u64 seq)
+@@ -2753,6 +3026,33 @@ static bool scan_owns(struct cpte_stage *b, u64 seq)
  	return own;
  }
  
@@ -1620,7 +1617,7 @@ index d3192dd6d..ae7e1ee76 100644
  /*
   * What a scan does when it lost its buffer after the walk (the tick sealed it; it is the IO's now,
   * so the scan treats it as a full buffer already flushed).  @moved: the walk moved objects into it;
-@@ -3295,6 +3595,415 @@ static bool spill_reappend(struct cpte_stage *b, bool *noroom)
+@@ -3325,6 +3625,422 @@ static bool spill_reappend(struct cpte_stage *b, bool *noroom)
  	return spill_walk_kept(b, false, noroom);
  }
  
@@ -1675,7 +1672,8 @@ index d3192dd6d..ae7e1ee76 100644
 +	if (!memcg || nid < 0 || nid >= MAX_NUMNODES)
 +		return;
 +	n = READ_ONCE(cpte_stage_tab[nid]);
-+	if (!n || !mem_cgroup_over_high(memcg))
++	/* The scope's own test, so the count below sees every WARM chunk. */
++	if (!n || !spill_over_high(memcg))
 +		return;
 +	d = &n->drain;
 +	/*
@@ -1802,10 +1800,16 @@ index d3192dd6d..ae7e1ee76 100644
 +		return false;
 +	m = e->memcg;
 +
-+	/* The drop rules, checked before the pass. */
++	/*
++	 * The drop rules, checked before the pass.  Over the high, the count takes the RAM
++	 * entries of every chunk of m on the node, so EMPTY means none is left (or each chunk
++	 * was busy), never that the birth filter hid them.  A drop under the high between the
++	 * two tests narrows the count, and EMPTY then drops an entry that UNDER would have
++	 * dropped.
++	 */
 +	if (!mem_cgroup_online(m)) {
 +		stop = DRAIN_STOP_OFFLINE;
-+	} else if (!mem_cgroup_over_high(m)) {
++	} else if (!spill_over_high(m)) {
 +		stop = DRAIN_STOP_UNDER;
 +	} else if (!cpte_spill_ram_count(d->nid, m)) {
 +		stop = DRAIN_STOP_EMPTY;
@@ -2037,33 +2041,10 @@ index d3192dd6d..ae7e1ee76 100644
   * A completion is a drain completion iff the buffer
   * holds at least one object that the drain's walk moved into it.  b->drain is the open's mark
 diff --git a/mm/memcontrol.c b/mm/memcontrol.c
-index c1fcec88e..6425ebb67 100644
+index 9354fc8ed..6425ebb67 100644
 --- a/mm/memcontrol.c
 +++ b/mm/memcontrol.c
-@@ -2567,6 +2567,22 @@ static u64 mem_find_max_overage(struct mem_cgroup *memcg)
- 	return max_overage;
- }
- 
-+/*
-+ * The over-high drain: is @memcg, or an ancestor below the root, above
-+ * its memory.high?  mem_find_max_overage()'s condition without its delay (calculate_overage() is 0
-+ * exactly when usage <= high).  cpte asks this from the shrinker and from the drain, where a
-+ * throttled sleep is not wanted.
-+ */
-+bool mem_cgroup_over_high(struct mem_cgroup *memcg)
-+{
-+	do {
-+		if (page_counter_read(&memcg->memory) > READ_ONCE(memcg->memory.high))
-+			return true;
-+	} while ((memcg = parent_mem_cgroup(memcg)) && !mem_cgroup_is_root(memcg));
-+
-+	return false;
-+}
-+
- static u64 swap_find_max_overage(struct mem_cgroup *memcg)
- {
- 	u64 overage, max_overage = 0;
-@@ -4482,6 +4498,13 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
+@@ -4498,6 +4498,13 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
  	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
  
  	memcg1_css_offline(memcg);

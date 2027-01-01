@@ -4,7 +4,7 @@ This was the README's earlier "Read this first" section; the README now has a sh
 Its item "How it was tested" is now at the top of [TESTING.md](TESTING.md).
 
 - **Status.** This is an experimental kernel. It is a large out-of-tree change to Linux
-  memory management (29 patches on mainline commit `4843f6873f7c`, 921 commits after
+  memory management (26 patches on mainline commit `4843f6873f7c`, 921 commits after
   v7.4-rc3). It is not upstream, it is not meant for merging, and nobody supports it:
   not the kernel community, not any distribution and not the author. Problem reports
   about it do not belong at kernel.org or a distribution.
@@ -85,3 +85,14 @@ the kernel still kills a program, as it does without cpte (details in `Documenta
   pinned), ones the GPU is still using when reclaim cannot wait for it, and ones locked at that moment. Buffer pages mapped
   into a process are PFN mappings, not anonymous memory, so cpte never stores them directly. Unspillable GPU memory counts
   against RAM, and enough of it ends in an OOM kill as without cpte.
+
+## Known limits
+
+The full list is in [REFERENCE.md](REFERENCE.md#known-limits). One more:
+
+- **A frozen app over its `memory.high`.** Since this release a memory cgroup above its `memory.high` (or below an
+  ancestor above its own) has every WARM chunk in the disk tier's spill scope, not only those older than its oldest
+  COLD chunk (patches 13 and 16). A frozen app over its `memory.high` that is given a single `memory.reclaim` write can end slightly above its high:
+  in 1 of 4 parks of a test on the development kernel with the same fix, the app held 43 MiB 60 s after the write, for a
+  32 MiB `memory.high` and a test bound of 40 MiB (high + 8 MiB); the other 3 held 37-38 MiB. No second write was
+  made in that test.

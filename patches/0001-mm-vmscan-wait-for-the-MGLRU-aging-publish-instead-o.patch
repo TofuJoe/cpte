@@ -1,7 +1,7 @@
-From e3323d438448d8c7cdec0b053a94c70e6a8095fa Mon Sep 17 00:00:00 2001
+From 9f0f52e935154e84f1a25ad6607d4b6ef8447397 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:43:39 +0000
-Subject: [PATCH 02/29] mm/vmscan: wait for the MGLRU aging publish instead of
+Subject: [PATCH 01/26] mm/vmscan: wait for the MGLRU aging publish instead of
  failing the try
 
 MGLRU raises mm_state->seq to seq, under mm_list->lock, when the
@@ -81,10 +81,10 @@ Assisted-by: Claude Opus (claude CLI)
  1 file changed, 78 insertions(+), 1 deletion(-)
 
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index 74f43c3e3..f12a556c8 100644
+index 6a1af9b92..13deb55e0 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
-@@ -4260,6 +4260,75 @@ static bool inc_max_seq(struct lruvec *lruvec, unsigned long seq, int swappiness
+@@ -4248,6 +4248,75 @@ static bool inc_max_seq(struct lruvec *lruvec, unsigned long seq, int swappiness
  	return success;
  }
  
@@ -160,7 +160,7 @@ index 74f43c3e3..f12a556c8 100644
  static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long seq,
  			       int swappiness, bool force_scan)
  {
-@@ -4275,8 +4344,10 @@ static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long seq,
+@@ -4263,8 +4332,10 @@ static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long seq,
  		return inc_max_seq(lruvec, seq, swappiness);
  
  	/* see the comment in iterate_mm_list() */
@@ -172,7 +172,7 @@ index 74f43c3e3..f12a556c8 100644
  
  	/*
  	 * If the hardware doesn't automatically set the accessed bit, fallback
-@@ -4309,6 +4380,12 @@ static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long seq,
+@@ -4297,6 +4368,12 @@ static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long seq,
  	if (success) {
  		success = inc_max_seq(lruvec, seq, swappiness);
  		WARN_ON_ONCE(!success);

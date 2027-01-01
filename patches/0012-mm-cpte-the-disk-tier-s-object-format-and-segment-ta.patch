@@ -1,7 +1,7 @@
-From 021853fdcf73bd088f089c55f979a75233d40fa9 Mon Sep 17 00:00:00 2001
+From 2b64de4eca5e3d7c0d60e78d43c6a89c1cc2d2a7 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:13 +0000
-Subject: [PATCH 15/29] mm/cpte: the disk tier's object format and segment
+Subject: [PATCH 12/26] mm/cpte: the disk tier's object format and segment
  table
 
 Add the data structures of the disk tier, behind the RAM tier.  Later

@@ -1,7 +1,7 @@
-From 00340284a38fce8eaf227b0b3afb09ebbfbdea12 Mon Sep 17 00:00:00 2001
+From ce6c58c9d170961224d2d832d90c20413eccf836 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:08 +0000
-Subject: [PATCH 13/29] drm: count pages stored by cpte in the shrinkers' swap
+Subject: [PATCH 10/26] drm: count pages stored by cpte in the shrinkers' swap
  check
 
 The i915, msm and panthor GEM shrinkers and TTM's backup refuse to move

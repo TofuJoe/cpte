@@ -1,7 +1,7 @@
-From 51e8eca604b6508fac94dd65ec52a11a2f0bce23 Mon Sep 17 00:00:00 2001
+From 462ffc9c65625f6347140963195718bfd764055d Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:20 +0000
-Subject: [PATCH 17/29] mm/cpte: file chunks, the /dev/cpte-ctl UAPI and spill
+Subject: [PATCH 14/26] mm/cpte: file chunks, the /dev/cpte-ctl UAPI and spill
  sizing
 
 Give the disk tier its backing store.  The kernel decides when the tier
@@ -2661,10 +2661,10 @@ index 000000000..399b2d6f0
 +	smp_store_release(&size_inited, true);
 +}
 diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
-index 891b4afa2..c1c9a2a08 100644
+index 20cf3ce11..23e409cce 100644
 --- a/mm/cpte_spill.c
 +++ b/mm/cpte_spill.c
-@@ -3693,6 +3693,60 @@ void cpte_disk_unappend(u32 cid, struct ctab_entry *e, unsigned long w0)
+@@ -3723,6 +3723,60 @@ void cpte_disk_unappend(u32 cid, struct ctab_entry *e, unsigned long w0)
  	cpte_seg_live_sub(fc, loc.segment, CPTE_OBJ_HDR_BYTES + loc.clen, e);
  }
  
@@ -2725,7 +2725,7 @@ index 891b4afa2..c1c9a2a08 100644
  /*
   * Detach, first half.  -EBUSY when a buffer is bound to the chunk,
   * or a segment holds data (a BAD one with live objects too): only an empty chunk
-@@ -3712,3 +3766,62 @@ void cpte_disk_unappend(u32 cid, struct ctab_entry *e, unsigned long w0)
+@@ -3742,3 +3796,62 @@ void cpte_disk_unappend(u32 cid, struct ctab_entry *e, unsigned long w0)
   * look the chunk up without a reference.  The file IO still takes
   * cpte_file_get().
   */

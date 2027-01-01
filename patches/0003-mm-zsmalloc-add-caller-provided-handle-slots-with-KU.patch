@@ -1,7 +1,7 @@
-From 00ac0995d6ebed5ec6261af0a35d45f919453a61 Mon Sep 17 00:00:00 2001
+From 4eba89707199c0d6a49b94be627999be5994e9e9 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:43:51 +0000
-Subject: [PATCH 06/29] mm/zsmalloc: add caller-provided handle slots, with
+Subject: [PATCH 03/26] mm/zsmalloc: add caller-provided handle slots, with
  KUnit tests
 
 zs_malloc() allocates an 8-byte handle word from its own kmem cache for

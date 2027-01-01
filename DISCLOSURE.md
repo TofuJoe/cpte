@@ -11,9 +11,9 @@
 > Claude models (Haiku, Opus, Sonnet and Fable), plus DeepSeek for a few early commits.
 > The commits name their model in an `Assisted-by:` trailer.
 >
-> The series is large: 29 patches, 76 files, 31,525 lines added and 414 removed.
-> 21,547 of the added lines are in 11 new cpte files (7,538 of them are comment lines),
-> and 4,788 are changes to 56 existing files. The other added lines are new tests (3,959),
+> The series is large: 26 patches, 74 files, 31,509 lines added and 410 removed.
+> 21,584 of the added lines are in 11 new cpte files (7,563 of them are comment lines),
+> and 4,735 are changes to 54 existing files. The other added lines are new tests (3,959),
 > new documentation (872) and three new helper files (359).
 >
 > It is an experiment. It is published so that people can read it, and it is not meant
@@ -34,7 +34,7 @@
 ## The trailers
 
 The development history is not published; the series and these tools are the release.
-The 29 public patches are a new split of work from that history, not a copy of its commits.
+The 26 public patches are a new split of work from that history, not a copy of its commits.
 The history also holds work that is not in this series, and some diagnostic counters that the
 series leaves out; in it the read-back on `MADV_WILLNEED` is named `wakepf`, not `willneed`.
 
@@ -44,7 +44,7 @@ The commits of that history name their model in an `Assisted-by:` trailer. The f
 
 The project ran earlier versions of this code on one laptop, a Lenovo ThinkPad X1 Carbon Gen 10; this series itself has not run on real hardware.
 
-Each of the 29 public patches carries `Assisted-by: Claude Opus (claude CLI)`, which
+Each of the 26 public patches carries `Assisted-by: Claude Opus (claude CLI)`, which
 names the session that made the split. checkpatch reports that line as an error
 ("Unrecognized email address") in each patch. The kernel's
 `Documentation/process/coding-assistants.rst` does not give a format for it.
@@ -53,26 +53,26 @@ No patch carries a Signed-off-by line: the series is not a submission, and the A
 
 ## Size, and how it was counted
 
-All counts are on the public series: base mainline commit `4843f6873f7c` (921 commits after v7.4-rc3) and the tree after `git am` of the 29 patches (INSTALL.md, section 2), whose `git rev-parse 'HEAD^{tree}'` is `dd0beca8b3cd47c6f106906e9f22b2306fc866dd`. In the kernel clone after `git am`, `HEAD` is the series' tip, and the commands below count on it. The commit ids that `git am` makes differ with committer and date.
+All counts are on the public series: base mainline commit `4843f6873f7c` (921 commits after v7.4-rc3) and the tree after `git am` of the 26 patches (INSTALL.md, section 2), whose `git rev-parse 'HEAD^{tree}'` is `8bd00374aee540df5c0598c808a16f64fc5f9f45`. In the kernel clone after `git am`, `HEAD` is the series' tip, and the commands below count on it. The commit ids that `git am` makes differ with committer and date.
 
 ```sh
 git diff --stat 4843f6873f7c HEAD | tail -1
-#  76 files changed, 31525 insertions(+), 414 deletions(-)
-git diff --numstat --diff-filter=A 4843f6873f7c HEAD   # 20 new files, 26,737 lines
-git diff --numstat --diff-filter=M 4843f6873f7c HEAD   # 56 changed files, +4,788 / -414
+#  74 files changed, 31509 insertions(+), 410 deletions(-)
+git diff --numstat --diff-filter=A 4843f6873f7c HEAD   # 20 new files, 26,774 lines
+git diff --numstat --diff-filter=M 4843f6873f7c HEAD   # 54 changed files, +4,735 / -410
 ```
 
 | Part | Files | Lines added |
 |---|---|---|
-| New cpte files: `mm/cpte.c`, `cpte_ctab.c`, `cpte_file.c`, `cpte_file.h`, `cpte_gc.c`, `cpte_internal.h`, `cpte_shmem.c`, `cpte_size.c`, `cpte_spill.c`, `include/linux/cpte.h`, `include/uapi/linux/cpte.h` | 11 | 21,547 |
-| ... of which comment lines / blank lines / other lines | | 7,538 / 1,590 / 12,419 |
+| New cpte files: `mm/cpte.c`, `cpte_ctab.c`, `cpte_file.c`, `cpte_file.h`, `cpte_gc.c`, `cpte_internal.h`, `cpte_shmem.c`, `cpte_size.c`, `cpte_spill.c`, `include/linux/cpte.h`, `include/uapi/linux/cpte.h` | 11 | 21,584 |
+| ... of which comment lines / blank lines / other lines | | 7,563 / 1,591 / 12,430 |
 | Other new code: `mm/acomp_pcpu.c` and `.h` (moved out of zswap), `include/linux/anon_backing.h` | 3 | 359 |
 | New KUnit tests: `mm/cpte_ctab_kunit.c`, `mm/cpte_spill_kunit.c`, `mm/zsmalloc_kunit.c`, `drivers/gpu/drm/ttm/tests/ttm_backup_test.c` | 4 | 3,959 |
 | New documentation: `Documentation/admin-guide/mm/cpte.rst`, `Documentation/ABI/testing/sysfs-kernel-mm-cpte` | 2 | 872 |
-| Changes to existing files under `mm/` (the largest: `vmscan.c` +1,629, `shmem.c` +594, `internal.h` +357, `workingset.c` +354, `memcontrol.c` +352, `page_alloc.c` +212) | 24 | 4,257 (414 removed in all existing files: 399 of them in `mm/`) |
-| Changes to other existing code (headers, `fs/proc`, `kernel/fork.c`, four DRM drivers, s390, MAINTAINERS) | 29 | 504 |
+| Changes to existing files under `mm/` (the largest: `vmscan.c` +1,613, `shmem.c` +594, `internal.h` +357, `workingset.c` +354, `memcontrol.c` +352, `page_alloc.c` +212) | 23 | 4,218 (410 removed in all existing files: 395 of them in `mm/`) |
+| Changes to other existing code (headers, `fs/proc`, `kernel/fork.c`, four DRM drivers, s390, MAINTAINERS) | 28 | 490 |
 | Changes to existing documentation | 3 | 27 |
-| **Total** | **76** | **31,525** |
+| **Total** | **74** | **31,509** |
 
 A comment line is a line that starts a comment (`/*` or `//`, after any indentation) or
 continues a block comment. A blank line is empty or white space. Other lines include
@@ -80,8 +80,8 @@ continues a block comment. A blank line is empty or white space. Other lines inc
 
 Two figures in earlier private drafts were wrong, and this text does not use them:
 
-- "about 27,000 lines of core code". The new cpte files have 21,547 lines, 7,538 of them
-  comments, and the changes to existing files add 4,788 more.
+- "about 27,000 lines of core code". The new cpte files have 21,584 lines, 7,563 of them
+  comments, and the changes to existing files add 4,735 more.
 - A metadata budget (`meta_budget_pct`), a ceiling override (`ceiling_override_bytes`)
   and a cap on records of 2 % of RAM. None of these exists in the series. The only limit
   on the size of the disk tier is `/sys/kernel/mm/cpte/spill/max_bytes`, which defaults

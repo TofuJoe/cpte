@@ -1,7 +1,7 @@
-From 94020e7ab0346c54c66e30f6f814922ddac23976 Mon Sep 17 00:00:00 2001
+From cc33f879c2bebdf6178b5e96cf5d924731b469a9 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 19:59:27 +0000
-Subject: [PATCH 27/29] mm/cpte: read a raw or big object's segment ahead
+Subject: [PATCH 24/26] mm/cpte: read a raw or big object's segment ahead
 
 A raw or big object (compressed to more than 3/4 of a page) is never
 promoted back to RAM, so every refault of one reads the disk.  When a
@@ -416,7 +416,7 @@ index 425d22706..04e0514fb 100644
   * The GC's identity helpers, shared with the promotion (cpte_spill.c).  cpte_seg_id_same():
   * the generation and sequence of a segment at a check.  cpte_disk_loc_same(): a DISK word's
 diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
-index fb642735c..87118f20c 100644
+index 764a863fe..34ba13314 100644
 --- a/mm/cpte_spill.c
 +++ b/mm/cpte_spill.c
 @@ -79,7 +79,8 @@ int cpte_obj_hdr_check(const void *src, u32 cid, u32 clen, bool raw, const void
@@ -634,7 +634,7 @@ index fb642735c..87118f20c 100644
  	return 0;
  fail:
  	for (i = 0; i < CPTE_STAGE_NR; i++)
-@@ -5267,6 +5396,414 @@ int cpte_disk_read(u32 cid, unsigned long w0, u8 *buf, struct page **pg,
+@@ -5304,6 +5433,414 @@ int cpte_disk_read(u32 cid, unsigned long w0, u8 *buf, struct page **pg,
  	return ret;
  }
  

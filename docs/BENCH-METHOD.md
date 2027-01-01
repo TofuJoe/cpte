@@ -56,14 +56,16 @@ are listed with the wins (the summary at the top of this file). The baselines ar
 
 ### 2.1 The kernel that ran
 
-All four arms boot **one bzImage**, built from the published series: Linux mainline commit `4843f6873f7c` (921 commits after v7.4-rc3) plus the 29 patches
-in `patches/` as benchmarked. The tree after `git am` was `137f506021ee1f645deb286fc74e570b78af3f35`, the kernel
+All four arms boot **one bzImage**, built from the series as benchmarked: Linux mainline commit `4843f6873f7c` (921 commits after v7.4-rc3) plus the 29 patches
+of the previous release (`patches/` now holds 26; see the end of this section). The tree after `git am` was `137f506021ee1f645deb286fc74e570b78af3f35`, the kernel
 release string is `7.4.0-rc3-g9b9ec9ccb6f9`, and the commit it was built from is
 `9b9ec9ccb6f9b5c906b70585d7cf3e8a13819fdf`. Its bzImage has sha256
 `ba18cf6e69c81c94f733c811b9eff90c9ec347970e32315ff65fcf65b320ecd9` (the `bzimage_sha256` pin in `bench/pubbench/BENCH.pins`).
 The harness refuses to start a run if a pinned value does not match what it finds.
-The patches in this release give the tree `dd0beca8b3cd47c6f106906e9f22b2306fc866dd`: against the benchmarked tree they change only comments,
-SPDX tags, the ABI document's Contact lines and commit messages (copyright lines and credit), no line of code.
+The patches in this release give the tree `8bd00374aee540df5c0598c808a16f64fc5f9f45`: against the benchmarked tree they drop
+three fixes to mainline code that cpte does not need (the memcg reclaim stats flush, the shrinker bits and the i915 unlock),
+put every WARM chunk of a memory cgroup above its `memory.high` in the spill scope (patches 13 and 16), and change comments,
+SPDX tags, the ABI document's Contact lines and commit messages (copyright lines and credit). The benchmark did not run this tree.
 
 The kernel config has sha256 `9e0e14755d6bdf5e7ea1ab537875446e0dd2a9a685ee0200599ba4565c121ab2` (the `config_sha256` pin). It
 is Fedora 44's release config plus `CONFIG_CPTE=y` and `CONFIG_CPTE_FILE=y`, with `MAXSMP` off, `NR_CPUS=512` and
@@ -82,17 +84,17 @@ branches. A control that would measure that residue (the same kernel with `CONFI
 The provisioner of arm 4 is the program built from `tools/cpte-provisioner` in this repository (sha256
 `e9aad2f319c5ffa7cf9c63469aa7779e59a0bcabe4853925aaac9655593a5fbe`, the `provisioner_sha256` pin).
 
-### 2.2 The cut the functional tests booted, against the published series
+### 2.2 The cut the functional tests booted, against the benchmarked series
 
-The functional tests described in docs/TESTING.md booted a cut of the series one step before the published
-one, whose tree is `d6ec83884b99cef0b4fcdcb24938b8fb5772d8e8`. This section lists what the published tree changes against
-that cut. The benchmark in this text ran the published series, not that cut.
+The functional tests described in docs/TESTING.md booted a cut of the series one step before the benchmarked
+one, whose tree is `d6ec83884b99cef0b4fcdcb24938b8fb5772d8e8`. This section lists what the benchmarked tree changes against
+that cut. The benchmark in this text ran the benchmarked series, not that cut.
 
 - `mm/Kconfig`: `CONFIG_CPTE` now depends on `ZSMALLOC=y` and on `CRYPTO_ZSTD=y` or `CRYPTO_LZ4=y` (it was `ZSMALLOC`,
   and the compressor was in the help text), and `ACOMP_PCPU` has `depends on CRYPTO` instead of `select CRYPTO`,
   which Kconfig needs once `CPTE` depends on a crypto symbol.
 - One comment line above `cpte_disable()` in `mm/cpte.c` is reworded.
-- A sentence of patch 1's message is dropped.
+- A sentence of the message of that series' patch 1 (a fix this release drops) is dropped.
 
 The default config, the benchmark-style config and the KASAN config give the same `.config` with and without these
 changes. In a `CPTE=y` KASAN-and-KUnit build of the two cuts, 3259 objects were compared: `mm/cpte*.o`, `acomp_pcpu.o`,

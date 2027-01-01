@@ -1,7 +1,7 @@
-From 55c281767026037170219d9392137f21de748a8e Mon Sep 17 00:00:00 2001
+From 70a2617330598956ab76775d911728ec8fb99bae Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:41 +0000
-Subject: [PATCH 25/29] mm/cpte: KUnit tests for the ctab and the spill tier
+Subject: [PATCH 22/26] mm/cpte: KUnit tests for the ctab and the spill tier
 
 Add two KUnit suites under CONFIG_CPTE_KUNIT_TEST.  Both run at boot.
 

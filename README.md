@@ -2,7 +2,7 @@
 
 **Be a user - stop obsessing over free RAM and just open everything all the time.**
 
-Inline compressed pages for the Linux kernel, with dynamic spill to disk. Experimental: 29 patches on mainline `4843f6873f7c` (just after v7.4-rc3), 31,500
+Inline compressed pages for the Linux kernel, with dynamic spill to disk. Experimental: 26 patches on mainline `4843f6873f7c` (just after v7.4-rc3), 31,500
 lines, written and reviewed by AI ([details](DISCLOSURE.md)). Off unless you boot with `cpte=on`.
 
 ## Why?
@@ -59,7 +59,7 @@ But it works, and it works well. Days until the year of the Linux desktop: *n* -
 | App switch p95, ms | - | 762 | 1280 | **488** |
 | System CPU per GiB opened, s | - | **4.6** | 11.8 | 13.9 |
 
-Synthetic load, default settings. [Method and every run](docs/BENCH-METHOD.md#benchmark-synthetic-one-host-3-runs-per-arm).
+Synthetic load, default settings. [Method and every run](docs/BENCH-METHOD.md#benchmark-synthetic-one-host-3-runs-per-arm). These numbers are from the v0.1 series (29 patches); the benchmark has not run on this one.
 
 ## How it works
 

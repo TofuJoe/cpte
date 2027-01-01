@@ -1,7 +1,7 @@
-From 18383707f39047e65eeb01925913046584b5c144 Mon Sep 17 00:00:00 2001
+From e057e1e625a7c7a4c79f69793cf2e6941addc295 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:06 +0000
-Subject: [PATCH 12/29] mm/cpte: one capacity helper for anon backing, and
+Subject: [PATCH 09/26] mm/cpte: one capacity helper for anon backing, and
  memcg accounting
 
 Reclaim, the OOM killer and memcg ask "is there somewhere to put anon,
@@ -873,7 +873,7 @@ index 5d48bd862..2b9bbc84b 100644
  			oc->totalpages += node_present_pages(nid);
  		return CONSTRAINT_CPUSET;
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index 951eac354..57c632828 100644
+index 1521db218..3fbb02c92 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
 @@ -65,6 +65,7 @@
@@ -916,7 +916,7 @@ index 951eac354..57c632828 100644
  		    !reclaimable_anon_is_low(memcg, nid, sc))
  			return true;
  	}
-@@ -2921,8 +2927,13 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
+@@ -2909,8 +2915,13 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
  static bool can_age_anon_pages(struct lruvec *lruvec,
  			       struct scan_control *sc)
  {
@@ -932,7 +932,7 @@ index 951eac354..57c632828 100644
  		return true;
  
  	/* Also valuable if anon pages can be demoted: */
-@@ -3007,6 +3018,7 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
+@@ -2995,6 +3006,7 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
  	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
  	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
  	int swappiness = sc_swappiness(sc, memcg);
@@ -940,7 +940,7 @@ index 951eac354..57c632828 100644
  
  	if (swappiness == SWAPPINESS_ANON_ONLY)
  		return swappiness;
-@@ -3014,8 +3026,10 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
+@@ -3002,8 +3014,10 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
  	if (!sc->may_swap)
  		return 0;
  

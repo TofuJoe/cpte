@@ -1,7 +1,7 @@
-From a9fbeeba5fa2d8606a9b9513891fb3e4196210c2 Mon Sep 17 00:00:00 2001
+From bd98fbef1365a2c6ff843cfb43e0f73d0e996fc4 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:22 +0000
-Subject: [PATCH 18/29] mm/cpte: disk GC and discard
+Subject: [PATCH 15/26] mm/cpte: disk GC and discard
 
 Freed disk objects leave holes in their segments, and a segment is only
 reused once all of its objects are gone.  Add the garbage collector
@@ -1363,7 +1363,7 @@ index bec629385..5efdd2f84 100644
  int cpte_spill_attach(struct cpte_file *f, u32 id, u32 nr_segs);
  int cpte_spill_detach(u32 id, struct cpte_fchunk **fcp);
 diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
-index c1c9a2a08..d3192dd6d 100644
+index 23e409cce..4acfdc546 100644
 --- a/mm/cpte_spill.c
 +++ b/mm/cpte_spill.c
 @@ -1226,6 +1226,70 @@ static const char * const cpte_seg_names[] = {

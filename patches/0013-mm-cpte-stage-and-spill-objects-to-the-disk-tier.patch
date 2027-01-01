@@ -1,7 +1,7 @@
-From c402b02cc84ffb1cb65c80830915061a5b07e378 Mon Sep 17 00:00:00 2001
+From f8612b0b36309c84f571bc71d701f593e0c12e9c Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:17 +0000
-Subject: [PATCH 16/29] mm/cpte: stage and spill objects to the disk tier
+Subject: [PATCH 13/26] mm/cpte: stage and spill objects to the disk tier
 
 Add the write side of the disk tier: the staging buffers, the mover that
 spills RAM-tier objects to disk, the stores that go to disk directly,
@@ -25,8 +25,10 @@ failed, MOVE is released and the RAM copy stays.  MOVE is a reference,
 so the entry, its cid and its table chunk stay allocated while a move
 is in flight and the commit needs no ABA check.  The mover scans the
 COLD table chunks first, then the WARM ones born before the oldest COLD
-chunk, oldest first in each class.  It never blocks: no free buffer or
-segment just ends the scan.
+chunk, oldest first in each class.  A memory cgroup above its
+memory.high, or below an ancestor above its own, has every WARM chunk
+in scope, because its RAM-tier charge is what keeps it over the high.
+The mover never blocks: no free buffer or segment just ends the scan.
 
 A store can also append directly to a buffer, with no RAM copy.  Such
 an object has no other copy until its segment is written, so a failed
@@ -47,6 +49,9 @@ their RAM is freed at IO completion; cpte_spill_ram_count() counts the
 RAM-tier pages in scope; cpte_spill_offer_now() tells whether a store
 may open another segment on a node.  No write or discard is submitted
 while storage is suspended (cpte_storage_off()).
+memcontrol.c gains mem_cgroup_over_high(), mem_find_max_overage()'s
+test without its delay, for the spill scope and, later in this series,
+the drain, where a throttled sleep is not wanted.
 
 Reclaim learns about refused stores through reclaim_state.  When the
 BUSY refusals of a shrink_node() pass (the mover's share capped at
@@ -62,21 +67,24 @@ Documentation/admin-guide/mm/cpte.rst ("Waiting for a grow"; "Locking
 and lifetime rules": L3, L6), added later in this series.
 
 With CONFIG_CPTE=n, the changes that build are the three counters
-in reclaim_state, reclaim_throttle_wake_writeback(), which nothing
-calls, and the throttle that shrink_node() runs after each pass.  The
+in reclaim_state, reclaim_throttle_wake_writeback() and
+mem_cgroup_over_high(), which nothing calls, and the throttle that
+shrink_node() runs after each pass.  The
 throttle has no effect: the counters stay 0, and cpte_tier_busy_now()
 and cpte_rprime_pass() return false.
 
 Assisted-by: Claude Opus (claude CLI)
 ---
- include/linux/cpte.h |   11 +
- include/linux/swap.h |   22 +
- mm/cpte.c            |   18 +
- mm/cpte_internal.h   |  406 ++++++
- mm/cpte_spill.c      | 2876 ++++++++++++++++++++++++++++++++++++++++--
- mm/internal.h        |    7 +
- mm/vmscan.c          |  109 ++
- 7 files changed, 3335 insertions(+), 114 deletions(-)
+ include/linux/cpte.h       |   11 +
+ include/linux/memcontrol.h |    2 +
+ include/linux/swap.h       |   22 +
+ mm/cpte.c                  |   18 +
+ mm/cpte_internal.h         |  406 +++++
+ mm/cpte_spill.c            | 2906 ++++++++++++++++++++++++++++++++++--
+ mm/internal.h              |    7 +
+ mm/memcontrol.c            |   16 +
+ mm/vmscan.c                |  109 ++
+ 9 files changed, 3383 insertions(+), 114 deletions(-)
 
 diff --git a/include/linux/cpte.h b/include/linux/cpte.h
 index 4cd83401a..08f805f76 100644
@@ -106,6 +114,19 @@ index 4cd83401a..08f805f76 100644
  static inline bool cpte_anon_store_on(void)
  {
  	return false;
+diff --git a/include/linux/memcontrol.h b/include/linux/memcontrol.h
+index 4cb2a291f..f0701716b 100644
+--- a/include/linux/memcontrol.h
++++ b/include/linux/memcontrol.h
+@@ -911,6 +911,8 @@ static inline bool mm_match_cgroup(struct mm_struct *mm,
+ 
+ struct cgroup_subsys_state *get_mem_cgroup_css_from_folio(const struct folio *folio);
+ ino_t page_cgroup_ino(const struct page *page);
++/* @memcg or an ancestor is above its memory.high (cpte's drain). */
++bool mem_cgroup_over_high(struct mem_cgroup *memcg);
+ 
+ static inline bool mem_cgroup_online(struct mem_cgroup *memcg)
+ {
 diff --git a/include/linux/swap.h b/include/linux/swap.h
 index bd477593a..0c72601fb 100644
 --- a/include/linux/swap.h
@@ -674,7 +695,7 @@ index ace50a41d..477155c50 100644
  enum cpte_stat {
  	CPTE_ST_STORE_ATTEMPT,
 diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
-index 038993dbc..891b4afa2 100644
+index 038993dbc..20cf3ce11 100644
 --- a/mm/cpte_spill.c
 +++ b/mm/cpte_spill.c
 @@ -400,6 +400,16 @@ struct cpte_fchunk *cpte_fchunk_unregister(u32 id)
@@ -1074,7 +1095,7 @@ index 038993dbc..891b4afa2 100644
  /*
   * A chunk's live bytes, as the chunk table shows them and the drain counts them (L_t).
   * The caller holds rcu_read_lock over cpte_fchunks (fc is freed only after a grace period).
-@@ -915,143 +1263,2423 @@ static u64 cpte_fchunk_live_bytes(struct cpte_fchunk *fc)
+@@ -915,143 +1263,2453 @@ static u64 cpte_fchunk_live_bytes(struct cpte_fchunk *fc)
  	return live;
  }
  
@@ -2156,7 +2177,7 @@ index 038993dbc..891b4afa2 100644
 +struct spill_scan {
 +	int nid;
 +	int class;			/* CTAB_COLD, then CTAB_WARM */
-+	bool warm;			/* WARM: only chunks born before cold_birth */
++	bool warm;			/* WARM: born before cold_birth (off over the high) */
 +	unsigned long cold_birth;	/* the oldest COLD chunk in scope */
 +	struct cpte_stage *b;		/* the buffer this round fills */
 +	u64 seq;			/* the token of that buffer's open */
@@ -2364,11 +2385,34 @@ index 038993dbc..891b4afa2 100644
 +}
 +
 +/*
++ * The spill scope over the high: a memcg above its memory.high, or below an ancestor
++ * above its own, has every WARM chunk in scope, after its COLD chunks.  The birth
++ * filter (WARM only if born before the oldest COLD chunk) keeps a working set in
++ * RAM while reclaim only balances.  Over the high, the RAM tier's charge is what keeps
++ * the memcg there, and nothing else moves it out of a frozen memcg.  A frozen memcg
++ * reclaimed after its pages were faulted back stores nearly every page WARM (the
++ * refaulted folios are workingset), in chunks born after one old COLD chunk: the filter
++ * left them out of count(), the drain's arm and its pass, so the memcg's reclaim counted
++ * the stores as reclaimed while their RAM-tier charge kept it several times over its high.
++ * The drain's arm and its UNDER stop ask this same test, so an armed drain never finds
++ * its memcg's RAM out of scope.  A walk asks once, at its start, and its callbacks use
++ * that answer.
++ */
++static bool spill_over_high(struct mem_cgroup *memcg)
++{
++#ifdef CONFIG_MEMCG
++	return memcg && mem_cgroup_over_high(memcg);
++#else
++	return false;
++#endif
++}
++
++/*
 + * RAM entries of the WARM chunks in scope, born before @cold_birth when @warm.  A
 + * busy chunk is not counted, so the count is an estimate, never an overcount.
 + */
 +struct spill_warm {
-+	bool warm;
++	bool warm;			/* the birth filter applies (not over the high) */
 +	unsigned long cold_birth;
 +	unsigned long ram;
 +};
@@ -2390,16 +2434,19 @@ index 038993dbc..891b4afa2 100644
 +
 +/*
 + * The RAM-tier pages the shrinker may spill in scope (count()): the
-+ * COLD chunks, and the WARM chunks born before the oldest COLD chunk.  The caller
-+ * applies the protection, from the lruvec's disk refaults.
++ * COLD chunks, and the WARM chunks born before the oldest COLD chunk, or every WARM
++ * chunk of a memcg over its high.  The caller applies the protection, from the
++ * lruvec's disk refaults; the drain's arm and stops read this count as it is.
 + */
 +unsigned long cpte_spill_ram_count(int nid, struct mem_cgroup *memcg)
 +{
 +	struct spill_cold cold = { 0 };
 +	struct spill_warm warm = { 0 };
++	bool over = spill_over_high(memcg);
 +
 +	ctab_lru_walk(CTAB_COLD, nid, memcg, spill_cold_cb, &cold, ULONG_MAX);
-+	warm.warm = cold.any;		/* no COLD chunk: every WARM chunk counts */
++	/* No COLD chunk, or over the high: every WARM chunk counts. */
++	warm.warm = cold.any && !over;
 +	warm.cold_birth = cold.oldest;
 +	ctab_lru_walk(CTAB_WARM, nid, memcg, spill_warm_cb, &warm, ULONG_MAX);
 +	return cold.ram + warm.ram;
@@ -2453,10 +2500,11 @@ index 038993dbc..891b4afa2 100644
 + * The mover.  Scans the chunks of @nid (of @memcg, or of
 + * every memcg on the node when NULL) and moves up to @nr RAM entries, in the order
 + * of the RAM tier's classes: the COLD chunks, then the WARM chunks born before the oldest
-+ * COLD chunk, oldest first in each class.  A round fills one open buffer, and the
-+ * buffer is written when the round ends.  A round ends when the buffer is full (the
-+ * next round opens another), when the budget is spent, or when the walk runs out of
-+ * candidates.  No free buffer or segment ends the scan: it never blocks.  Returns
++ * COLD chunk (every WARM chunk over the high), oldest first in each class.
++ * A round fills one open buffer, and the buffer is written when the round ends.
++ * A round ends when the buffer is full (the next round opens another), when the
++ * budget is spent, or when the walk runs out of candidates.  No free buffer or
++ * segment ends the scan: it never blocks.  Returns
 + * the copies made; their commits follow in the completion worker.
 + */
 +/* One walk of a class: one memcg's list (its scope), or every memcg's (the test hook). */
@@ -2525,16 +2573,19 @@ index 038993dbc..891b4afa2 100644
 +{
 +	struct spill_scan ss = { .nid = nid, .budget = nr };
 +	struct spill_cold cold = { 0 };
++	bool over;
 +	int cls;
 +
 +	if (!nr || nid < 0 || nid >= MAX_NUMNODES || !READ_ONCE(cpte_stage_tab[nid]))
 +		return 0;
++	/* Asked once, so every round of this scan has one scope (NULL: false). */
++	over = spill_over_high(memcg);
 +	spill_walk(CTAB_COLD, nid, memcg, all, spill_cold_cb, &cold);
 +	ss.cold_birth = cold.oldest;
 +
 +	for (cls = CTAB_COLD; cls <= CTAB_WARM && ss.budget; cls++) {
 +		ss.class = cls;
-+		ss.warm = cls == CTAB_WARM && cold.any;
++		ss.warm = cls == CTAB_WARM && cold.any && !over;
 +		for (;;) {
 +			unsigned long before = ss.moved;
 +			u64 seq = 0;
@@ -3612,7 +3663,7 @@ index 038993dbc..891b4afa2 100644
   * cpte_disk_free(), but no DISK entry was listed, so there is no ctab_disk_del().  The
   * chunk is found as there: the segment holds live until this call.
   */
-@@ -1064,3 +3692,23 @@ void cpte_disk_unappend(u32 cid, struct ctab_entry *e, unsigned long w0)
+@@ -1064,3 +3722,23 @@ void cpte_disk_unappend(u32 cid, struct ctab_entry *e, unsigned long w0)
  		return;
  	cpte_seg_live_sub(fc, loc.segment, CPTE_OBJ_HDR_BYTES + loc.clen, e);
  }
@@ -3664,8 +3715,35 @@ index 3b51d410a..c7eda8404 100644
  static inline void acct_reclaim_writeback(struct folio *folio)
  {
  	pg_data_t *pgdat = folio_pgdat(folio);
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index c1fcec88e..9354fc8ed 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -2567,6 +2567,22 @@ static u64 mem_find_max_overage(struct mem_cgroup *memcg)
+ 	return max_overage;
+ }
+ 
++/*
++ * The over-high drain: is @memcg, or an ancestor below the root, above
++ * its memory.high?  mem_find_max_overage()'s condition without its delay (calculate_overage() is 0
++ * exactly when usage <= high).  cpte asks this from the shrinker and from the drain, where a
++ * throttled sleep is not wanted.
++ */
++bool mem_cgroup_over_high(struct mem_cgroup *memcg)
++{
++	do {
++		if (page_counter_read(&memcg->memory) > READ_ONCE(memcg->memory.high))
++			return true;
++	} while ((memcg = parent_mem_cgroup(memcg)) && !mem_cgroup_is_root(memcg));
++
++	return false;
++}
++
+ static u64 swap_find_max_overage(struct mem_cgroup *memcg)
+ {
+ 	u64 overage, max_overage = 0;
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index fa096db86..4ace72298 100644
+index 0bdf32de0..7e22a1d97 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
 @@ -668,6 +668,22 @@ void reclaim_throttle(pg_data_t *pgdat, enum vmscan_throttle_state reason)
@@ -3691,7 +3769,7 @@ index fa096db86..4ace72298 100644
  /*
   * Account for folios written if tasks are throttled waiting on dirty
   * folios to clean. If enough folios have been cleaned since throttling
-@@ -6698,6 +6714,93 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
+@@ -6686,6 +6702,93 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
  	} while ((memcg = mem_cgroup_iter(target_memcg, memcg, partial)));
  }
  
@@ -3785,7 +3863,7 @@ index fa096db86..4ace72298 100644
  static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
  {
  	unsigned long nr_reclaimed, nr_scanned, nr_node_reclaimed;
-@@ -6706,7 +6809,10 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
+@@ -6694,7 +6797,10 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
  
  	if ((lru_gen_enabled() || lru_gen_switching()) && root_reclaim(sc)) {
  		memset(&sc->nr, 0, sizeof(sc->nr));
@@ -3796,7 +3874,7 @@ index fa096db86..4ace72298 100644
  
  		if (!lru_gen_switching())
  			return;
-@@ -6717,6 +6823,7 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
+@@ -6705,6 +6811,7 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
  
  again:
  	memset(&sc->nr, 0, sizeof(sc->nr));
@@ -3804,7 +3882,7 @@ index fa096db86..4ace72298 100644
  
  	nr_reclaimed = sc->nr_reclaimed;
  	nr_scanned = sc->nr_scanned;
-@@ -6796,6 +6903,8 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
+@@ -6784,6 +6891,8 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
  	     test_bit(LRUVEC_NODE_CONGESTED, &target_lruvec->flags)))
  		reclaim_throttle(pgdat, VMSCAN_THROTTLE_CONGESTED);
  

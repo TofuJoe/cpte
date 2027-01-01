@@ -82,12 +82,12 @@ feature is turned on (`Documentation/admin-guide/blockdev/zram.rst`).
 | | |
 |---|---|
 | Base | Linux mainline commit `4843f6873f7c` (921 commits after v7.4-rc3) |
-| Series | 29 patches: 76 files changed, 31,525 lines added, 414 removed. After `git am` (INSTALL.md, section 2), `git diff --stat 4843f6873f7c HEAD` prints that diffstat and `git rev-parse 'HEAD^{tree}'` prints `dd0beca8b3cd47c6f106906e9f22b2306fc866dd`. The commit ids differ from run to run, because they include the committer and the date; the tree id does not |
-| Patches 1-4 | fixes to mainline code found on the way (memcg reclaim stats flush, MGLRU aging, shrinker bits, i915). They do not depend on cpte. cpte does not need patches 1, 3 and 4: patch 1 acts only on the classic LRU (`prepare_scan_control()` returns before the flush under MGLRU, which cpte requires); patch 3 has no user in this series (every memcg-aware shrinker in the tree uses a memcg `list_lru`; xe registers with `shrinker_alloc(0, ...)`); patch 4 changes i915 code that is not reached today (shmem never sets `PAGECACHE_TAG_DIRTY`, which `writeback_iter()` looks up), and the same handling was posted first by Matthias Goergens. Patch 2 acts on the MGLRU path cpte runs on. In private tests (not published), without it an OOM kill was seen only with the aging publisher held on purpose by a test hook, with cpte off (conventional zram swap) and with cpte on (4 of 4 runs each); it was not seen without the hold (0 kills in 9 runs and in 36 boots of another layout), so the problem does not depend on cpte, and whether it happens without a forced hold is not shown. Follow-up for the next release: drop patches 1, 3 and 4 |
-| GPU drivers | the series changes 7 files under `drivers/gpu`: the shrinkers' swap check in i915, msm and panthor, and TTM's `ttm_backup_bytes_avail()`, also count the room cpte has (`nr_anon_backing_pages()`, patch 13); i915 unlocks a folio that `shmem_write_folio()` returns still locked (patch 4; that code is not reached today); and a new KUnit test covers TTM's backup into shmem (`ttm_backup_test.c` and its Makefile line, also patch 13). Nothing else in the GPU drivers changes |
+| Series | 26 patches: 74 files changed, 31,509 lines added, 410 removed. After `git am` (INSTALL.md, section 2), `git diff --stat 4843f6873f7c HEAD` prints that diffstat and `git rev-parse 'HEAD^{tree}'` prints `8bd00374aee540df5c0598c808a16f64fc5f9f45`. The commit ids differ from run to run, because they include the committer and the date; the tree id does not |
+| Patch 1 | a fix to mainline code found on the way (MGLRU aging). It does not depend on cpte, and it acts on the MGLRU path cpte runs on. In private tests (not published), without it an OOM kill was seen only with the aging publisher held on purpose by a test hook, with cpte off (conventional zram swap) and with cpte on (4 of 4 runs each); it was not seen without the hold (0 kills in 9 runs and in 36 boots of another layout), so the problem does not depend on cpte, and whether it happens without a forced hold is not shown. The previous release also carried three other fixes to mainline code, which cpte does not need, and this release drops them: the memcg reclaim stats flush acted only on the classic LRU (`prepare_scan_control()` returns before the flush under MGLRU, which cpte requires); the shrinker bits fix had no user in the series (every memcg-aware shrinker in the tree uses a memcg `list_lru`; xe registers with `shrinker_alloc(0, ...)`); the i915 unlock changed code that is not reached today (shmem never sets `PAGECACHE_TAG_DIRTY`, which `writeback_iter()` looks up), and the same handling was posted first by Matthias Goergens |
+| GPU drivers | the series changes 6 files under `drivers/gpu`: the shrinkers' swap check in i915, msm and panthor, and TTM's `ttm_backup_bytes_avail()`, also count the room cpte has (`nr_anon_backing_pages()`, patch 10); and a new KUnit test covers TTM's backup into shmem (`ttm_backup_test.c` and its Makefile line, also patch 10). Nothing else in the GPU drivers changes |
 | Default | built in but off: nothing happens without `cpte=on` on the kernel command line |
 | Architectures | x86-64 only, built and tested |
-| Tested | QEMU/KVM guests (lockdep and `DEBUG_VM`, two of three runs with KASAN); functional tests, plus one timed benchmark. Earlier private builds ran on one laptop, a Lenovo ThinkPad X1 Carbon Gen 10. The list of what was **not** tested is in [TESTING.md](TESTING.md) |
+| Tested | QEMU/KVM guests (lockdep and `DEBUG_VM`, two of three runs with KASAN); functional tests, plus one timed benchmark, all on the previous 29-patch series (what ran on this series is in [TESTING.md](TESTING.md)). Earlier private builds ran on one laptop, a Lenovo ThinkPad X1 Carbon Gen 10. The list of what was **not** tested is in [TESTING.md](TESTING.md) |
 | Benchmarks | one synthetic benchmark, one host, 3 runs per arm: see "Benchmark" below; method and every run in `docs/BENCH-METHOD.md` |
 | Support | none |
 
@@ -139,7 +139,7 @@ provisioner's source:
   page. This drain is untested on this series.
 - The encryption of the disk tier reuses its key and tweak within a chunk id. The key
   is one random key per boot, and the tweak is only the chunk id and the page index.
-  Patch 17 says: "chunk ids are reused after a detach, so a file attached later under
+  Patch 14 says: "chunk ids are reused after a detach, so a file attached later under
   the same id is encrypted under the same key and tweaks." In plain words: when the
   same page position of a chunk id is written twice, the two versions are encrypted in
   the same way, so equal 16-byte pieces give equal ciphertext. Someone who can read the
@@ -156,7 +156,7 @@ provisioner's source:
 
 | Path | What |
 |---|---|
-| `patches/` | the 29 cpte patches (`0001-...` to `0029-...`), `series` (their order) and `BASE` (the base commit `4843f6873f7c`); apply them to that tree |
+| `patches/` | the 26 cpte patches (`0001-...` to `0026-...`), `series` (their order) and `BASE` (the base commit `4843f6873f7c`); apply them to that tree |
 | `tools/cpte-provisioner/` | the provisioner: its C source, its Makefile, a copy of its UAPI header (`include/linux/cpte.h`), its systemd unit and the conf file example the unit reads (the provisioner's unit tests are not published) |
 | `tools/cpte-install/` | `cpte-enable` (the boot check) and its systemd unit, and `cpte-spill.conf` (a tmpfiles.d file for the spill limit): see BUILD.md, section 4 |
 | `config/` | `cpte-bench.config`, the kernel config of the benchmark |

@@ -1,7 +1,7 @@
-From 58eeab44985fad8c27ae8afb6f6a702cabf5fd1d Mon Sep 17 00:00:00 2001
+From 2a1bd7321eed50c85dab5701e2963d888e43db34 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:43:58 +0000
-Subject: [PATCH 09/29] mm/cpte: add the ctab, the cid to entry table
+Subject: [PATCH 06/26] mm/cpte: add the ctab, the cid to entry table
 
 Every stored page is named by a 32-bit compressed object id (cid).
 Add the table that maps a cid to its 16-byte entry, the ctab.

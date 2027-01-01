@@ -1,7 +1,7 @@
-From 405221a3a1ecd2ff11dcca399d98c0bace8642d3 Mon Sep 17 00:00:00 2001
+From ee74cbfcfc6d4bae7c4b5d25300599f9aa8e1997 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:30 +0000
-Subject: [PATCH 21/29] mm/cpte: wait for the disk tier to grow, and hold kills
+Subject: [PATCH 18/26] mm/cpte: wait for the disk tier to grow, and hold kills
  while it does
 
 A grow takes time: the provisioner has to create and attach a file.
@@ -1127,7 +1127,7 @@ index a81778167..015e3cb5f 100644
  bool cpte_file_grow_pending(void);
  bool cpte_size_grow_coming(void);
 diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
-index 90359e940..951323442 100644
+index 63e30a355..6b8fa378d 100644
 --- a/mm/cpte_spill.c
 +++ b/mm/cpte_spill.c
 @@ -1011,6 +1011,11 @@ static atomic_long_t cpte_tier_busy_pages;
@@ -1142,7 +1142,7 @@ index 90359e940..951323442 100644
  /*
   * Only BUSY throttles.  BUSY (no store buffer of the node FREE or OPEN with
   * room) is the one cause a completion ends; FLOOR and NOCHUNK need GC or an attach.
-@@ -3527,6 +3532,28 @@ static bool cpte_seg_room_scan(bool *attached)
+@@ -3553,6 +3558,28 @@ static bool cpte_seg_room_scan(bool *attached)
  	return room;
  }
  
@@ -1171,7 +1171,7 @@ index 90359e940..951323442 100644
  /* Whether @nid has a staging node, that is, a disk tier is attached there. */
  bool cpte_spill_has_stage(int nid)
  {
-@@ -3612,6 +3639,13 @@ enum cpte_room cpte_spill_cap_read(int nid, long *room, long *floor)
+@@ -3638,6 +3665,13 @@ enum cpte_room cpte_spill_cap_read(int nid, long *room, long *floor)
  	return cpte_room_cap(attached, scan, *room, *floor);
  }
  

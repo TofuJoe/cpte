@@ -1,7 +1,7 @@
-From f332cf0e64627a8c4342adc0c1c26bb0de39611a Mon Sep 17 00:00:00 2001
+From 9ca7408549404f9dcf4d56de19abd45ce442f223 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 19:55:49 +0000
-Subject: [PATCH 26/29] mm/cpte: do not queue promotion for an object that
+Subject: [PATCH 23/26] mm/cpte: do not queue promotion for an object that
  cannot move
 
 Two DISK refaults on one FULL segment within the promotion window queue
@@ -38,7 +38,7 @@ Assisted-by: Claude Opus (claude CLI)
  1 file changed, 31 insertions(+), 13 deletions(-)
 
 diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
-index 951323442..fb642735c 100644
+index 6b8fa378d..764a863fe 100644
 --- a/mm/cpte_spill.c
 +++ b/mm/cpte_spill.c
 @@ -1303,6 +1303,19 @@ bool cpte_disk_loc_same(const struct cpte_disk_loc *a, const struct cpte_disk_lo

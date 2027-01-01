@@ -111,7 +111,8 @@ these (file:line of this tree):
    its disk file), `qemu_sha256`, `bzimage_sha256`, `initramfs_content_sha256`, `template_sha256` and the `kunit_*` lines name artefacts of
    its build. Replace them with yours; the harness refuses to start on a mismatch. `kernel_source`, `kbuild` and `provisioner_src` name
    directories under the working directory (item 1). `kernel_tree=137f506021ee...` is the tree that was benchmarked; the patches of this
-   release give `dd0beca8b3cd...` because only comments and the ABI document's Contact lines changed, so the check (`pubbench.py:4199-4201`: `kernel_tree` must equal
+   release give `8bd00374aee5...` (three fixes to mainline code dropped, the spill-scope change of patches 13 and 16, and comments
+   and the ABI document's Contact lines), so the check (`pubbench.py:4199-4201`: `kernel_tree` must equal
    `git rev-parse <kernel_commit>^{tree}` in `<kernel_source>`) fails on a build of this release. For an own run set `kernel_commit` to
    the commit you built, `kernel_tree` to `git rev-parse HEAD^{tree}` there, and `release` to end in `-g<its first 12 hex>`.
 7. **The host mode.** `PUBBENCH_HOST` defaults to `benchhost`, the earlier remote host, which needs `benchhost.sh`: `pubbench.py:49` and

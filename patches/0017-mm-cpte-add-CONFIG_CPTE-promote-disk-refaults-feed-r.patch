@@ -1,7 +1,7 @@
-From e74284cc059156f461a203195abf1ebe237acf60 Mon Sep 17 00:00:00 2001
+From f508975e5f6ffde9749bb4096168cf3721b3b2a5 Mon Sep 17 00:00:00 2001
 From: TofuJoe <2375143+TofuJoe@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:44:28 +0000
-Subject: [PATCH 20/29] mm/cpte: add CONFIG_CPTE, promote disk refaults, feed
+Subject: [PATCH 17/26] mm/cpte: add CONFIG_CPTE, promote disk refaults, feed
  refaults to MGLRU
 
 Data that was spilled to disk and is being used again should come back
@@ -1395,7 +1395,7 @@ index 72ced8630..b9a0d9bbd 100644
 +	cpte_promote_note(READ_ONCE(e->w0), folio_nid(folio), memcg_id);
 +}
 diff --git a/mm/cpte_spill.c b/mm/cpte_spill.c
-index ae7e1ee76..90359e940 100644
+index 3c3917b49..63e30a355 100644
 --- a/mm/cpte_spill.c
 +++ b/mm/cpte_spill.c
 @@ -433,6 +433,19 @@ static long gc_reserve_floor(void)
@@ -2000,7 +2000,7 @@ index ae7e1ee76..90359e940 100644
  /*
   * Allocates a node's four buffers and its GC buffer.  Idempotent; cpte_store_init()
   * calls it.
-@@ -2913,12 +3494,124 @@ unsigned long cpte_spill_ram_count(int nid, struct mem_cgroup *memcg)
+@@ -2939,12 +3520,124 @@ unsigned long cpte_spill_ram_count(int nid, struct mem_cgroup *memcg)
  	return cold.ram + warm.ram;
  }
  
